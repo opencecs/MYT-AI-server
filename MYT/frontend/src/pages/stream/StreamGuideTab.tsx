@@ -1,3 +1,5 @@
+
+// StreamGuideTab（stream）：组件文件。
 import { useTranslation } from 'react-i18next'
 
 // 使用说明：文案对齐 pc-android-client streamGuideHtml（转发流 / P2P / PC 摄像头三段）

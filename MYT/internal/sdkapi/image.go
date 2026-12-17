@@ -1,19 +1,23 @@
 package sdkapi
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // ImageLabels 镜像标签（m=型号, d=日期, v=版本）
 type ImageLabels struct {
-	Model  string `json:"m"`
-	Date   string `json:"d"`
+	Model   string `json:"m"`
+	Date    string `json:"d"`
 	Version string `json:"v"`
 }
 
@@ -55,6 +59,7 @@ func lastIndexByte(s string, c byte) int {
 	return -1
 }
 
+// ListImages 拉取设备镜像列表。
 func (c *Client) ListImages() ([]ImageInfo, error) {
 	body, err := c.get("/android/image")
 	if err != nil {
@@ -71,12 +76,108 @@ func (c *Client) ListImages() ([]ImageInfo, error) {
 	return list, nil
 }
 
+// PullImage 从镜像源拉取镜像到设备。
+// 设备端 /android/pullImage 返回 text/event-stream（SSE），包含已存在提示
+// （data: {"status":"No operation","message":"Image already exists"}）、
+// Docker 拉取进度流或 event: error；v2route/老固件可能返回标准 JSON 信封。
 func (c *Client) PullImage(imageURL string) error {
 	body, err := c.postJSON("/android/pullImage", map[string]string{"imageUrl": imageURL})
 	if err != nil {
 		return err
 	}
-	return c.parseMutationResponse(body)
+	return c.parsePullImageResponse(body)
+}
+
+func isPullImageSSE(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))
+}
+
+// parsePullImageResponse 解析 /android/pullImage 响应：兼容 SSE 事件流与标准 JSON 信封。
+func (c *Client) parsePullImageResponse(body []byte) error {
+	if !isPullImageSSE(body) {
+		return c.parseMutationResponse(body)
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	curEvent := ""
+	hasData := false
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			curEvent = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		hasData = true
+		if curEvent == "error" {
+			var errObj struct {
+				Msg     string `json:"msg"`
+				Message string `json:"message"`
+				Error   string `json:"error"`
+			}
+			if json.Unmarshal([]byte(data), &errObj) == nil {
+				for _, m := range []string{errObj.Msg, errObj.Message, errObj.Error} {
+					if strings.TrimSpace(m) != "" {
+						return fmt.Errorf("拉取镜像失败: %s", strings.TrimSpace(m))
+					}
+				}
+			}
+			return fmt.Errorf("拉取镜像失败: %s", data)
+		}
+		var ev struct {
+			Status      string `json:"status"`
+			Message     string `json:"message"`
+			Msg         string `json:"msg"`
+			Error       string `json:"error"`
+			ErrorDetail struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+			Code *int `json:"code"`
+		}
+		if json.Unmarshal([]byte(data), &ev) == nil {
+			if msg := strings.TrimSpace(ev.ErrorDetail.Message); msg != "" {
+				return fmt.Errorf("拉取镜像失败: %s", msg)
+			}
+			if msg := strings.TrimSpace(ev.Error); msg != "" {
+				return fmt.Errorf("拉取镜像失败: %s", msg)
+			}
+			if strings.EqualFold(ev.Status, "error") {
+				msg := strings.TrimSpace(ev.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(ev.Msg)
+				}
+				if msg == "" {
+					msg = data
+				}
+				return fmt.Errorf("拉取镜像失败: %s", msg)
+			}
+			if ev.Code != nil && *ev.Code != 0 && *ev.Code != 200 {
+				msg := strings.TrimSpace(ev.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(ev.Msg)
+				}
+				return fmt.Errorf("拉取镜像失败: code=%d %s", *ev.Code, msg)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("解析拉取镜像响应失败: %w", err)
+	}
+	if !hasData {
+		return fmt.Errorf("拉取镜像响应为空")
+	}
+	return nil
 }
 
 // SwitchImageRequest 更新镜像请求
@@ -103,14 +204,7 @@ type SwitchImageRequest struct {
 	VpcID         string `json:"vpcID,omitempty"`
 }
 
-func (c *Client) SwitchImage(req SwitchImageRequest) error {
-	body, err := c.postJSON("/android/switchImage", req)
-	if err != nil {
-		return err
-	}
-	return c.parseMutationResponse(body)
-}
-
+// DeleteImage 删除设备镜像。
 func (c *Client) DeleteImage(image string) error {
 	body, err := c.deleteWithQuery(fmt.Sprintf("/android/image?image=%s", url.QueryEscape(image)))
 	if err != nil {

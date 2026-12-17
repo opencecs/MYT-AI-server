@@ -1,3 +1,5 @@
+
+// groupTypes（groupcontrol）：模块文件。
 import { DeviceGroup, AdbResultItem } from '../../types/index'
 
 /** 分组树中的节点类型 */

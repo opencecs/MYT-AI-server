@@ -381,6 +381,19 @@ func (i *ICoreWebView2) Navigate(url string) error {
 	return nil
 }
 
+// Reload reloads the current document (ICoreWebView2.Reload COM method).
+//
+// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。
+func (i *ICoreWebView2) Reload() error {
+	hr, _, _ := i.vtbl.Reload.Call(
+		uintptr(unsafe.Pointer(i)),
+	)
+	if windows.Handle(hr) != windows.S_OK {
+		return windows.Errno(hr)
+	}
+	return nil
+}
+
 func (i *ICoreWebView2) NavigateToString(htmlContent string) error {
 	u16Html, err := windows.UTF16PtrFromString(htmlContent)
 	if err != nil {

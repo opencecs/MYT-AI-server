@@ -31,7 +31,10 @@ func (w *ProjectionWindow) PID() int {
 	return 0
 }
 
+// Stop 关闭投屏窗口（绝不二次调用 cmd.Wait，统一通过 <-w.done 等待后台 Wait 完成）。
 func (w *ProjectionWindow) Stop() {
+	w.stopped.Store(true)
+
 	w.mu.Lock()
 	cmd := w.cmd
 	w.mu.Unlock()
@@ -47,28 +50,24 @@ func (w *ProjectionWindow) Stop() {
 		const WM_CLOSE = 0x0010
 		procPostMessageW.Call(hwnd, uintptr(WM_CLOSE), 0, 0)
 	} else {
-		// 无窗口（进程启动早期/已退出）：直接 Kill 兑底
-		cmd.Process.Kill()
-		return
+		// 无窗口（进程启动早期/已退出）：直接 Kill 兜底
+		_ = cmd.Process.Kill()
 	}
 
-	// 等待 go_legacy 优雅退出（资源释放完成），最多 3s
+	// 等待 run() 中的唯一 cmd.Wait() 完成（GPU 资源释放），最多 3s
 	const gracefulTimeout = 3 * time.Second
-	done := make(chan struct{})
-	go func() {
-		cmd.Wait()
-		close(done)
-	}()
 	select {
-	case <-done:
-		// 优雅退出完成，GPU 资源已释放
+	case <-w.done:
 	case <-time.After(gracefulTimeout):
-		// 超时未退（僵死）：强杀兑底
-		cmd.Process.Kill()
-		<-done
+		_ = cmd.Process.Kill()
+		select {
+		case <-w.done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
+// UpdateTitle 更新窗口标题。
 func (w *ProjectionWindow) UpdateTitle(title string) {
 	w.mu.Lock()
 	pid := 0
@@ -165,19 +164,27 @@ func showWindow(hwnd uintptr, cmdShow int) bool {
 	return ret != 0
 }
 
+// SetOnExit 注入窗口关闭回调；若进程在注入前已早退，立即异步补发回调避免槽位永久残留。
 func (w *ProjectionWindow) SetOnExit(fn func(exitCode int, failed bool, cfg *ProjectionConfig)) {
 	w.mu.Lock()
 	w.onExit = fn
+	alreadyExited := w.exited
+	code, failed := w.exitCode, w.exitFailed
 	w.mu.Unlock()
+	if alreadyExited && fn != nil {
+		go fn(code, failed, &w.config)
+	}
 }
 
 func (w *ProjectionWindow) notifyExit(exitCode int, failed bool) {
-	select {
-	case <-w.done:
-		return
-	default:
-	}
 	w.mu.Lock()
+	if w.exited {
+		w.mu.Unlock()
+		return
+	}
+	w.exited = true
+	w.exitCode = exitCode
+	w.exitFailed = failed
 	fn := w.onExit
 	close(w.done)
 	w.mu.Unlock()

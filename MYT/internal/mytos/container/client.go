@@ -1,188 +1,92 @@
 package container
 
+// client.go — 容器 MYTOS 客户端薄层：传输组装 + 差异方法。
+// 公共方法本体在 internal/mytos/clientcore（两端 51 接口方法中 50 个相同），
+// 本包保留真实差异：DisguiseApp 走 V3 路径（POST fakeapps 表单优先，fallback
+// GET data）+ InstallApks 严格响应校验（variant 开关，两端已统一）。
+
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"net/url"
-	"strings"
-	"time"
 
-	"github.com/moyunteng/myt/internal/util"
+	"github.com/moyunteng/myt/internal/mytos/clientcore"
 )
 
-const defaultTimeout = 15 * time.Second
-
-const cloudBaseURL = "http://119.96.73.226:8892"
-
-// Client 容器安卓实例 HTTP 客户端
+// Client 容器安卓实例 HTTP 客户端。
 //
-// 与模拟器客户端完全隔离，独立维护。
-// 即使 URL 与模拟器相同，参数和返回字段也可能有差异，不能假设通用。
+// 与模拟器客户端的差异收敛为 variant 配置 + DisguiseApp V3 路径；其余方法
+// 由 clientcore.Transport 承载（两端同源，改一处两端生效）。
+// 注意：即使 URL 与模拟器相同，参数和返回字段也可能有差异——差异点集中在
+// DisguiseApp/RandomizeDeviceInfo 这类走 V3 协议的端点。
 type Client struct {
-	ip     string
-	port   int
-	client *http.Client
-	// 公网模式
-	isPublic bool
-	deviceID string
-	token    string
-	indexNum int
-	bridge   int
+	clientcore.Transport
 }
 
 // NewClient 创建容器客户端（local 模式直连设备）
 func NewClient(ip string, port int) *Client {
-	transport := &http.Transport{
-		ExpectContinueTimeout: 0, // 禁用 100-continue，避免部分设备不支持
-	}
-	return &Client{
-		ip:     ip,
-		port:   port,
-		client: &http.Client{Timeout: 15 * time.Second, Transport: transport},
-	}
+	return &Client{Transport: *clientcore.NewTransport(ip, port, clientcore.Variant{
+		Tag:               "container",
+		DevWord:           "容器",
+		StrictInstallApks: true,
+	})}
 }
 
 // NewPublicClient 创建容器客户端（public 模式走网关透传）
 func NewPublicClient(deviceID, token string, indexNum, bridge int) *Client {
-	transport := &http.Transport{
-		ExpectContinueTimeout: 0,
-	}
-	return &Client{
-		isPublic: true,
-		deviceID: deviceID,
-		token:    token,
-		indexNum: indexNum,
-		bridge:   bridge,
-		client:   &http.Client{Timeout: 15 * time.Second, Transport: transport},
-	}
+	return &Client{Transport: *clientcore.NewPublicTransport(deviceID, token, indexNum, bridge, clientcore.Variant{
+		Tag:               "container",
+		DevWord:           "容器",
+		StrictInstallApks: true,
+	})}
 }
 
-// buildURL 按模式拼接请求 URL
-func (c *Client) buildURL(path string) string {
-	if c.isPublic {
-		sep := "?"
-		if strings.Contains(path, "?") {
-			sep = "&"
+// DisguiseApp 伪装应用（V3: POST /modifydev cmd=24, fakeapps=JSON）
+// dataJSON 为伪装信息 JSON 数组字符串，V3 使用 fakeapps 参数 + POST 表单方式。
+func (c *Client) DisguiseApp(dataJSON string) error {
+	if dataJSON == "" {
+		dataJSON = "[]"
+	}
+	var arr []map[string]interface{}
+	if err := json.Unmarshal([]byte(dataJSON), &arr); err != nil {
+		return fmt.Errorf("伪装应用参数格式错误: %w", err)
+	}
+	// 补全 action 字段并清理 null 值，避免服务端 String.length() NPE
+	for i := range arr {
+		if _, ok := arr[i]["action"]; !ok {
+			arr[i]["action"] = "append"
 		}
-		return fmt.Sprintf("%s/v1/devices/%s/android%s%sindex=%d&bridge=%d",
-			cloudBaseURL, c.deviceID, path, sep, c.indexNum, c.bridge)
-	}
-	return fmt.Sprintf("http://%s:%d%s", c.ip, c.port, path)
-}
-
-// setAuth 按模式设置鉴权
-func (c *Client) setAuth(req *http.Request) {
-	if c.isPublic {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.Header.Set("Accept", "*/*")
-	}
-}
-
-// get 发送 GET 请求
-func (c *Client) get(path string) (map[string]interface{}, error) {
-	rawURL := c.buildURL(path)
-	log.Printf("[container] GET rawURL=%s", rawURL)
-
-	req, err := http.NewRequest("GET", rawURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
-	}
-	c.setAuth(req)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("容器请求失败: %s", util.FriendlyNetError(err))
-	}
-	defer resp.Body.Close()
-
-	log.Printf("[container] GET actual=%s status=%d", resp.Request.URL.String(), resp.StatusCode)
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取容器响应失败: %w", err)
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(body, &result); err != nil {
-		if hint := util.CheckUnsupported(body); hint != "" {
-			return nil, fmt.Errorf("%s", hint)
+		for k, v := range arr[i] {
+			if v == nil {
+				delete(arr[i], k)
+			}
 		}
-		return nil, fmt.Errorf("解析容器响应失败: %w, 原始响应: %s", err, util.TruncateBody(body))
 	}
-	return result, nil
-}
+	cleaned, _ := json.Marshal(arr)
+	dataJSON = string(cleaned)
 
-// post 发送 POST 请求
-func (c *Client) post(path string, body io.Reader) (map[string]interface{}, error) {
-	rawURL := c.buildURL(path)
-	log.Printf("[container] POST %s", rawURL)
+	log.Printf("[container] DisguiseApp cmd=24 fakeapps=%s", dataJSON)
 
-	req, err := http.NewRequest("POST", rawURL, body)
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.setAuth(req)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("容器请求失败: %s", util.FriendlyNetError(err))
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取容器响应失败: %w", err)
+	// 优先 POST fakeapps（V3 新接口），失败时 fallback 到 GET data（兼容旧固件）
+	form := url.Values{}
+	form.Set("cmd", "24")
+	form.Set("fakeapps", dataJSON)
+	result, err := c.PostForm("/modifydev", form)
+	if err == nil && clientcore.IsSuccess(result) {
+		return nil
 	}
 
-	var result map[string]interface{}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		if hint := util.CheckUnsupported(respBody); hint != "" {
-			return nil, fmt.Errorf("%s", hint)
-		}
-		return nil, fmt.Errorf("解析容器响应失败: %w, 原始响应: %s", err, util.TruncateBody(respBody))
+	// POST 失败，尝试 GET data 方式（兼容不支持 fakeapps 的固件）
+	log.Printf("[container] DisguiseApp POST failed, falling back to GET data: %v", err)
+	encoded := url.QueryEscape(dataJSON)
+	path := fmt.Sprintf("/modifydev?cmd=24&data=%s", encoded)
+	result2, err2 := c.Get(path)
+	if err2 != nil {
+		return err2
 	}
-	return result, nil
-}
-
-// postForm 发送 POST 表单请求（application/x-www-form-urlencoded）
-func (c *Client) postForm(path string, form url.Values) (map[string]interface{}, error) {
-	rawURL := c.buildURL(path)
-	log.Printf("[container] POST_FORM %s body=%s", rawURL, form.Encode())
-
-	req, err := http.NewRequest("POST", rawURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
+	if !clientcore.IsSuccess(result2) {
+		return fmt.Errorf("伪装应用失败: %v", result2)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	c.setAuth(req)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("容器请求失败: %s", util.FriendlyNetError(err))
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取容器响应失败: %w", err)
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		if hint := util.CheckUnsupported(respBody); hint != "" {
-			return nil, fmt.Errorf("%s", hint)
-		}
-		return nil, fmt.Errorf("解析容器响应失败: %w, 原始响应: %s", err, util.TruncateBody(respBody))
-	}
-	return result, nil
-}
-
-// isSuccess 判断响应是否成功
-func isSuccess(result map[string]interface{}) bool {
-	code, _ := result["code"].(float64)
-	return int(code) == 200
+	return nil
 }

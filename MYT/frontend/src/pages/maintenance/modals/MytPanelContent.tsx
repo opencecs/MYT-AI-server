@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback } from 'react'
-import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/maintenanceservicewrapper'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/services/maintsvc/maintenanceservicewrapper'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
 import { useTranslation } from 'react-i18next'
 import { Download, Trash2, ExternalLink, Play } from 'lucide-react'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
 import { isTerminal } from '../../../hooks/taskQueue/taskQueueHelpers'
-import { useDeployMode } from '../../../hooks/useDeployMode'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
 import { btnPrimary, btnDanger, StatusLine, InfoCard, InfoRow } from './maintenanceUi'
 
 /**
@@ -15,7 +16,7 @@ import { btnPrimary, btnDanger, StatusLine, InfoCard, InfoRow } from './maintena
  * 进度与结果在任务面板；本组件的「进行中」状态从任务队列派生，不依赖本地 state。
  * 视觉语言与公网穿透共用 maintenanceUi。
  */
-export function MytPanelContent({ deviceIP, onClose }: { deviceIP: string; onClose?: () => void }) {
+export function MytPanelContent({ deviceIP, hostIP, onClose }: { deviceIP: string; hostIP?: string; onClose?: () => void }) {
   const { t } = useTranslation()
   const { mode: deployMode } = useDeployMode()
   const { tasks, addTask, openPanel } = useTaskQueue()
@@ -25,7 +26,8 @@ export function MytPanelContent({ deviceIP, onClose }: { deviceIP: string; onClo
   const [panelVer, setPanelVer] = useState('')
   const [panelRunning, setPanelRunning] = useState(false)
   const [needUpdate, setNeedUpdate] = useState(false)
-  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void | Promise<void> } | null>(null)
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askUninstall = () => ask(t('maintenance:panel.uninstallTitle'), t('maintenance:panel.uninstallMsg'), () => submit('uninstallMytPanel'))
 
   const check = useCallback(async () => {
     try {
@@ -39,10 +41,11 @@ export function MytPanelContent({ deviceIP, onClose }: { deviceIP: string; onClo
     } catch {
       setInstalled(false)
       // v2 模式面板监听 8181（CheckMytPanelInstalled 异常时按部署模式 fallback）
-      setPanelURL(`http://${deviceIP}:${deployMode === 'v2' ? 8181 : 8081}`)
+      // hostIP 优先：v2 下 deviceIP 是序列号非 IP，fallback 拼地址必须用真实主机 IP
+      setPanelURL(`http://${hostIP || deviceIP}:${deployMode === 'v2' ? 8181 : 8081}`)
       setPanelVer(''); setPanelRunning(false); setNeedUpdate(false)
     }
-  }, [deviceIP, deployMode])
+  }, [deviceIP, hostIP, deployMode])
 
   useEffect(() => { check() }, [check])
 
@@ -137,11 +140,7 @@ export function MytPanelContent({ deviceIP, onClose }: { deviceIP: string; onClo
                 {t('maintenance:panel.visitPanel')}
               </button>
               <button
-                onClick={() => setConfirmAction({
-                  title: t('maintenance:panel.uninstallTitle'),
-                  message: t('maintenance:panel.uninstallMsg'),
-                  onConfirm: () => { setConfirmAction(null); submit('uninstallMytPanel') },
-                })}
+                onClick={askUninstall}
                 disabled={busy}
                 className={btnDanger}
               >
@@ -162,8 +161,8 @@ export function MytPanelContent({ deviceIP, onClose }: { deviceIP: string; onClo
         <ConfirmDialog
           title={confirmAction.title}
           message={confirmAction.message}
-          confirmLabel={t('button.confirm')}
-          onConfirm={confirmAction.onConfirm}
+          confirmLabel={confirmAction.confirmLabel}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
           onCancel={() => setConfirmAction(null)}
         />
       )}

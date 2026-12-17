@@ -3,11 +3,11 @@
 package main
 
 import (
-	"encoding/binary"
 	"fmt"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -39,6 +39,7 @@ var (
 	ffProcReopenSoftware    uintptr
 	ffProcIsSoftware        uintptr
 	ffProcFrameErrFlags     uintptr
+	ffProcFrameColorspace   uintptr
 )
 
 // H264Decoder wraps FFmpeg for H.264 decoding via ffdecode.dll.
@@ -50,22 +51,23 @@ type H264Decoder struct {
 
 	// hwAccel 是否启用硬件解码。true=允许 D3D11VA/DXVA2 硬解，false=纯 CPU 软解。
 	// 由启动参数 -hwaccel 决定，MYT_NO_HWACCEL 环境变量可强制覆盖关闭（调试用）。
-	hwAccel bool
+	hwAccel    bool
+	isSoftware atomic.Bool // 解码线程维护的软解标志，外部无锁可读（不跨线程调 C 函数）
 
-	reqCh    chan []byte
-	resultCh chan DecodeResult
-	doneCh   chan struct{}
-	closed   chan struct{}
+	cmdCh  chan *decodeReq
+	doneCh chan struct{}
+	closed chan struct{}
 }
 
 func NewH264Decoder(hwAccel bool) *H264Decoder {
-	return &H264Decoder{
-		hwAccel:  hwAccel,
-		reqCh:    make(chan []byte, 2),
-		resultCh: make(chan DecodeResult, 2),
-		doneCh:   make(chan struct{}),
-		closed:   make(chan struct{}),
+	d := &H264Decoder{
+		hwAccel: hwAccel,
+		cmdCh:   make(chan *decodeReq, 8),
+		doneCh:  make(chan struct{}),
+		closed:  make(chan struct{}),
 	}
+	d.isSoftware.Store(!hwAccel)
+	return d
 }
 
 func queryDecoderInfo(handle uintptr) string {
@@ -122,6 +124,8 @@ func (d *H264Decoder) Initialize() error {
 		}
 		if disableHw {
 			purego.SyscallN(ffProcSetHWAccel, handle, 0)
+			d.isSoftware.Store(true)
+			videoStats.IsSoftware.Store(true)
 		}
 	}
 
@@ -142,6 +146,7 @@ func (d *H264Decoder) runLoop() {
 	for {
 		select {
 		case <-d.doneCh:
+			d.drainPendingCmds()
 			d.destroyOnThread()
 			return
 		default:
@@ -149,17 +154,119 @@ func (d *H264Decoder) runLoop() {
 
 		select {
 		case <-d.doneCh:
+			d.drainPendingCmds()
 			d.destroyOnThread()
 			return
-		case data := <-d.reqCh:
-			res := d.decodeOnThread(data)
-			select {
-			case d.resultCh <- res:
-			case <-d.doneCh:
-				return
-			}
+		case req := <-d.cmdCh:
+			d.handleReqOnThread(req)
 		}
 	}
+}
+
+// drainPendingCmds 退出前归还队列中尚未消费的 Annex-B 池化缓冲。
+func (d *H264Decoder) drainPendingCmds() {
+	for {
+		select {
+		case req := <-d.cmdCh:
+			if req != nil && req.kind == cmdDecode && req.data != nil {
+				putAnnexB(req.data)
+				req.data = nil
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (d *H264Decoder) handleReqOnThread(req *decodeReq) {
+	if req == nil {
+		return
+	}
+	switch req.kind {
+	case cmdDecode:
+		// 入队后 req.data 所有权归解码线程，统一在函数退出时归还池中（避免超时后 Use-After-Put）
+		defer func() {
+			if req.data != nil {
+				putAnnexB(req.data)
+				req.data = nil
+			}
+		}()
+		if req.abandoned.Load() {
+			return
+		}
+		t0 := time.Now()
+		res := d.decodeOnThread(req.data)
+		videoStats.ObserveDecodeUs(time.Since(t0).Microseconds())
+		d.refreshSoftwareFlagOnThread()
+		if req.abandoned.Load() {
+			// 调用方已超时放弃，立即释放纹理句柄防止 D3D11VA Surface 泄漏
+			if res.IsTexture && res.FrameHandle != 0 {
+				d.UnrefFrame(res.FrameHandle)
+			}
+			return
+		}
+		req.reply <- decodeReply{res: res, ok: true}
+		if req.abandoned.Load() {
+			// 极小竞态窗口：发完瞬间调用方置了 abandoned 且未读走 reply
+			select {
+			case r := <-req.reply:
+				if r.res.IsTexture && r.res.FrameHandle != 0 {
+					d.UnrefFrame(r.res.FrameHandle)
+				}
+			default:
+			}
+		}
+	case cmdFlush:
+		ok := false
+		if ffProcFlush != 0 && d.handle != 0 {
+			ret, _, _ := purego.SyscallN(ffProcFlush, d.handle, 0, 0, 0)
+			ok = ret >= 0
+		}
+		resetErrorFrameFilter()
+		if !req.abandoned.Load() {
+			req.reply <- decodeReply{ok: ok}
+		}
+	case cmdReopenSoftware:
+		ok := false
+		if ffProcReopenSoftware != 0 && d.handle != 0 {
+			ret, _, _ := purego.SyscallN(ffProcReopenSoftware, d.handle)
+			if ret != 0 {
+				logf("[fallback] FF_ReopenSoftware failed: ret=%d\n", ret)
+			} else {
+				logf("[fallback] reopened as software decoder (GPU decode stalled)\n")
+				ok = true
+			}
+		}
+		resetErrorFrameFilter()
+		d.refreshSoftwareFlagOnThread()
+		if !req.abandoned.Load() {
+			req.reply <- decodeReply{ok: ok}
+		}
+	case cmdSetTextureOutput:
+		if ffProcSetTextureOutput != 0 && d.handle != 0 {
+			mode := uintptr(0)
+			if req.flag {
+				mode = 1
+			}
+			logf("[decode] SetTextureOutput(%v)\n", req.flag)
+			purego.SyscallN(ffProcSetTextureOutput, d.handle, mode)
+		}
+		if !req.abandoned.Load() {
+			req.reply <- decodeReply{ok: true}
+		}
+	}
+}
+
+func (d *H264Decoder) refreshSoftwareFlagOnThread() {
+	if ffProcIsSoftware == 0 || d.handle == 0 {
+		d.isSoftware.Store(true)
+		videoStats.IsSoftware.Store(true)
+		return
+	}
+	ret, _, _ := purego.SyscallN(ffProcIsSoftware, d.handle)
+	sw := ret != 0
+	d.isSoftware.Store(sw)
+	videoStats.IsSoftware.Store(sw)
 }
 
 func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
@@ -188,7 +295,7 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 		if ret == 1 && texPtr != 0 && w > 0 && h > 0 {
 			// 错帧过滤（decode_error_flags 非零=缺参考/掩盖）：丢弃保上一帧。
 			// 纹理帧此刻已 receive，直接 unref 释放（未提交任何 GPU 拷贝，无竞态）。
-			if flags := d.frameErrorFlags(); flags != 0 && shouldDropErrorFrame(flags) {
+			if flags := d.frameErrorFlags(); shouldDropErrorFrame(flags) {
 				d.UnrefFrame(frameHandle)
 				errFrameFiltered(flags)
 				return DecodeResult{}
@@ -198,7 +305,7 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 			}
 			d.lastW = w
 			d.lastH = h
-			return DecodeResult{Width: w, Height: h, BGRA: texPtr, SubIdx: int(subIdx), IsTexture: true, FrameHandle: frameHandle}
+			return DecodeResult{Width: w, Height: h, BGRA: texPtr, SubIdx: int(subIdx), IsTexture: true, FrameHandle: frameHandle, Colorspace: d.frameColorspace()}
 		}
 		// 损坏帧说明（版本漂移修正）：C 源码 ffdecode.c 无 return 3（全文件核实）。
 		// 硬解 UV=0 半帧的灰度修复在 C 侧 frameToBGRA 内完成
@@ -209,7 +316,7 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 		if ret == 4 {
 			bgra, ow, oh, ok := d.ReceiveBGRA()
 			if ok {
-				if flags := d.frameErrorFlags(); flags != 0 && shouldDropErrorFrame(flags) {
+				if flags := d.frameErrorFlags(); shouldDropErrorFrame(flags) {
 					errFrameFiltered(flags)
 					return DecodeResult{}
 				}
@@ -248,7 +355,7 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 			)
 			if rret == 1 && texPtr != 0 && w > 0 && h > 0 {
 				// 错帧过滤（同上）：补收帧同样可能是缺参考错帧
-				if flags := d.frameErrorFlags(); flags != 0 && shouldDropErrorFrame(flags) {
+				if flags := d.frameErrorFlags(); shouldDropErrorFrame(flags) {
 					d.UnrefFrame(frameHandle)
 					errFrameFiltered(flags)
 					return DecodeResult{}
@@ -258,12 +365,12 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 				}
 				d.lastW = w
 				d.lastH = h
-				return DecodeResult{Width: w, Height: h, BGRA: texPtr, SubIdx: int(subIdx), IsTexture: true, FrameHandle: frameHandle}
+				return DecodeResult{Width: w, Height: h, BGRA: texPtr, SubIdx: int(subIdx), IsTexture: true, FrameHandle: frameHandle, Colorspace: d.frameColorspace()}
 			}
 			if rret == 4 {
 				bgra, ow, oh, ok := d.ReceiveBGRA()
 				if ok {
-					if flags := d.frameErrorFlags(); flags != 0 && shouldDropErrorFrame(flags) {
+					if flags := d.frameErrorFlags(); shouldDropErrorFrame(flags) {
 						errFrameFiltered(flags)
 						return DecodeResult{}
 					}
@@ -304,7 +411,7 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 	}
 
 	// 错帧过滤（同上）：CPU 回退路径同样可能是缺参考错帧
-	if flags := d.frameErrorFlags(); flags != 0 && shouldDropErrorFrame(flags) {
+	if flags := d.frameErrorFlags(); shouldDropErrorFrame(flags) {
 		errFrameFiltered(flags)
 		return DecodeResult{}
 	}
@@ -329,47 +436,68 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 	return DecodeResult{Width: outWidth, Height: outHeight, BGRA: outBGRA, Size: size}
 }
 
-// Decode 将 NALU 发给解码线程，非阻塞。
-func (d *H264Decoder) Decode(nalus [][]byte) (DecodeResult, bool) {
-	totalSize := 0
-	for _, nalu := range nalus {
-		totalSize += 4 + len(nalu)
-	}
-	if totalSize == 0 || totalSize > 8*1024*1024 {
+// DecodeAnnexB 将已拼装好的连续 Annex-B 数据发给解码 OS 线程同步执行（带 2s 超时）。
+// 接管 buf（来自 annexBPool）的所有权：未入队时立即归还，入队后由解码线程归还，消除超时 Use-After-Put。
+func (d *H264Decoder) DecodeAnnexB(buf []byte) (DecodeResult, bool) {
+	if len(buf) == 0 || len(buf) > annexBMaxFrameSize {
+		putAnnexB(buf)
 		return DecodeResult{}, false
 	}
 
-	buf := make([]byte, totalSize)
-	off := 0
-	for _, nalu := range nalus {
-		binary.BigEndian.PutUint32(buf[off:], 0x00000001)
-		off += 4
-		copy(buf[off:], nalu)
-		off += len(nalu)
+	req := &decodeReq{
+		kind:  cmdDecode,
+		data:  buf,
+		reply: make(chan decodeReply, 1),
 	}
 
 	select {
-	case d.reqCh <- buf:
+	case <-d.doneCh:
+		putAnnexB(buf)
+		return DecodeResult{}, false
+	case d.cmdCh <- req:
 	default:
+		putAnnexB(buf)
 		return DecodeResult{}, false
 	}
 
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
 	select {
-	case res := <-d.resultCh:
-		return res, true
-	case <-time.After(2 * time.Second):
-		logf("[decode] timeout waiting for result\n")
-	DrainLoop:
-		for {
-			select {
-			case <-d.resultCh:
-				continue DrainLoop
-			default:
-				break DrainLoop
+	case r := <-req.reply:
+		return r.res, r.ok
+	case <-d.doneCh:
+		req.abandoned.Store(true)
+		select {
+		case r := <-req.reply:
+			if r.res.IsTexture && r.res.FrameHandle != 0 {
+				d.UnrefFrame(r.res.FrameHandle)
 			}
+		default:
+		}
+		return DecodeResult{}, false
+	case <-timer.C:
+		logf("[decode] timeout waiting for result\n")
+		req.abandoned.Store(true)
+		select {
+		case r := <-req.reply:
+			if r.res.IsTexture && r.res.FrameHandle != 0 {
+				d.UnrefFrame(r.res.FrameHandle)
+			}
+		default:
 		}
 		return DecodeResult{}, false
 	}
+}
+
+// Decode 将 NALU 列表拼装为 Annex-B 后送解码线程（兼容 prefillDecoder 等调用）。
+// buf 所有权移交 DecodeAnnexB 统一归还。
+func (d *H264Decoder) Decode(nalus [][]byte) (DecodeResult, bool) {
+	buf := packAnnexB(nalus)
+	if buf == nil {
+		return DecodeResult{}, false
+	}
+	return d.DecodeAnnexB(buf)
 }
 
 func (d *H264Decoder) destroyOnThread() {

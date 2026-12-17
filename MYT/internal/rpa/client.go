@@ -1,3 +1,5 @@
+// Package rpa RPA 引擎：基于 myt-sdk-golang/rpa 的设备自动化操作
+// （截图→VLM 视觉理解→动作执行），供智能体调用。
 package rpa
 
 import (

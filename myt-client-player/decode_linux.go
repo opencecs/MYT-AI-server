@@ -4,7 +4,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,21 +124,20 @@ type H264Decoder struct {
 	lastH      int32
 	failStreak atomic.Int32 // FF_Decode 连续失败计数（成功清零，观测点）
 
-	reqCh    chan []byte
-	resultCh chan DecodeResult
-	doneCh   chan struct{}
-	closed   chan struct{}
+	cmdCh  chan *decodeReq
+	doneCh chan struct{}
+	closed chan struct{}
 }
 
 // NewH264Decoder 创建解码器。hwAccel 参数与 Windows 版签名对齐（app.go 平台无关
 // 调用 NewH264Decoder(a.HardwareDecode)）；Linux 恒为软解，参数仅保持签名兼容。
 func NewH264Decoder(hwAccel bool) *H264Decoder {
 	_ = hwAccel
+	videoStats.IsSoftware.Store(true)
 	return &H264Decoder{
-		reqCh:    make(chan []byte, 2),
-		resultCh: make(chan DecodeResult, 2),
-		doneCh:   make(chan struct{}),
-		closed:   make(chan struct{}),
+		cmdCh:  make(chan *decodeReq, 8),
+		doneCh: make(chan struct{}),
+		closed: make(chan struct{}),
 	}
 }
 
@@ -191,6 +189,7 @@ func (d *H264Decoder) runLoop() {
 	for {
 		select {
 		case <-d.doneCh:
+			d.drainPendingCmds()
 			d.destroyOnThread()
 			return
 		default:
@@ -198,15 +197,57 @@ func (d *H264Decoder) runLoop() {
 
 		select {
 		case <-d.doneCh:
+			d.drainPendingCmds()
 			d.destroyOnThread()
 			return
-		case data := <-d.reqCh:
-			res := d.decodeOnThread(data)
-			select {
-			case d.resultCh <- res:
-			case <-d.doneCh:
-				return
+		case req := <-d.cmdCh:
+			if req == nil {
+				continue
 			}
+			switch req.kind {
+			case cmdDecode:
+				if req.abandoned.Load() {
+					if req.data != nil {
+						putAnnexB(req.data)
+						req.data = nil
+					}
+					continue
+				}
+				t0 := time.Now()
+				res := d.decodeOnThread(req.data)
+				if req.data != nil {
+					putAnnexB(req.data)
+					req.data = nil
+				}
+				videoStats.ObserveDecodeUs(time.Since(t0).Microseconds())
+				if !req.abandoned.Load() {
+					req.reply <- decodeReply{res: res, ok: true}
+				}
+			case cmdFlush:
+				ok := false
+				if ffProcFlush != 0 && d.handle != 0 {
+					ret, _, _ := purego.SyscallN(ffProcFlush, d.handle, 0, 0, 0)
+					ok = ret >= 0
+				}
+				resetErrorFrameFilter()
+				if !req.abandoned.Load() {
+					req.reply <- decodeReply{ok: ok}
+				}
+			}
+		}
+	}
+}
+
+func (d *H264Decoder) drainPendingCmds() {
+	for {
+		select {
+		case req := <-d.cmdCh:
+			if req != nil && req.kind == cmdDecode && req.data != nil {
+				putAnnexB(req.data)
+				req.data = nil
+			}
+		default:
+			return
 		}
 	}
 }
@@ -260,46 +301,78 @@ func (d *H264Decoder) decodeOnThread(data []byte) DecodeResult {
 	return DecodeResult{Width: outWidth, Height: outHeight, BGRA: outBGRA, Size: size}
 }
 
-// Decode 将 NALU 发给解码线程，非阻塞。
-func (d *H264Decoder) Decode(nalus [][]byte) (DecodeResult, bool) {
-	totalSize := 0
-	for _, nalu := range nalus {
-		totalSize += 4 + len(nalu)
-	}
-	if totalSize == 0 || totalSize > 8*1024*1024 {
+// DecodeAnnexB 将已拼装好的 Annex-B 数据发给解码线程同步执行，并接管 buf 池化内存所有权。
+func (d *H264Decoder) DecodeAnnexB(buf []byte) (DecodeResult, bool) {
+	if len(buf) == 0 || len(buf) > annexBMaxFrameSize {
+		putAnnexB(buf)
 		return DecodeResult{}, false
 	}
-
-	buf := make([]byte, totalSize)
-	off := 0
-	for _, nalu := range nalus {
-		binary.BigEndian.PutUint32(buf[off:], 0x00000001)
-		off += 4
-		copy(buf[off:], nalu)
-		off += len(nalu)
+	req := &decodeReq{
+		kind:  cmdDecode,
+		data:  buf,
+		reply: make(chan decodeReply, 1),
 	}
-
 	select {
-	case d.reqCh <- buf:
+	case <-d.doneCh:
+		putAnnexB(buf)
+		return DecodeResult{}, false
+	case d.cmdCh <- req:
 	default:
+		putAnnexB(buf)
 		return DecodeResult{}, false
 	}
 
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
-	case res := <-d.resultCh:
-		return res, true
-	case <-time.After(2 * time.Second):
-		logf("[decode] timeout waiting for result\n")
-	DrainLoop:
-		for {
-			select {
-			case <-d.resultCh:
-				continue DrainLoop
-			default:
-				break DrainLoop
-			}
-		}
+	case r := <-req.reply:
+		return r.res, r.ok
+	case <-d.doneCh:
+		req.abandoned.Store(true)
 		return DecodeResult{}, false
+	case <-timer.C:
+		logf("[decode] timeout waiting for result\n")
+		req.abandoned.Store(true)
+		return DecodeResult{}, false
+	}
+}
+
+// Decode 将 NALU 发给解码线程（buf 所有权移交 DecodeAnnexB 归还）。
+func (d *H264Decoder) Decode(nalus [][]byte) (DecodeResult, bool) {
+	buf := packAnnexB(nalus)
+	if buf == nil {
+		return DecodeResult{}, false
+	}
+	return d.DecodeAnnexB(buf)
+}
+
+// Flush 清空解码器内部参考帧缓冲（DPB）与错帧计数。
+func (d *H264Decoder) Flush() bool {
+	if d.handle == 0 || ffProcFlush == 0 {
+		return false
+	}
+	req := &decodeReq{
+		kind:  cmdFlush,
+		reply: make(chan decodeReply, 1),
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-d.doneCh:
+		return false
+	case d.cmdCh <- req:
+	case <-timer.C:
+		return false
+	}
+	select {
+	case r := <-req.reply:
+		return r.ok
+	case <-d.doneCh:
+		req.abandoned.Store(true)
+		return false
+	case <-timer.C:
+		req.abandoned.Store(true)
+		return false
 	}
 }
 

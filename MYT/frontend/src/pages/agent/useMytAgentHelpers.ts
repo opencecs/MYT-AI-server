@@ -1,3 +1,5 @@
+// 智能体页工具函数（ID 生成/历史记录转换）。
+
 import i18n from '../../i18n'
 import type { ChatMessage, ToolCall, HistoryRecord } from './agentTypes'
 

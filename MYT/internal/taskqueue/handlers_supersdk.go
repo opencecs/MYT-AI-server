@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/moyunteng/myt/internal/v2host"
 )
 
 // 超级 SDK 一键安装任务（superSdkInstall，single handler）。
@@ -79,14 +77,22 @@ func runSuperSdkInstall(ctx context.Context, e *Executor, t *Task) {
 	}
 	_ = target // 单任务仅 deviceIp 一个字段（与 teboxInstall 同款 payload）
 
-	client := v2host.NewClient()
+	installer := SuperSDKInstallerFor()
+	if installer == nil {
+		t.setStatus(StatusFailed)
+		e.emitProgress(t)
+		return
+	}
 	// cancel 与超时分支联动：EnsureSuperSdk 内部的 HTTP 请求均绑 ctx，超时/失败
 	// 时取消，防止后台 goroutine 携带分钟级镜像拉取/60s 回验轮询脱管空跑。
+	// parentCtx 保留外层（队列）ctx：整体超时分支也会 cancel() 派生 ctx，
+	// 取消判定必须看父 ctx——用派生 ctx.Err() 判会把超时误判成用户取消。
+	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := client.EnsureSuperSdk(ctx, deviceIP, func(stage, message string) {
+		_, err := installer.EnsureSuperSdk(ctx, deviceIP, func(stage, message string) {
 			e.updateDeviceProgress(t, deviceIP, DeviceProgress{
 				Total:           1,
 				Completed:       0,
@@ -109,8 +115,19 @@ func runSuperSdkInstall(ctx context.Context, e *Executor, t *Task) {
 		err = fmt.Errorf("超级 SDK 安装整体超时（15 分钟），已中止")
 	}
 	if err != nil {
+		// 取消（用户取消 → 队列 ctx 级联中断，父 ctx 才是权威）：只标 canceled
+		// 进度，不计失败、不进 failedTargets，终态由 executor 判为 StatusCanceled。
+		// 不看 isCancellationErr：整体超时分支掐断在途 HTTP 后错误文案也可能带
+		// 「canceled」字样，按错误文案判会把超时误分类成取消、丢失败原因。
+		if parentCtx.Err() != nil {
+			e.updateDeviceProgress(t, deviceIP, DeviceProgress{Total: 1, Completed: 0, Stage: "canceled", Error: err.Error()})
+			e.emitProgress(t)
+			return
+		}
 		finishDevice(t, e, deviceIP, 1, false, "", err)
+		notifySuperSdkReady(deviceIP, false) // 失败终态同步落 false+广播（前端立即感知）
 		return
 	}
 	finishDevice(t, e, deviceIP, 1, true, "", nil)
+	notifySuperSdkReady(deviceIP, true) // 成功终态落 true+广播（绕过探测冷却）
 }

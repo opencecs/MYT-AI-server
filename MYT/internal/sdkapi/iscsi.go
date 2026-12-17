@@ -37,12 +37,12 @@ type IscsiDiskImageResult struct {
 
 // IscsiDiskImageInfo 磁盘映像信息（Target 管理API返回）
 type IscsiDiskImageInfo struct {
-	Name        string `json:"name"`
-	Lun         int    `json:"lun"`
+	Name        string  `json:"name"`
+	Lun         int     `json:"lun"`
 	SizeGB      float64 `json:"size_gb"`
-	Type        string `json:"type"`
-	IQN         string `json:"iqn"`
-	StoragePath string `json:"storagePath"`
+	Type        string  `json:"type"`
+	IQN         string  `json:"iqn"`
+	StoragePath string  `json:"storagePath"`
 }
 
 // IscsiMountResult 挂载操作结果
@@ -184,6 +184,12 @@ func (c *Client) PartitionIscsi(device, label string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	var obj struct {
+		Parts []string `json:"parts"`
+	}
+	if err := json.Unmarshal(resp.Data, &obj); err == nil && obj.Parts != nil {
+		return obj.Parts, nil
+	}
 	var result []string
 	if err := parseListData(resp.Data, &result); err != nil {
 		return nil, fmt.Errorf("解析分区结果失败: %w", err)
@@ -226,10 +232,11 @@ func (c *Client) CreateDiskImage(portal, name string, size int64, diskType strin
 }
 
 // DeleteDiskImage 删除磁盘映像
-func (c *Client) DeleteDiskImage(portal, name string) error {
-	body, err := c.postJSON("/mytIscsi/deleteDiskImage", map[string]string{
+func (c *Client) DeleteDiskImage(portal, name string, force bool) error {
+	body, err := c.postJSON("/mytIscsi/deleteDiskImage", map[string]any{
 		"portal": portal,
 		"name":   name,
+		"force":  force,
 	})
 	if err != nil {
 		return err
@@ -237,7 +244,7 @@ func (c *Client) DeleteDiskImage(portal, name string) error {
 	return c.parseMutationResponse(body)
 }
 
-// MountIscsi 挂载 iSCSI 磁盘（一体化：登录+分区格式化+挂载+迁移容器）
+// MountIscsi 挂载 iSCSI 磁盘（一体化：登录+分区格式化+挂载+切换 Docker 存储）
 func (c *Client) MountIscsi(portal, iqn string, autoInit bool, localIP string) (*IscsiMountResult, error) {
 	body, err := c.postJSON("/mytIscsi/mount", map[string]any{
 		"portal":   portal,
@@ -276,7 +283,7 @@ func (c *Client) GetIscsiStatus() (*IscsiStorageStatus, error) {
 	return &result, nil
 }
 
-// UmountIscsi 卸载 iSCSI 磁盘（一体化：迁移容器+卸载+登出）
+// UmountIscsi 卸载 iSCSI 磁盘（一体化：切换 Docker 存储+卸载+登出）
 func (c *Client) UmountIscsi(portal, iqn string, force bool) (*IscsiUmountResult, error) {
 	body, err := c.postJSON("/mytIscsi/umount", map[string]any{
 		"portal": portal,

@@ -1,3 +1,5 @@
+// Package maintenance 设备维护功能：缓存清理、SSH 通道工具安装（tebox SDK/魔云互联
+// 面板）、V2 SDK 检测部署、设备重置等远程操作。SSH 链路见 ssh_utils.go。
 package maintenance
 
 import (

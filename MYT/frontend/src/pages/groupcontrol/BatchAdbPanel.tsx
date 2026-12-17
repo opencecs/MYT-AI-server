@@ -1,9 +1,11 @@
+// 批量 ADB 面板（命令输入 + 逐台结果）。
+
 import { useRef } from 'react'
 import { AdbExecution } from './groupTypes'
 import { ADB_SHORTCUTS } from './groupConstants'
-import { showToast } from '../../components/Toast'
+import { showToast } from '../../components/ui/Toast'
 import { useTranslation } from 'react-i18next'
-import { useModalEnter } from '../../hooks/useModalAnimation'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
 
 interface Props {
   visible: boolean
@@ -15,6 +17,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 批量 ADB 面板：命令输入 + 执行按钮 + 逐台结果回显（ActionBar 移植入口）。 */
 function BatchAdbPanel({ visible, targetCount, adbCommand, onAdbCommandChange, adbExecution, onExecute, onClose }: Props) {
   const { t } = useTranslation()
   const rootRef = useRef<HTMLDivElement>(null)

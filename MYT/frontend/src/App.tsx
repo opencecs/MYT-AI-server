@@ -1,73 +1,43 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Window, Application, Browser, Events } from '@wailsio/runtime'
+import { Window, Application, Browser } from '@wailsio/runtime'
 import { gsap } from 'gsap'
-import { Monitor, Bot, RadioTower, Disc, CreditCard, Globe, Smartphone, Server, HardDrive, Archive, Settings, type LucideIcon } from 'lucide-react'
+import { Settings } from 'lucide-react'
 import * as AppService from '../bindings/github.com/moyunteng/myt/appservice'
 import HostManagement from './pages/host/HostManagement'
 import MirrorManagement from './pages/mirror/MirrorManagement'
 import V2MirrorManagement from './pages/mirror/V2MirrorManagement'
 import PaymentPage from './pages/payment/PaymentPage'
-import { PaymentLogin } from './pages/payment/PaymentLogin'
+import { PaymentLogin } from './pages/payment/login/PaymentLogin'
 import VpcManagement from './pages/vpc/VpcManagement'
 import PhoneModelManagement from './pages/model/PhoneModelManagement'
 import SettingsPage from './pages/settings/SettingsPage'
-import { AuthStatusButton } from './components/AuthStatusButton'
+import { AuthStatusButton } from './components/sidebar/AuthStatusButton'
 import MaintenancePage from './pages/maintenance/MaintenancePage'
 import AgentPage from './pages/agent/AgentPage'
 import DisklessPage from './pages/diskless/DisklessPage'
 import StreamManagement from './pages/stream/StreamManagement'
 import BackupManagement from './pages/backup/BackupManagement'
 import RomPage from './pages/rom/RomPage'
+import FirmwarePage from './pages/firmware/FirmwarePage'
 
-import Toast from './components/Toast'
-import AuthDialog from './components/AuthDialog'
+import Toast from './components/ui/Toast'
+import AuthDialog from './components/auth/AuthDialog'
 import TaskQueueButton from './components/taskQueue/TaskQueueButton'
 import { TaskQueueProvider } from './hooks/taskQueue/useTaskQueue'
 import GlobalTaskModal from './components/taskQueue/GlobalTaskModal'
 import './hooks/taskQueue/registerCancels' // 注册任务取消处理器（副作用 import，模块加载时注册）
-import { NavigationProvider } from './hooks/useNavigation'
+import { NavigationProvider, type TabId } from './hooks/ui/useNavigation'
 import { AuthProvider, useAuthState } from './hooks/useAuth'
 import { useUpdateCheck, UpdateProvider } from './hooks/useUpdateCheck'
-import { DeployModeProvider, useDeployMode, useDeployModeState, type DeployMode } from './hooks/useDeployMode'
+import { DeployModeProvider, useDeployMode, useDeployModeState } from './hooks/ui/useDeployMode'
 import { UpdateModals } from './pages/settings/AboutSection'
-import { setAuthDialogRenderer } from './utils/authRetry'
+import { tabs, tabVisible } from './app/tabs'
+import { useAppModeSwitch, useWsLifecycleLog } from './app/useAppModeSwitch'
+import { useAppAuthDialogs } from './app/useAppAuthDialogs'
+import { useWebviewVersionCheck, shouldShowWebviewWarning, WebviewWarningBar } from './app/webviewWarning'
 
-type TabId = 'host' | 'rom' | 'backup' | 'mirror' | 'payment' | 'vpc' | 'model' | 'maintenance' | 'agent' | 'diskless' | 'stream' | 'settings'
-
-const tabs: { id: TabId; label: string; icon: LucideIcon; beta?: boolean }[] = [
-  // maintenance = 主机（设备维护：截图/坑位模式）；host = 云机（实例墙）。
-  // 默认 Tab = maintenance（见 AppContent 的 useState）——因此 maintenance 必须排在 host 前面。
-  { id: 'maintenance', label: 'nav.maintenance', icon: Server },
-  // host = 云机：各部署模式共用同一套页面（设备侧栏 + 工具条 + 卡片/列表视图），
-  // 数据源由 useHostManagement / useHostEvents 按模式切换（V4 走 v4ws + 8088 REST）
-  { id: 'host', label: 'nav.host', icon: Monitor },
-  // rom = 镜像管理（V4 专用，见 tabVisible）：tobox_player 8088 的 /image 分组
-  { id: 'rom', label: 'nav.rom', icon: Disc },
-  { id: 'backup', label: 'nav.backup', icon: Archive },
-  { id: 'agent', label: 'nav.agent', icon: Bot },
-  { id: 'stream', label: 'nav.stream', icon: RadioTower },
-  { id: 'mirror', label: 'nav.mirror', icon: Disc },
-  { id: 'payment', label: 'nav.payment', icon: CreditCard },
-  { id: 'vpc', label: 'nav.vpc', icon: Globe },
-  { id: 'model', label: 'nav.model', icon: Smartphone },
-  { id: 'diskless', label: 'nav.diskless', icon: HardDrive },
-]
-
-/**
- * Tab 可见性（唯一来源，导航渲染与模式回落 effect 共用）：
- * - v4（tebox）：只显示云机 + ROM 两个 tab（ROM 为 V4 专用）；
- * - v2：只保留云机/主机维护/镜像/授权（与改造前一致）
- * - diskless：公网模式隐藏
- */
-function tabVisible(id: TabId, mode: DeployMode): boolean {
-  if (mode === 'v4') return id === 'host' || id === 'rom'
-  if (id === 'rom') return false
-  if (mode === 'v2') return id === 'host' || id === 'maintenance' || id === 'mirror' || id === 'payment'
-  if (id === 'diskless' && mode === 'public') return false
-  return true
-}
-
+/** 应用主体：导航/认证/更新/部署模式 Provider 组装 + 顶栏 + 左导航 + keep-alive 页面容器。 */
 function AppContent() {
   const { t } = useTranslation()
   const [activeTab, setActiveTab] = useState<TabId>('maintenance')
@@ -83,12 +53,22 @@ function AppContent() {
   }
   const [version, setVersion] = useState('')
   const pagesRef = useRef<HTMLDivElement>(null)
-  const { mode: deployMode, refresh: refreshDeployMode, modeLoading, setModeLoading } = useDeployMode()
+  const { mode: deployMode, refresh: refreshDeployMode, setModeLoading } = useDeployMode()
   const auth = useAuthState()
   const { loggedIn: authLoggedIn, login: authLogin, loginPromptOpen: authLoginPromptOpen, closeLoginPrompt: authCloseLoginPrompt } = auth
   const [loginLoading, setLoginLoading] = useState(false)
   const [loginError, setLoginError] = useState('')
   const updateState = useUpdateCheck()
+  // WebView2 Runtime 版本检测（方案 C）：启动调一次，过旧/未装时顶栏下显示警告条
+  // （不阻塞使用）；检测结果共享给设置页（webviewVersion state 下传 SettingsPage）。
+  const webview = useWebviewVersionCheck()
+  const { switching, switchDeployMode } = useAppModeSwitch({
+    deployMode, refreshDeployMode, setModeLoading,
+    authLoggedIn, openLoginPrompt: () => auth.openLoginPrompt(),
+    switchFailedMsg: t('deployMode.switchFailed'),
+  })
+  useWsLifecycleLog()
+  const { authDialogs, closeDialog } = useAppAuthDialogs()
 
   // 页面切换入场动画：切到目标页时，页面内容淡入 + 轻微上移
   useEffect(() => {
@@ -100,16 +80,17 @@ function AppContent() {
   }, [activeTab])
   const hasNewVersion = updateState.updateResult?.hasUpdate === true
 
-  const [authDialogs, setAuthDialogs] = useState<{ ip: string; resolve: (pwd: string) => void }[]>([])
-  const [switching, setSwitching] = useState<DeployMode | null>(null)
-
   useEffect(() => {
     AppService.GetVersion().then((v: string) => setVersion(v)).catch(() => {})
   }, [])
 
-  // 模式切换后若停在被隐藏的 tab，回落到该模式下第一个可见 tab
-  // （tabVisible 与导航渲染同源；v4 下 maintenance 不可见，回落到 host）。
+  // 模式切换落点：V3（本地/公网）及 V2 默认进入「主机」tab（maintenance），不停留在云机 tab；
+  // v4（tebox）无主机 tab，回落到该模式下第一个可见 tab（host 云机）。
   useEffect(() => {
+    if (deployMode !== 'v4') {
+      setActiveTab('maintenance')
+      return
+    }
     if (!tabVisible(activeTab, deployMode)) {
       const firstVisible = tabs.find(tab => tabVisible(tab.id, deployMode))
       if (firstVisible) setActiveTab(firstVisible.id)
@@ -131,93 +112,13 @@ function AppContent() {
       await authLogin(u, p, r)
       authCloseLoginPrompt()
       setLoginError('')
-    } catch (err: any) {
-      setLoginError(err?.message || String(err))
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setLoginError(msg)
     } finally {
       setLoginLoading(false)
     }
   }
-
-  const switchDeployMode = async (mode: DeployMode) => {
-    if (mode === deployMode || switching) return
-    // 公网模式必须登录：未登录时弹登录弹窗并拦截切换
-    if (mode === 'public' && !authLoggedIn) {
-      auth.openLoginPrompt()
-      return
-    }
-    setSwitching(mode)
-    const finish = () => {
-      setSwitching(null)
-      // 刷新部署模式 state（不再 reload 页面，需手动同步 context）
-      refreshDeployMode()
-    }
-    // 切模式期间设备列表区域显示加载中（替代上一个模式的残留列表）：
-    // 收到新模式首个**非空** devicelist:updated 即解除；15 秒兜底自动解除。
-    // 不接受空列表解除：切换瞬间的残余状态上报可能 emit 空/旧列表（把已渲染
-    // 数据清空并提前取消加载态，用户看到「加载很久还是空的」）——空列表语义
-    // 交给 15s 兜底（缓存确实为空时多等几秒显示空态，可接受）。
-    // v4 的发现已接入（UDP 7678 广播 + 8088 /health 验证，见 discover_service_core.go
-    // 的 v4 分支）：空列表 = 本轮扫描没发现设备，对 v4 来说同样是「确定的结果」而不是
-    // 「还没加载完」，所以 v4 接受空列表解除遮罩（否则每次切到 v4 都要等满 15s 兜底）。
-    setModeLoading(true)
-    const emptyListOk = mode === 'v4'
-    let loadingDone = false
-    let offLoading = () => {}
-    let loadingTimer: ReturnType<typeof setTimeout> | undefined
-    const finishLoading = () => {
-      if (loadingDone) return
-      loadingDone = true
-      offLoading()
-      if (loadingTimer !== undefined) clearTimeout(loadingTimer)
-      setModeLoading(false)
-    }
-    offLoading = Events.On('devicelist:updated', (ev: any) => {
-      const list = ev?.data ?? ev
-      if (!Array.isArray(list)) return
-      if (list.length === 0 && !emptyListOk) return
-      finishLoading()
-    })
-    loadingTimer = setTimeout(finishLoading, 15000)
-    try {
-      // 后端已非阻塞化：SetDeployMode 只做内存切换 + 清缓存 + 事件通知，
-      // 登录/首轮发现全在后台 goroutine——这里快速返回，不阻塞整体操作。
-      await AppService.SetDeployMode(mode)
-      finish()
-    } catch (e) {
-      console.error(t('deployMode.switchFailed'), e)
-      finishLoading()
-      finish()
-    }
-  }
-
-  useEffect(() => {
-    setAuthDialogRenderer((dialogs) => {
-      setAuthDialogs(prev => [...prev, ...dialogs])
-    })
-  }, [])
-
-  // WS 事件推送日志 → 浏览器 console（调试观察用：设备连接状态与事件流）。
-  // 节流：千台规模事件流可达几十条/s，console 渲染（尤其 DevTools 开启时）
-  // 会吃满渲染进程——每秒最多 3 条，超出的静默丢弃（调试观察够用）。
-  // V3（eventws:log）与 V4（v4ws:log）两条通道共用同一节流器与输出格式。
-  useEffect(() => {
-    let lastLogAt = 0
-    let dropped = 0
-    const log = (ev: any) => {
-      const now = performance.now()
-      if (now - lastLogAt < 333) {
-        dropped++
-        return
-      }
-      lastLogAt = now
-      const payload = ev?.data ?? ev
-      console.log(`[ws] ${payload?.deviceId ?? ''} ${payload?.line ?? ''}${dropped > 0 ? ` (已略过${dropped}条)` : ''}`)
-      dropped = 0
-    }
-    const off = Events.On('eventws:log', log)
-    const offV4 = Events.On('v4ws:log', log)
-    return () => { off(); offV4() }
-  }, [])
 
   const show = (tab: TabId) => activeTab === tab ? '' : 'none'
   // 懒挂载的 Tab 容器：未访问过的 Tab 不渲染；已挂载的靠 display 切换（keep-alive）。
@@ -229,8 +130,14 @@ function AppContent() {
     ) : null
   )
 
+  // 稳定 NavigationProvider value 引用：避免 AppContent 每次渲染都造新对象击穿全仓 43 处消费者
+  const navValue = useMemo(
+    () => Object.assign((tab: TabId) => setActiveTab(tab), { activeTab }),
+    [activeTab],
+  )
+
   return (
-    <NavigationProvider value={Object.assign(setActiveTab, { activeTab })}>
+    <NavigationProvider value={navValue}>
     <AuthProvider value={auth}>
     <UpdateProvider value={updateState}>
     <div className="flex flex-col h-screen overflow-hidden bg-white text-gray-800">
@@ -314,6 +221,10 @@ function AppContent() {
           </button>
         </div>
       </header>
+      {/* WebView2 过旧警告条：标题栏正下方，amber 底，不阻塞使用（样式可能烂但还能点） */}
+      {webview.info && shouldShowWebviewWarning(webview.info, webview.dismissed) && (
+        <WebviewWarningBar info={webview.info} onDismiss={webview.dismiss} />
+      )}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* 左侧竖导航（原样）：竖排 tabs + 底部登录状态/设置 */}
         <nav className="w-[76px] bg-gray-50 border-r border-gray-200 flex flex-col items-center shrink-0 pt-2">
@@ -361,6 +272,7 @@ function AppContent() {
             {tabPane('host', <HostManagement />)}
             {tabPane('rom', <RomPage />)}
             {tabPane('backup', <BackupManagement />)}
+            {tabPane('firmware', <FirmwarePage />)}
             {tabPane('mirror', deployMode === 'v2' ? <V2MirrorManagement /> : <MirrorManagement />)}
             {tabPane('payment', <PaymentPage />)}
             {tabPane('vpc', <VpcManagement />)}
@@ -369,7 +281,7 @@ function AppContent() {
             {tabPane('agent', <AgentPage />)}
             {tabPane('diskless', <DisklessPage />)}
             {tabPane('stream', <StreamManagement />)}
-            {tabPane('settings', <SettingsPage />)}
+            {tabPane('settings', <SettingsPage webviewInfo={webview.info} />)}
           </div>
         </div>
       </div>
@@ -378,8 +290,8 @@ function AppContent() {
       <PaymentLogin open={authLoginPromptOpen} loading={loginLoading} error={loginError} onLogin={handleGlobalLogin} onClose={authCloseLoginPrompt} />
       {authDialogs.map((d, i) => (
         <AuthDialog key={`${d.ip}-${i}`} deviceIP={d.ip}
-          onConfirm={(pwd: string) => { d.resolve(pwd); setAuthDialogs(prev => prev.filter((_, idx) => idx !== i)) }}
-          onCancel={() => { d.resolve(''); setAuthDialogs(prev => prev.filter((_, idx) => idx !== i)) }} />
+          onConfirm={(pwd: string) => closeDialog(i, pwd)}
+          onCancel={() => closeDialog(i, '')} />
       ))}
     </div>
     </UpdateProvider>
@@ -388,6 +300,7 @@ function AppContent() {
   )
 }
 
+/** 应用根组件：任务队列 Provider + 部署模式状态，挂 AppContent 与全局任务弹窗。 */
 function App() {
   const deployState = useDeployModeState()
   return (

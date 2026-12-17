@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -31,12 +32,12 @@ var (
 )
 
 type wgcProcsT struct {
-	init       uintptr
-	grab       uintptr
-	close      uintptr
-	initMon    uintptr // D3D11R_WgcInitMonitor（新 dll，screenWindowRect 源用）
-	frameSize  uintptr // D3D11R_WgcFrameSize
-	grabRect   uintptr // D3D11R_WgcGrabFrameRect
+	init      uintptr
+	grab      uintptr
+	close     uintptr
+	initMon   uintptr // D3D11R_WgcInitMonitor（新 dll，screenWindowRect 源用）
+	frameSize uintptr // D3D11R_WgcFrameSize
+	grabRect  uintptr // D3D11R_WgcGrabFrameRect
 }
 
 // loadWgcProcs 惰性解析 dll 的 Wgc* 导出（复用 d3d11_renderer.go 已加载的库）。
@@ -121,47 +122,64 @@ func wgcGrabFrame(hwnd uintptr) (bgra []byte, w, h int32) {
 		}
 		wgc.hwnd = hwnd
 	}
-	// 先试探尺寸：grab 需要调用方提供缓冲。用一次小缓冲探测会失败，
-	// 改为直接传 4K 上限缓冲（32MB）——WGC 帧最大也就屏尺寸，够用。
-	const maxBuf = 3840 * 2160 * 4
-	if cap(wgc.buf) < maxBuf {
-		wgc.buf = make([]byte, maxBuf)
+	// 按需扩容 WGC 缓冲（初值 4MB，遇 -3 翻倍直至 4K 上限 32MB），
+	// 避免一上来静态占掉 32MB（进程 GOMEMLIMIT 仅 64MB）。
+	const (
+		initBuf = 4 * 1024 * 1024
+		maxBuf  = 3840 * 2160 * 4
+	)
+	if len(wgc.buf) == 0 {
+		wgc.buf = make([]byte, initBuf)
 	}
 	var fw, fh int32
-	ret, _, _ := purego.SyscallN(wgcProcs.grab,
-		uintptr(unsafe.Pointer(&wgc.buf[0])), uintptr(maxBuf),
-		uintptr(unsafe.Pointer(&fw)), uintptr(unsafe.Pointer(&fh)))
-	switch int32(ret) {
-	case 0:
-		if fw <= 0 || fh <= 0 || int(fw)*int(fh)*4 > maxBuf {
+	for {
+		ret, _, _ := purego.SyscallN(wgcProcs.grab,
+			uintptr(unsafe.Pointer(&wgc.buf[0])), uintptr(len(wgc.buf)),
+			uintptr(unsafe.Pointer(&fw)), uintptr(unsafe.Pointer(&fh)))
+		switch int32(ret) {
+		case 0:
+			need := int(fw) * int(fh) * 4
+			if fw <= 0 || fh <= 0 || need > len(wgc.buf) {
+				return nil, 0, 0
+			}
+			// 复用独立返回缓冲，避免每帧分配数 MB 切片打爆 GC
+			if cap(wgc.outBuf) < need {
+				wgc.outBuf = make([]byte, need)
+			}
+			out := wgc.outBuf[:need]
+			copy(out, wgc.buf[:need])
+			return out, fw, fh
+		case -1: // 暂无新帧
+			return nil, 0, 0
+		case -3: // 缓冲不足：翻倍扩容并重试（上限 4K）
+			if len(wgc.buf) >= maxBuf {
+				logf("[wgc] grab: buffer too small even at max %d", maxBuf)
+				return nil, 0, 0
+			}
+			next := len(wgc.buf) * 2
+			if next > maxBuf {
+				next = maxBuf
+			}
+			wgc.buf = make([]byte, next)
+			continue
+		default:
 			return nil, 0, 0
 		}
-		out := make([]byte, int(fw)*int(fh)*4)
-		copy(out, wgc.buf[:len(out)])
-		return out, fw, fh
-	case -1: // 暂无新帧
-		return nil, 0, 0
-	case -3: // 缓冲不足（超大屏）：报告失败，不重试
-		logf("[wgc] grab: buffer too small")
-		return nil, 0, 0
-	default:
-		return nil, 0, 0
 	}
 }
 
-// wgcShutdownPlayer 关闭 wgc session（推流停止时调用，避免占用）。
+// wgcShutdownPlayer 关闭 wgc session 并释放复用缓冲（推流停止时调用，避免占用内存与黄框）。
 func wgcShutdownPlayer() {
 	loadWgcProcs()
-	if wgcProcs.close == 0 {
-		return
-	}
 	wgc.mu.Lock()
 	defer wgc.mu.Unlock()
-	if wgc.hwnd != 0 || wgc.inited {
+	if wgcProcs.close != 0 && (wgc.hwnd != 0 || wgc.inited) {
 		purego.SyscallN(wgcProcs.close)
 		wgc.hwnd = 0
 		wgc.inited = false
 	}
+	wgc.buf = nil
+	wgc.outBuf = nil
 }
 
 // ─── screenWindowRect 源的 monitor 模式（camera_push_winrect.go 调用）───
@@ -227,56 +245,81 @@ type wgcState struct {
 	hwnd   uintptr // 当前 session 的目标窗口（0=init 失败或未建）
 	inited bool    // dll 侧是否建过 session（init 失败后也须 close 复位）
 	buf    []byte
+	outBuf []byte
 }
 
 var wgc wgcState
 
+// occludedEnumCtx EnumWindows 同步枚举上下文（通过 lParam 传入，避免每帧 syscall.NewCallback 泄漏）。
+type occludedEnumCtx struct {
+	playerHwnd uintptr
+	playerRect tagRECT
+	selfPID    uint32
+	found      uintptr
+}
+
+var (
+	occludedCBOnce sync.Once
+	occludedCB     uintptr
+)
+
+// rectsIntersect 判定两个屏幕矩形是否相交（正面积重叠）。
+func rectsIntersect(a, b tagRECT) bool {
+	return !(a.Right <= b.Left || a.Left >= b.Right ||
+		a.Bottom <= b.Top || a.Top >= b.Bottom)
+}
+
+func enumOccludedWindowProc(hwnd uintptr, lParam uintptr) uintptr {
+	ctx := (*occludedEnumCtx)(unsafe.Pointer(lParam))
+	if hwnd == ctx.playerHwnd {
+		return 1 // 继续枚举
+	}
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+		return 1
+	}
+	// 排除工具窗/无标题窗（二维码通常在正常应用窗口里）
+	len_, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	if len_ == 0 {
+		return 1
+	}
+	// 排除本进程（播放器自己的子窗口/WebView）
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == ctx.selfPID {
+		return 1
+	}
+	var rc tagRECT
+	if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); r == 0 {
+		return 1
+	}
+	// 修正相交判定（原代码误写 rc.Bottom >= playerRect.Bottom，会过滤掉所有比播放器更高/更靠下的窗口）
+	if !rectsIntersect(rc, ctx.playerRect) {
+		return 1
+	}
+	ctx.found = hwnd
+	return 0 // 停止枚举（z 序最高者已找到）
+}
+
 // findOccludedWindow 自动选「被投屏窗口盖住」的目标：
 // 枚举顶层窗口，取与播放器窗口矩形相交、可见、非本进程、有标题的
 // 顶层窗口中 z 序最高者（EnumWindows 自顶向下遍历，第一个命中即最高）。
-// 找不到返回 0（帧泵停帧并提示）。
+// 回调仅注册一次（sync.Once），彻底根治 15fps 推流 2 分钟后触及 Windows 2000 回调槽位上限 panic。
 func findOccludedWindow(playerHwnd uintptr) uintptr {
 	var playerRect tagRECT
 	if r, _, _ := procGetWindowRect.Call(playerHwnd, uintptr(unsafe.Pointer(&playerRect))); r == 0 {
 		return 0
 	}
-	selfPID := windows.GetCurrentProcessId()
-
-	type hit struct{ hwnd uintptr }
-	var found hit
-	cb := syscall.NewCallback(func(hwnd uintptr, lParam uintptr) uintptr {
-		if hwnd == playerHwnd {
-			return 1 // 继续枚举
-		}
-		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
-			return 1
-		}
-		// 排除工具窗/无标题窗（二维码通常在正常应用窗口里）
-		len_, _, _ := procGetWindowTextLengthW.Call(hwnd)
-		if len_ == 0 {
-			return 1
-		}
-		// 排除本进程（播放器自己的子窗口/WebView）
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if pid == selfPID {
-			return 1
-		}
-		var rc tagRECT
-		if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); r == 0 {
-			return 1
-		}
-		// 矩形相交判定
-		if rc.Right <= playerRect.Left || rc.Left >= playerRect.Right ||
-			rc.Bottom <= playerRect.Top || rc.Bottom >= playerRect.Bottom {
-			return 1
-		}
-		// 排除 cloaked（UWP 挂起等）——简单用 DWM 宽度>0 已隐含，这里不引入 dwmapi
-		found.hwnd = hwnd
-		return 0 // 停止枚举（z 序最高者已找到）
+	occludedCBOnce.Do(func() {
+		occludedCB = syscall.NewCallback(enumOccludedWindowProc)
 	})
-	procEnumWindows.Call(cb, 0)
-	return found.hwnd
+	ctx := occludedEnumCtx{
+		playerHwnd: playerHwnd,
+		playerRect: playerRect,
+		selfPID:    windows.GetCurrentProcessId(),
+	}
+	procEnumWindows.Call(occludedCB, uintptr(unsafe.Pointer(&ctx)))
+	runtime.KeepAlive(&ctx)
+	return ctx.found
 }
 
 // 窗口标题长度（wgcFilter 用）

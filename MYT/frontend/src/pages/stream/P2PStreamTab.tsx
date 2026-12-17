@@ -1,8 +1,9 @@
 // 点对点 Tab：添加弹窗（设备/云机/端口/备注/分辨率）+ 列表（含云机列）+ 行内启停完整链路。
 import { useState, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../components/Toast'
-import { useAndroidNotes } from '../../hooks/useNoteSync'
+import { showToast } from '../../components/ui/Toast'
+import { isMac } from '../../utils/auth/platform'
+import { useAndroidNotes } from '../../hooks/device/useNoteSync'
 import { distributionDisplayName } from './androidName'
 import type { DeviceState } from '../../types/index'
 import type { useStreamManager } from './useStreamManager'
@@ -19,6 +20,7 @@ interface Props {
   devices: DeviceState[]
 }
 
+/** 流媒体页 P2P Tab：P2P 流列表与启停。 */
 export default function P2PStreamTab({ mgr, devices }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
@@ -31,6 +33,7 @@ export default function P2PStreamTab({ mgr, devices }: Props) {
   )
 
   const handleStart = async (item: Distribution) => {
+    if (isMac) { showToast(t('stream:p2p.startBlocked'), 'error'); return }
     if (!item.p2pListenPort) { showToast(t('stream:p2p.missingListenPort'), 'error'); return }
     setBusyId(item.id)
     try {
@@ -65,6 +68,11 @@ export default function P2PStreamTab({ mgr, devices }: Props) {
 
   return (
     <div className="flex h-full flex-col gap-3">
+      {isMac && (
+        <div className="px-3 py-2 text-xs rounded-lg bg-amber-50 text-amber-600 border border-amber-200">
+          {t('stream:p2p.macUnsupported')}
+        </div>
+      )}
       <div>
         <button onClick={() => setDialogOpen(true)}
           className="px-3 py-1.5 text-xs bg-amber-500 text-white rounded-lg hover:bg-amber-600">

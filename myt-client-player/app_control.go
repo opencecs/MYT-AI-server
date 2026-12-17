@@ -29,8 +29,7 @@ func (a *App) startStallWatchdog() {
 }
 
 // onStallTick 每次 stallTimeout（默认 15s）到期检查一次。
-// 阈值设计：设备 heartbeat#5 保活推帧（playarg 传入），5s 阈值与心跳周期踩线，
-// 多窗口负载下心跳帧一延迟就误断连 → 重连风暴打爆设备。15s = 3 个心跳周期余量。
+// 阈值设计：采集端 vencoder(b_force_update=1) 持续推帧，15s 余量避免多窗口瞬时负载抖动误断连。
 // 两级恢复：回退软解（mpv force_fallback，只执行一次）→ 断连重连。
 // 回退软解在重连之前：GPU 硬解对该设备流不工作时，切 CPU 软解能出画面
 // （CPU 软解容错强，用户已验证稳定）；软解后仍无帧才断连重连。
@@ -52,8 +51,8 @@ func (a *App) onStallTick() {
 	}
 
 	// 第一级：回退软解（mpv force_fallback 等价物，只执行一次）。
-	// 当前硬解中 → 切 CPU 软解。软解容错强能出画面。
-	if !a.swFallbackDone.CompareAndSwap(false, true) {
+	// 当前硬解中 → 切 CPU 软解（经解码 OS 线程串行执行，安全无竞态）。
+	if a.swFallbackDone.CompareAndSwap(false, true) {
 		if dec := a.Decoder.Load(); dec != nil && !dec.IsSoftware() {
 			if dec.ReopenSoftware() {
 				logf("[fallback] GPU decode stalled %ds, switched to software decoding\n", int(noFrameFor.Seconds()))
@@ -207,10 +206,119 @@ func rewriteImageLevel(playarg string, level int) string {
 	return playarg + "#" + repl
 }
 
+// ToggleRotate 旋转按钮入口（侧边栏「横竖切换」）。
+//
+// tebox 模式：驱动三态用户覆盖 teboxUserRotOverride，与自动信号（元数据/
+// 宽高比兜底）叠加——
+//   - 无覆盖 → 强制到与当前显示方向相反的方向（竖显示→强横，横显示→强竖）；
+//   - 有覆盖 → 强制到与覆盖方向相反的方向；
+//   - 点出的新覆盖与「解除覆盖后的自动方向」相同 → 解除覆盖、恢复自动
+//     （保证用户再点一下总能回到流自动判定的方向）。
+//
+// 强制方向落地：强横 → Rotated=true + rotPortrait=true（渲染器 RotMode 2：
+// 竖帧转正显示、横帧直通——当前部署基座流恒竖屏、未来基座补上 GPU 预旋转
+// 流变横屏分辨率时自动退化为直通，两种形态都正确）；强竖 → Rotated=false +
+// rotPortrait=false。旧实现的 portrait=teboxRotMeta 判定在旧形态（无元数据）
+// 下为 false → mode 1 要求横帧才转 → 竖屏帧被守卫挡住不转（2026-11-12
+// 「强制旋转没转+没铺满」的根因）。元数据形态下 mode 1 + 竖帧同样被挡。
+// 用户点了强制横，就应该横——统一走竖帧转正模式，不再赌流形态。
+//
+// RTSP/V3 模式：原语义不变——直接翻转 Rotated（画面布尔旋转）。
 func (a *App) ToggleRotate() {
+	if a.CastMode == CastModeTebox {
+		a.teboxToggleRotOverride()
+		return
+	}
+	// RTSP/V3 模式：翻转 Rotated，并记录相对设备端自动方向的手动覆盖状态
+	// （用户点回与设备一致方向时自动解除覆盖，设备再次转屏时也会自动解除覆盖）。
 	newVal := !a.Rotated.Load()
 	a.Rotated.Store(newVal)
 	a.setRendererRotation(newVal)
+	if devRot := a.rtspLastDeviceRot.Load(); devRot >= 0 {
+		var srcW, srcH int32
+		if s := a.activeScaler(); s != nil {
+			srcW, srcH = s.SourceSize()
+		}
+		autoRot := rtspWantRotated(byte(devRot), srcW, srcH)
+		a.rtspUserRotOverride.Store(newVal != autoRot)
+	}
+}
+
+// teboxToggleRotOverride tebox 强制旋转覆盖循环（见 ToggleRotate 注释）。
+// 取 teboxOrientationMu 保证与自动信号两路并发互斥（applyTeboxRotated 也持锁）。
+func (a *App) teboxToggleRotOverride() {
+	if !teboxOrientationMu.CompareAndSwap(false, true) {
+		return
+	}
+	defer teboxOrientationMu.Store(false)
+
+	// 解除覆盖后的自动方向：有自动记录用记录；尚无任何信号（流还没给方向
+	// 线索）退回当前显示方向——「解除」最少回到点按钮前看到的方向。
+	autoRot := a.Rotated.Load()
+	if a.teboxRotMeta.Load() || a.teboxAutoRotated.Load() || a.teboxAutoPortrait.Load() {
+		autoRot = a.teboxAutoRotated.Load()
+	}
+	autoPortrait := a.teboxAutoPortrait.Load()
+
+	switch a.teboxUserRotOverride.Load() {
+	case teboxRotOverrideNone:
+		// 无覆盖 → 强制到当前显示的反方向。
+		if a.Rotated.Load() {
+			a.teboxApplyOverride(teboxRotOverridePortrait)
+		} else {
+			a.teboxApplyOverride(teboxRotOverrideLandscape)
+		}
+	case teboxRotOverridePortrait:
+		// 强竖覆盖下再点：解除覆盖后自动方向本来就是竖 → 解除恢复自动；
+		// 否则翻转覆盖为强横。
+		if !autoRot && !autoPortrait {
+			a.teboxClearOverride(autoRot, autoPortrait)
+		} else {
+			a.teboxApplyOverride(teboxRotOverrideLandscape)
+		}
+	default: // teboxRotOverrideLandscape
+		// 强横覆盖下再点：解除覆盖后自动方向本来就是横 → 解除恢复自动；
+		// 否则翻转覆盖为强竖。
+		if autoRot || autoPortrait {
+			a.teboxClearOverride(autoRot, autoPortrait)
+		} else {
+			a.teboxApplyOverride(teboxRotOverridePortrait)
+		}
+	}
+}
+
+// teboxClearOverride 解除用户覆盖：把「解除后的方向」（自动记录，无记录时为
+// 当前显示方向）写入自动记录并恢复自动模式——applyTeboxRotated 幂等，解除时
+// 画面方向不跳变；后续自动信号按普通路径重新判定。
+func (a *App) teboxClearOverride(autoRot, autoPortrait bool) {
+	a.teboxAutoRotated.Store(autoRot)
+	a.teboxAutoPortrait.Store(autoPortrait)
+	a.teboxApplyOverride(teboxRotOverrideNone)
+}
+
+// teboxApplyOverride 落地覆盖值（CAS 已持有）：无覆盖=立即恢复自动信号记录的
+// 方向并清掉记录（后续自动信号到达时按普通路径重新接管）；有覆盖=按覆盖方向
+// 强制渲染开关（applyTeboxRotated 驱动渲染器 + 鼠标映射，与自动路径同机制）。
+func (a *App) teboxApplyOverride(v int32) {
+	a.teboxUserRotOverride.Store(v)
+	if v == teboxRotOverrideNone {
+		// 恢复自动：立即把记录中的自动结论落地（applyTeboxRotated 幂等，同值
+		// 不重算），再清记录——下一帧自动信号按普通路径重新判定落地。
+		autoRot := a.teboxAutoRotated.Load()
+		autoPortrait := a.teboxAutoPortrait.Load()
+		a.teboxAutoRotated.Store(false)
+		a.teboxAutoPortrait.Store(false)
+		a.applyTeboxRotated(autoRot, autoPortrait, "user-override-clear")
+		logf("[tebox] user rotation override cleared, auto rotated=%v portrait=%v\n", autoRot, autoPortrait)
+		return
+	}
+
+	if v == teboxRotOverridePortrait {
+		a.applyTeboxRotated(false, false, "user-override-portrait")
+		return
+	}
+	// 强横：统一 rotPortrait=true（RotMode 2 竖帧转正/横帧直通）。
+	a.applyTeboxRotated(true, true, "user-override-landscape")
 }
 
 func (a *App) saveScreenshot() {

@@ -17,6 +17,7 @@
     "selectAuthPending": "选认证中",
     "submitting": "提交中…",
     "upgrade": "升级 SDK（{{count}}）",
+    "upgradeBad": "更新 SDK",
     "remove": "移除设备（{{count}}）",
     "upgradeQueued": "SDK 升级任务已提交，可在任务面板查看进度",
     "upgradeFailed": "提交失败，请稍后重试",
@@ -28,18 +29,48 @@
     "formatTitle": "批量格式化磁盘",
     "formatMsg": "将对 {{count}} 台在线设备执行格式化磁盘。\n\n设备上全部云机容器及数据将被删除且不可恢复，设备将自动重启。",
     "formatQueued": "已提交 {{count}} 台设备的格式化任务，可在任务面板查看进度",
-    "formatFailed": "提交失败，请稍后重试"
+    "formatFailed": "提交失败，请稍后重试",
+    "exportList": "导出列表（{{count}}）",
+    "exportSuccess": "已导出 {{count}} 个 IP 到 {{path}}",
+    "exportFailed": "导出失败，请稍后重试",
+    "exportEmpty": "勾选的设备没有可导出的 IP"
   },
   "rebootTitle": "重启设备",
   "rebootMsg": "确定要重启设备 {{ip}} 吗？\n\n设备将在约2分钟后恢复，期间无法访问。",
   "rebootSuccess": "重启指令已发送",
   "rebootFailed": "重启失败: {{message}}",
-  "teboxInstall": {
-    "menuItem": "tebox 安装",
-    "confirmTitle": "安装 tebox SDK",
-    "confirmMsg": "确定要在设备 {{ip}} 上安装 tobox_player SDK 吗？\n\n将通过 SSH 上传安装脚本与安装包（约 8MB）并执行安装，全程约 2-5 分钟，安装期间设备可正常使用。",
-    "confirmBtn": "开始安装",
-    "queued": "tebox SDK 安装任务已提交，可在任务面板查看进度",
+  "tebox": {
+    "menuItem": "tebox 插件",
+    "title": "tebox 插件",
+    "desc": "设备上的 tebox SDK（tobox_player），经 9000 端口的 admin 管理入口（全量透明反代）供云机实例管理。安装从发布站拉取基座镜像并在设备上重建基座容器（SDK 由容器内程序管理），镜像数百 MB 级，全程约 5-15 分钟，安装期间设备可正常使用。",
+    "querying": "查询中...",
+    "statusInstalled": "tebox SDK 已安装",
+    "statusNotInstalled": "tebox SDK 未安装",
+    "labelStatus": "状态",
+    "labelVersion": "版本",
+    "labelInstances": "实例数",
+    "valueInstalled": "已安装",
+    "valueNotInstalled": "未安装",
+    "valueDetecting": "检测中...",
+    "valueUnknown": "未知",
+    "valueDash": "—",
+    "taskActive": "任务进行中：{{stage}}{{detail}}（详情见任务面板，完成后自动刷新状态）",
+    "action": {
+      "install": "安装",
+      "clean": "删除 tebox"
+    },
+    "install": {
+      "queued": "tebox SDK 安装任务已提交，可在任务面板查看进度"
+    },
+    "clean": {
+      "queued": "tebox 删除任务已提交，可在任务面板查看进度"
+    },
+    "installConfirmTitle": "安装 tebox SDK",
+    "installConfirmMsg": "确定要在设备 {{ip}} 上安装 tobox_player SDK 吗？\n\n将从发布站拉取基座镜像并在设备上重建基座容器（镜像数百 MB 级，全程约 5-15 分钟），安装期间设备可正常使用。",
+    "installConfirmBtn": "开始安装",
+    "cleanConfirmTitle": "删除 tebox（含全部云机数据）",
+    "cleanConfirmMsg": "确定要删除设备 {{ip}} 上的 tebox 吗？此操作不可恢复！\n\n将删除：tebox 基座容器、全部 {{count}} 个云机容器及数据、tebox 相关镜像、/mmc/tebox 数据目录（含云机用户数据与应用数据），并清理宿主 SDK 残留（/home/user/tobox_player、crontab 自启、残留进程）。\n\n删除后所有云机数据无法找回，重新安装 tebox 也不会恢复。",
+    "cleanConfirmBtn": "确认删除",
     "submitFailed": "提交失败: {{message}}"
   },
   "ui": {
@@ -77,10 +108,42 @@
   "penetration": {
     "title": "公网穿透",
     "frpTitle": "frp 公网穿透",
-    "vpnTitle": "VPN 穿透",
+    "vpnTitle": "远控插件（VPN 穿透）",
     "vpn": {
       "desc": "在设备上安装 VPN 客户端，通过 VPN 隧道远程访问设备网络",
-      "unsupportedV4": "tebox 模式暂不支持 VPN 穿透，可使用左侧 frp 公网穿透",
+      "unsupportedV4": "tebox 模式暂不支持 VPN 穿透，可使用「公网穿透」（frp）",
+      "querying": "查询中...",
+      "executing": "执行中...",
+      "statusRunning": "VPN 客户端运行中",
+      "statusStopped": "VPN 客户端已安装，未运行",
+      "tooltipRunning": "已在运行",
+      "tooltipStopped": "未在运行",
+      "labelStatus": "状态",
+      "labelEnabled": "启用",
+      "valueRunning": "运行中",
+      "valueStopped": "已停止",
+      "valueNotInstalled": "未安装",
+      "valueEnabled": "已启用",
+      "valueDisabled": "未启用",
+      "valueDash": "—",
+      "lowSdk": "设备 SDK 版本过低（当前 {{version}}，需 ≥177），请先升级 SDK",
+      "action": {
+        "install": "安装",
+        "uninstall": "卸载",
+        "start": "启动",
+        "stop": "停止"
+      },
+      "toast": {
+        "success": "{{action}}成功",
+        "failed": "{{action}}失败: {{error}}"
+      }
+    }
+  },
+  "vpnTunnel": {
+    "title": "远控插件(VPN穿透)",
+    "vpn": {
+      "desc": "在设备上安装 VPN 客户端，通过 VPN 隧道远程访问设备网络",
+      "unsupportedV4": "tebox 模式暂不支持 VPN 穿透，可使用「公网穿透」（frp）",
       "querying": "查询中...",
       "executing": "执行中...",
       "statusRunning": "VPN 客户端运行中",
@@ -268,6 +331,8 @@
     "newPassword": "新密码",
     "confirmPassword": "确认密码",
     "passwordMismatch": "两次密码不一致",
+    "passwordFormatHint": "密码需为 6-18 位非空白字符",
+    "wrongCurrentPassword": "当前密码错误，认证失败",
     "enterCurrentPassword": "请输入当前密码",
     "setSuccess": "密码设置成功",
     "cleared": "密码已清除",

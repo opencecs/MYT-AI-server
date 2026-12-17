@@ -16,22 +16,25 @@ const maxConnections = 64
 const idleTimeout = 60 * time.Second
 
 type Session struct {
-	ID           uint32
-	Conn         net.Conn
-	IQN          string
-	InitiatorIQN string
-	StatSN       uint32
-	DataSN       uint32
-	ExpCmdSN     uint32
-	MaxCmdSN     uint32
-	Active       bool
-	LUNManager   LUNProvider
-	HeaderDig    bool
-	DataDig      bool
-	MaxRecvLen   uint32
-	IsDiscovery  bool
-	nextTTT      uint32 // R2T 的 Target Transfer Tag 递增生成器
-	done         chan struct{} // session 关闭时 close，供外部等待
+	ID                  uint32
+	Conn                net.Conn
+	IQN                 string
+	InitiatorIQN        string
+	StatSN              uint32
+	DataSN              uint32
+	ExpCmdSN            uint32
+	MaxCmdSN            uint32
+	Active              atomic.Bool
+	LUNManager          LUNProvider
+	HeaderDig           bool
+	DataDig             bool
+	MaxRecvLen          uint32 // Target 声明接收上限
+	InitiatorMaxRecvLen uint32 // Initiator 声明接收上限（Data-In 分片用）
+	MaxBurstLen         uint32 // 协商后的单次 Burst 上限
+	IsDiscovery         bool
+	nextTTT             uint32   // R2T 的 Target Transfer Tag 递增生成器
+	pendingPDUs         []*PDU   // 等待 Data-Out 期间缓存在队列中的并发 PDU
+	done                chan struct{} // session 关闭时 close，供外部等待
 }
 
 // TargetEntry 一个 IQN 对应的 LUN 提供者
@@ -52,6 +55,7 @@ type Target struct {
 	connCount   atomic.Int32
 }
 
+// NewTarget 创建 iSCSI Target 实例。
 func NewTarget(portal string, entries []*TargetEntry) *Target {
 	m := make(map[string]*TargetEntry, len(entries))
 	for _, e := range entries {
@@ -130,6 +134,7 @@ func (t *Target) CloseSession(iqn string) error {
 		t.mu.Unlock()
 		return fmt.Errorf("no active session for %s", iqn)
 	}
+	session.Active.Store(false)
 	session.Conn.Close()
 	delete(t.activeConns, iqn)
 	t.mu.Unlock()
@@ -145,6 +150,7 @@ func (t *Target) CloseSessionsByIQN(iqn string) int {
 		t.mu.Unlock()
 		return 0
 	}
+	session.Active.Store(false)
 	session.Conn.Close()
 	delete(t.activeConns, iqn)
 	t.mu.Unlock()
@@ -152,6 +158,7 @@ func (t *Target) CloseSessionsByIQN(iqn string) int {
 	return 1
 }
 
+// Start 启动 Target 监听。
 func (t *Target) Start() error {
 	listener, err := net.Listen("tcp", t.Portal)
 	if err != nil {
@@ -168,13 +175,39 @@ func (t *Target) Start() error {
 	return nil
 }
 
+// Stop 停止 Target，关闭所有活跃会话并带超时等待退出。
 func (t *Target) Stop() {
 	t.running.Store(false)
 	if t.Listener != nil {
 		t.Listener.Close()
 	}
+
+	t.mu.Lock()
+	sessions := make([]*Session, 0, len(t.activeConns))
+	for _, sess := range t.activeConns {
+		if sess != nil {
+			sess.Active.Store(false)
+			sess.Conn.Close()
+			sessions = append(sessions, sess)
+		}
+	}
+	t.mu.Unlock()
+
+	if len(sessions) == 0 {
+		return
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for _, sess := range sessions {
+		select {
+		case <-sess.done:
+		case <-deadline.C:
+			return
+		}
+	}
 }
 
+// IsRunning 返回 Target 是否运行中。
 func (t *Target) IsRunning() bool { return t.running.Load() }
 
 func (t *Target) acceptLoop() {
@@ -214,9 +247,11 @@ func (t *Target) handleConnection(conn net.Conn) {
 	}
 
 	session := &Session{
-		Conn:       conn,
-		MaxRecvLen: DefaultMaxRecvDataSegmentLength,
-		done:       make(chan struct{}),
+		Conn:                conn,
+		MaxRecvLen:          DefaultMaxRecvDataSegmentLength,
+		InitiatorMaxRecvLen: DefaultMaxRecvDataSegmentLength,
+		MaxBurstLen:         DefaultMaxBurstLength,
+		done:                make(chan struct{}),
 	}
 
 	// Cleanup activeConns on session end

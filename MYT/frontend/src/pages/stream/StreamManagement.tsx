@@ -1,7 +1,9 @@
+// 流媒体页壳（子 Tab 切换）。
+
 import { useState, useMemo, memo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { useOnlineDevices } from '../../hooks/useOnlineDevices'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { useOnlineDevices } from '../../hooks/device/list/useOnlineDevices'
 import { useStreamManager } from './useStreamManager'
 import ForwardStreamTab from './ForwardStreamTab'
 import P2PStreamTab from './P2PStreamTab'
@@ -21,6 +23,7 @@ const ALL_TABS: { key: StreamTab; label: string }[] = [
 // 公网模式不可用的 Tab（客户端无公网 IP，设备无法拉流 + exe 直连设备不可行）
 const PUBLIC_HIDDEN_TABS: StreamTab[] = ['forward', 'p2p']
 
+/** 流媒体页壳：转发/P2P/摄像头/分发子 Tab 切换。 */
 function StreamManagement() {
   const { t } = useTranslation()
   const { mode } = useDeployMode()

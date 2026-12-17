@@ -1,14 +1,19 @@
+// 批量操作状态 hook（设备选择/执行/结果聚合）。
+
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import { useTaskQueue } from '../../hooks/taskQueue/useTaskQueue'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { getDeviceId } from '../../utils/deviceId'
-import { cast } from '../../utils/cast'
-import { showToast } from '../../components/Toast'
-import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import { MIN_SDK_VERSION } from '../../hooks/useSdkVersions'
+import { useTaskQueueActions } from '../../hooks/taskQueue/useTaskQueue'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../utils/device/deviceId'
+import { cast } from '../../utils/screencast/cast'
+import { showToast } from '../../components/ui/Toast'
+import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import * as AppService from '../../../bindings/github.com/moyunteng/myt/appservice'
+import * as V2Service from '../../../bindings/github.com/moyunteng/myt/services/v2hostsvc/v2servicewrapper'
+import { MIN_SDK_VERSION, BAD_SDK_VERSIONS, runWithConcurrency } from '../../hooks/sdk/useSdkVersions'
+import { compareVersion } from '../../hooks/sdk/useSdkUpgradeConfirm'
 import type { DeviceState } from '../../types/index'
 
 export interface BatchOpsRow {
@@ -16,6 +21,9 @@ export interface BatchOpsRow {
   ip: string
   current: number
   latest: number | null
+  /** v2 模式：8000 myt-sdk-go-v2 当前版本与云端最新版（与 81 超级 SDK 独立） */
+  v2Current?: string
+  v2Latest?: string
   /** 仅在线设备可升级（离线/待认证提交了也执行不了）；离线/待认证可勾选，勾选后只参与「移除设备」 */
   upgradable: boolean
 }
@@ -50,17 +58,18 @@ export function useBatchOps(
 ) {
   const { t } = useTranslation()
   const { mode } = useDeployMode()
-  const { addTask } = useTaskQueue()
+  const { addTask } = useTaskQueueActions()
 
   const [loading, setLoading] = useState(true)
   /** 设备快照（挂载自拉 + devicelist:updated 全量替换） */
   const [devices, setDevices] = useState<DeviceState[]>([])
   /** 云端最新版本：一次全局查询（Go 侧 10 分钟缓存），失败/未知时 latest=null 只按 <MIN_SDK_VERSION 判定 */
   const [latest, setLatest] = useState<number | null>(null)
+  /** v2 模式专属：8000 V2 SDK（v2_box_sdk）最新版与逐台当前版本映射 */
+  const [v2Latest, setV2Latest] = useState<string>('')
+  const [v2Versions, setV2Versions] = useState<Record<string, string>>({})
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [submitting, setSubmitting] = useState(false)
-  const [confirmRemove, setConfirmRemove] = useState(false)
-  const [confirmFormatDisk, setConfirmFormatDisk] = useState(false)
   // 事件已到达标记：初次快照与 devicelist:updated 竞态时，慢的那份不覆盖新的
   // （否则弹窗刚打开就收到事件、随后初次快照返回，会把新设备又盖回旧列表）
   const sawEventRef = useRef(false)
@@ -75,10 +84,30 @@ export function useBatchOps(
         if (Array.isArray(raw)) list = raw.filter(inScope)
       } catch { /* 拉不到列表就出空态 */ }
       let cloudLatest: number | null = null
-      try {
-        const v = await SdkApiService.GetLatestSdkVersion() as number
-        if (v > 0) cloudLatest = v
-      } catch { /* 云端不可知，降级 */ }
+      let cloudLatestV2 = ''
+      const v2Map: Record<string, string> = {}
+      if (mode === 'v2') {
+        try {
+          cloudLatestV2 = ((await SdkApiService.GetLatestV2SdkVersion()) || '').trim()
+        } catch { /* 云端不可知 */ }
+        const onlineV2 = list.filter(d => d.state === 0 && d.ip)
+        await runWithConcurrency(onlineV2, 8, async (batch) => {
+          await Promise.allSettled(batch.map(async d => {
+            try {
+              const info = await SdkApiService.GetAPIVersionInfo(d.ip) as { stringCurrentVersion?: string; currentVersion?: number } | null
+              const cur = (info?.stringCurrentVersion ?? '').trim() || (info?.currentVersion ? String(info.currentVersion) : '')
+              v2Map[d.device_id || d.ip] = cur
+            } catch {
+              v2Map[d.device_id || d.ip] = ''
+            }
+          }))
+        })
+      } else {
+        try {
+          const v = await SdkApiService.GetLatestSdkVersion() as number
+          if (v > 0) cloudLatest = v
+        } catch { /* 云端不可知，降级 */ }
+      }
       if (cancelled) return
       // 初次快照期间若已收到 devicelist:updated（更新），不再用旧快照覆盖
       if (!sawEventRef.current) {
@@ -88,6 +117,8 @@ export function useBatchOps(
         setChecked(new Set())
       }
       setLatest(cloudLatest)
+      setV2Latest(cloudLatestV2)
+      setV2Versions(v2Map)
       setLoading(false)
     }
     run()
@@ -119,12 +150,21 @@ export function useBatchOps(
   const rows = useMemo<BatchOpsRow[]>(() => {
     const sorted = [...devices].sort((a, b) => Number(a.state !== 0) - Number(b.state !== 0))
     return sorted.map(device => {
+      if (mode === 'v2') {
+        const v2Current = v2Versions[device.device_id || device.ip] ?? ''
+        // v2 模式升级态按 8000 V2 SDK（v2_box_sdk）判断：未安装或低于云端最新版均可更新
+        const upgradable = device.state === 0 && Boolean(device.ip) && Boolean(v2Latest)
+          && (!v2Current || compareVersion(v2Latest, v2Current) > 0)
+        return { device, ip: device.ip || getDeviceId(device, mode), current: 0, latest: null, v2Current, v2Latest, upgradable }
+      }
       const current = sdkVersions[device.device_id] ?? 0
+      // 黑名单短路：坏版本（如 233）即使云端未知（latest=null）也判可升级——
+      // 否则「current≥208 且 latest 未知」的坏版本设备永远不可升级
       const upgradable = device.state === 0
-        && ((current > 0 && current < MIN_SDK_VERSION) || (latest != null && latest > current))
+        && ((current > 0 && (BAD_SDK_VERSIONS.has(current) || current < MIN_SDK_VERSION)) || (latest != null && latest > current))
       return { device, ip: getDeviceId(device, mode) || device.ip, current, latest, upgradable }
     })
-  }, [devices, sdkVersions, latest, mode])
+  }, [devices, sdkVersions, latest, v2Versions, v2Latest, mode])
 
   const toggle = (id: string) => {
     setChecked(prev => {
@@ -171,16 +211,58 @@ export function useBatchOps(
     if (targets.length === 0 || submitting) return
     setSubmitting(true)
     try {
-      await addTask({
-        type: 'sdkUpgrade',
-        targets: targets.map(r => ({ deviceIp: r.ip, name: r.device.device_id })),
-        deviceIps: targets.map(r => r.ip),
-        total: targets.length,
-      })
+      if (mode === 'v2') {
+        // v2 模式：8000 V2 SDK 走 SubmitSdkInstallTask（按真实 IP 并发安装指定 v2_box_sdk 版本）
+        const ips = targets.map(r => r.device.ip).filter(Boolean)
+        if (ips.length === 0 || !v2Latest) throw new Error('missing v2 targets or latest version')
+        await SdkApiService.SubmitSdkInstallTask(ips, v2Latest)
+      } else {
+        await addTask({
+          type: 'sdkUpgrade',
+          targets: targets.map(r => ({ deviceIp: r.ip, name: r.device.device_id })),
+          deviceIps: targets.map(r => r.ip),
+          total: targets.length,
+        })
+      }
       showToast(t('maintenance:batchOps.upgradeQueued'), 'success')
       onClose()
     } catch {
       showToast(t('maintenance:batchOps.upgradeFailed'), 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  /** v2 专属：81 超级 SDK 批量安装/更新（与 8000 V2 SDK 完全独立） */
+  const submitSuperSdkAction = async () => {
+    const targets = rows.filter(r => checked.has(rowKey(r)) && r.device.state === 0 && Boolean(r.device.ip))
+    if (targets.length === 0 || submitting) return
+    setSubmitting(true)
+    try {
+      const needInstall = targets.filter(r => r.device.super_sdk_ready !== true)
+      const needUpdate = targets.filter(r => r.device.super_sdk_ready === true)
+      let submitted = 0
+      for (const r of needInstall) {
+        const did = getDeviceId(r.device, 'v2') || r.device.ip
+        try {
+          await V2Service.InstallSuperSdk(did)
+          submitted++
+        } catch { /* 单台已就绪或提交失败不阻断其他台 */ }
+      }
+      if (needUpdate.length > 0) {
+        await addTask({
+          type: 'sdkUpgrade',
+          targets: needUpdate.map(r => ({ deviceIp: r.device.ip, name: r.device.device_id })),
+          deviceIps: needUpdate.map(r => r.device.ip),
+          total: needUpdate.length,
+        })
+        submitted += needUpdate.length
+      }
+      if (submitted === 0) throw new Error('no super sdk task submitted')
+      showToast(`已提交 ${submitted} 台超级 SDK (81) 安装/更新任务`, 'success')
+      onClose()
+    } catch {
+      showToast('提交超级 SDK (81) 任务失败', 'error')
     } finally {
       setSubmitting(false)
     }
@@ -191,7 +273,6 @@ export function useBatchOps(
     const ids = rows.filter(r => checked.has(rowKey(r))).map(r => r.device.device_id).filter(Boolean)
     if (ids.length === 0 || submitting) return
     setSubmitting(true)
-    setConfirmRemove(false)
     try {
       await DiscoverService.DeleteDevices(JSON.stringify(ids))
       showToast(t('maintenance:batchOps.removeSuccess', { count: ids.length }), 'success')
@@ -206,11 +287,31 @@ export function useBatchOps(
   /** 勾选中且在线（state===0）的行数：格式化只作用于在线设备（与单台口径一致） */
   const onlineCheckedCount = rows.filter(r => checked.has(rowKey(r)) && r.device.state === 0).length
 
+  /** 导出勾选设备的 IP 列表（每行一个，系统保存对话框存 txt）；用户取消不提示 */
+  const exportCheckedIPs = async () => {
+    const targets = rows.filter(r => checked.has(rowKey(r)))
+    if (targets.length === 0 || submitting) return
+    // 优先真实 IP（public 模式下 row.ip 是 device_id，device.ip 才是局域网地址）
+    const ips = targets.map(r => r.device.ip || r.ip).filter(Boolean)
+    if (ips.length === 0) {
+      showToast(t('maintenance:batchOps.exportEmpty'), 'error')
+      return
+    }
+    setSubmitting(true)
+    try {
+      const savedPath = await AppService.ExportDeviceIPs(ips)
+      if (savedPath) showToast(t('maintenance:batchOps.exportSuccess', { count: ips.length, path: savedPath }), 'success')
+    } catch {
+      showToast(t('maintenance:batchOps.exportFailed'), 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const submitFormatDisk = async () => {
     const targets = rows.filter(r => checked.has(rowKey(r)) && r.device.state === 0)
     if (targets.length === 0 || submitting) return
     setSubmitting(true)
-    setConfirmFormatDisk(false)
     try {
       await addTask({
         type: 'formatDisk',
@@ -228,7 +329,7 @@ export function useBatchOps(
   }
 
   return {
-    loading, rows, checked, submitting, confirmRemove, confirmFormatDisk,
-    setConfirmRemove, setConfirmFormatDisk, toggle, toggleAll, selectOffline, selectAuthPending, upgradableChecked, onlineCheckedCount, submitUpgrade, submitRemove, submitFormatDisk,
+    loading, rows, checked, submitting,
+    toggle, toggleAll, selectOffline, selectAuthPending, upgradableChecked, onlineCheckedCount, submitUpgrade, submitSuperSdkAction, submitRemove, submitFormatDisk, exportCheckedIPs,
   }
 }

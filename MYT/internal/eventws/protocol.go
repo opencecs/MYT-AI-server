@@ -79,7 +79,9 @@ type SnapshotItem struct {
 	MemLimit     int64                           `json:"memLimit"`
 	DiskUsage    int64                           `json:"diskUsage"`
 	// Tags 容器标签（快照复用 GET /android 列表项，字段随设备端下发；无标签为空数组）
-	Tags         []string                        `json:"tags"`
+	Tags []string `json:"tags"`
+	// AndroidType 实例形态（V2 镜像容器非空，V1 为空；旧固件缺失→零值，按 V1 处理）
+	AndroidType string `json:"androidType"`
 }
 
 // SnapshotFrame 建连第二帧 / resync 响应：整体覆盖本地容器状态。

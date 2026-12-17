@@ -10,7 +10,8 @@ import (
 // RandomizeDeviceInfoOptions 容器异步随机设备信息接口参数。
 //
 // 对应 MYTOS API: GET /modifydev?cmd=2[&isasync=true][&isSpecifiedModel=true&modelId=N]
-//   [&language=xx][&random_abroad=true][&modifymac=true][&userip=1.2.3.4]
+//
+//	[&language=xx][&random_abroad=true][&modifymac=true][&userip=1.2.3.4]
 //
 // 与模拟器的 /android/switchModel 完全独立，不要复用。
 type RandomizeDeviceInfoOptions struct {
@@ -73,7 +74,7 @@ func (c *Client) RandomizeDeviceInfo(opts RandomizeDeviceInfoOptions) (*Randomiz
 	}
 
 	path := "/modifydev?" + q.Encode()
-	result, err := c.get(path)
+	result, err := c.Get(path)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +101,7 @@ func (c *Client) QueryRandomizeTask(taskID string) (map[string]interface{}, erro
 		return nil, fmt.Errorf("taskID 不能为空")
 	}
 	path := "/modifydev?cmd=2&query=" + url.QueryEscape(taskID)
-	return c.get(path)
+	return c.Get(path)
 }
 
 // lookupMytosModelID 按机型名查找 MYTOS 字典中的 modelId（跨厂商搜索）

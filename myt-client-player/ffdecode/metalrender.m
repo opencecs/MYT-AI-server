@@ -51,8 +51,12 @@ typedef struct {
     id<MTLTexture> bgraTex;
     int texW, texH;
 
-    // Pending frame flag
+    // Pending frame flag (set by RenderBGRA when a new texture was uploaded)
     atomic_int pendingFrame;
+
+    // Redraw request (set by Resize/SetRotation): force the next Present to
+    // re-emit the current letterbox geometry even without a new frame.
+    atomic_int needsRedraw;
 
     // Sampler
     id<MTLSamplerState> sampler;
@@ -92,7 +96,10 @@ static void computeLetterbox(MetalRenderer* r) {
     int srcW = r->srcW, srcH = r->srcH;
     int effW = srcW, effH = srcH;
 
-    if (r->rotated && srcW > 0 && srcH > 0 && srcW >= srcH) {
+    // rotated 字段存 RotMode 三态（0=不转 1=横帧转 2=竖帧转，与 Go 侧
+    // rotation_mode.go 对齐；旧调用 0/1 语义不变）。
+    if (srcW > 0 && srcH > 0 &&
+        ((r->rotated == 1 && srcW >= srcH) || (r->rotated == 2 && srcW < srcH))) {
         effW = srcH; effH = srcW;
     }
 
@@ -107,6 +114,9 @@ static void computeLetterbox(MetalRenderer* r) {
             drawH = videoW * effH / effW;
             offY = (videoH - drawH) / 2;
         }
+        /* 黑边 ≤2 像素时直接填满，消除整数截断残余黑边（与 letterbox.go 同阈值） */
+        if (offX > 0 && offX <= 2) { drawW = videoW; offX = 0; }
+        if (offY > 0 && offY <= 2) { drawH = videoH; offY = 0; }
     }
     r->lbDrawW = drawW; r->lbDrawH = drawH;
     r->lbOffX = offX;  r->lbOffY = offY;
@@ -133,7 +143,7 @@ static void updateVertices(MetalRenderer* r) {
 
     // Triangle topology: TL, BL, TR, BL, BR, TR
     float verts[24];
-    if (!r->rotated || r->srcW < r->srcH) {
+    if (!((r->rotated == 1 && r->srcW >= r->srcH) || (r->rotated == 2 && r->srcW < r->srcH))) {
         float v[24] = {
             left,  top,    0, 0,
             left,  bottom, 0, 1,
@@ -143,7 +153,22 @@ static void updateVertices(MetalRenderer* r) {
             right, top,    1, 0,
         };
         memcpy(verts, v, sizeof(v));
+    } else if (r->rotated == 2 && r->srcW < r->srcH) {
+        // RotMode 2 (tebox portrait-frame upright): 90 deg counter-clockwise.
+        // 2026-11-14 user-tested: CW direction was wrong, flipped to CCW.
+        // Topology TL, BL, TR, BL, BR, TR; UV TL->(1,0) BL->(0,0) TR->(1,1)
+        // BR->(0,1) - source frame top edge lands on the display left edge.
+        float v[24] = {
+            left,  top,    1, 0,
+            left,  bottom, 0, 0,
+            right, top,    1, 1,
+            left,  bottom, 0, 0,
+            right, bottom, 0, 1,
+            right, top,    1, 1,
+        };
+        memcpy(verts, v, sizeof(v));
     } else {
+        // RotMode 1 (V3 landscape-frame upright): 90 deg clockwise, unchanged.
         float v[24] = {
             left,  top,    0, 1,
             left,  bottom, 1, 1,
@@ -208,6 +233,11 @@ METALR_API void* MetalR_Create(void* nsView) {
         layer.frame = view.bounds;
         layer.opaque = YES;
         layer.backgroundColor = [NSColor blackColor].CGColor;
+        // contentsGravity 兜底：默认 kCAGravityResize 会把旧 drawable 内容拉伸铺满
+        // view —— view bounds 已变而 drawableSize 未同步的中间帧会「画面拉长+黑边」
+        //（tebox 打开瞬间变形的根因）。ResizeAspect 保证任何中间态下旧画面只等比
+        // 居中，永不变形；drawableSize 由 MetalView setFrameSize: 同帧同步消除。
+        layer.contentsGravity = kCAGravityResizeAspect;
         view.layer = layer;
         r->metalLayer = layer;
 
@@ -312,7 +342,17 @@ METALR_API void MetalR_Present(void* handle) {
     if (!handle) return;
     MetalRenderer* r = (MetalRenderer*)handle;
 
-    if (!atomic_exchange(&r->pendingFrame, 0)) return;
+    // Redraw only when a new frame arrived (pendingFrame) or geometry changed
+    // (needsRedraw, set by Resize/SetRotation). Pure resize produces no new
+    // frame — without this the canvas keeps the old letterbox layout until a
+    // new frame happens to arrive.
+    // needsRedraw 置 1 的两处（Resize/SetRotation）都先于本调用把 drawableSize
+    // 与 view bounds 同帧对齐（Resize 的 dispatch_sync 块 / MetalView
+    // setFrameSize:），保证重绘帧的 drawable 与 vertices 几何一致。
+    if (!atomic_exchange(&r->pendingFrame, 0) &&
+        !atomic_exchange(&r->needsRedraw, 0)) {
+        return;
+    }
 
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [r->metalLayer nextDrawable];
@@ -376,19 +416,35 @@ METALR_API void MetalR_Resize(void* handle, int w, int h) {
     r->videoW = w;
     r->videoH = h;
 
-    @autoreleasepool {
-        if (r->metalLayer && r->nsView) {
-            // Drawable/layer must match the full MetalView bounds
+    // Read the view bounds and update the CAMetalLayer on the main thread.
+    // AppKit view/layer geometry must be touched on the main thread, and the
+    // caller (Go render loop) races with layoutViews' dispatch_async setFrame:
+    // reading bounds here off-main could yield stale values, sizing the
+    // drawable/letterbox to the old layout.
+    if (r->metalLayer && r->nsView) {
+        if ([NSThread isMainThread]) {
             NSRect bounds = r->nsView.bounds;
             r->winW = (int)bounds.size.width;
             r->winH = (int)bounds.size.height;
             r->metalLayer.drawableSize = bounds.size;
             r->metalLayer.frame = bounds;
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                NSRect bounds = r->nsView.bounds;
+                r->winW = (int)bounds.size.width;
+                r->winH = (int)bounds.size.height;
+                r->metalLayer.drawableSize = bounds.size;
+                r->metalLayer.frame = bounds;
+            });
         }
     }
 
     computeLetterbox(r);
     updateVertices(r);
+
+    // Force the next Present to redraw: a pure resize produces no new frame,
+    // so without this the layer keeps the stale letterbox layout.
+    atomic_store(&r->needsRedraw, 1);
 }
 
 // ─── SetRotation ──────────────────────────────────────────────────────────
@@ -399,6 +455,7 @@ METALR_API void MetalR_SetRotation(void* handle, int rotated) {
     r->rotated = rotated;
     computeLetterbox(r);
     updateVertices(r);
+    atomic_store(&r->needsRedraw, 1);
 }
 
 // ─── GetLetterbox ─────────────────────────────────────────────────────────

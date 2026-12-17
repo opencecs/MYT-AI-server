@@ -48,8 +48,8 @@ type superSdkFixture struct {
 	ctrCount    atomic.Int32 // /containers/create 成功次数
 	ctrState    atomic.Pointer[string]
 	starts      atomic.Int32
-	removes     atomic.Int32 // DELETE /containers/{name} 次数
-	ctrHasPorts atomic.Bool  // inspect 返回的容器是否带 20000 端口段（默认 true）
+	removes     atomic.Int32                // DELETE /containers/{name} 次数
+	ctrHasPorts atomic.Bool                 // inspect 返回的容器是否带 20000 端口段（默认 true）
 	sdkUp       atomic.Bool                 // 81 dc_api 是否就绪
 	ctr409      atomic.Pointer[atomic.Bool] // 置 true 时 /containers/create 返回 409（容错分支用）
 	lastCreate  atomic.Pointer[string]      // 最近一次 /containers/create 请求体
@@ -362,7 +362,7 @@ func TestEnsureSuperSdkCreate409Fallback(t *testing.T) {
 	}
 }
 
-func TestSuperSdkReadyJsonFalseKept(t *testing.T) {	// 序列化语义：SuperSdkReady=false 不得被抹掉（json tag 无 omitempty）——
+func TestSuperSdkReadyJsonFalseKept(t *testing.T) { // 序列化语义：SuperSdkReady=false 不得被抹掉（json tag 无 omitempty）——
 	// 前端靠 === false 判断「未装超级 SDK」，false 变 undefined 提示会静默失效
 	data, err := json.Marshal(ProbeResult{IP: "1.2.3.4", OK: true})
 	if err != nil {
@@ -385,9 +385,9 @@ func TestEnsureSuperSdkRecreateMissingPortRange(t *testing.T) {
 	// 这是「旧版客户端安装批次」的修复路径：容器在、81 在，但宿主看不见端口段。
 	f := newFixture(t)
 	c := newSuperSdkTestClient(t, f.docker, f.sdk)
-	f.sdkUp.Store(true)              // 81 可达（短路判定需降穿）
-	f.ctrCount.Store(1)              // 容器已存在
-	f.ctrHasPorts.Store(false)       // 旧版安装：缺端口段
+	f.sdkUp.Store(true)        // 81 可达（短路判定需降穿）
+	f.ctrCount.Store(1)        // 容器已存在
+	f.ctrHasPorts.Store(false) // 旧版安装：缺端口段
 	res, err := c.EnsureSuperSdk(context.Background(), "127.0.0.1", nil)
 	if err != nil {
 		t.Fatalf("EnsureSuperSdk: %v", err)
@@ -445,5 +445,40 @@ func TestEnsureSuperSdkInspectFailKeepsShortCircuit(t *testing.T) {
 	}
 	if f.removes.Load() != 0 {
 		t.Errorf("inspect 失败不应重建, removes=%d", f.removes.Load())
+	}
+}
+
+func TestProbeSuperSdkStatus_DefinitiveVsTransient(t *testing.T) {
+	f := newFixture(t)
+	c := newSuperSdkTestClient(t, f.docker, f.sdk)
+
+	// 1. 81 不可达 + 2375 确证无 myt_sdk 容器 → ready=false, definitive=true
+	ready, def, _ := c.ProbeSuperSdkStatus(context.Background(), "127.0.0.1")
+	if ready || !def {
+		t.Fatalf("无容器时应为 ready=false definitive=true, got ready=%v def=%v", ready, def)
+	}
+
+	// 2. 容器运行中 + 81 不可达 + 端口段完整 → 视为瞬时抖动（definitive=false，不降级）
+	f.ctrCount.Store(1)
+	running := "running"
+	f.ctrState.Store(&running)
+	ready, def, _ = c.ProbeSuperSdkStatus(context.Background(), "127.0.0.1")
+	if ready || def {
+		t.Fatalf("容器运行中但 81 瞬断应 definitive=false, got ready=%v def=%v", ready, def)
+	}
+
+	// 3. 81 可达但缺 20000 端口段 → ready=false, definitive=true（可翻回 false 触发重建）
+	f.sdkUp.Store(true)
+	f.ctrHasPorts.Store(false)
+	ready, def, _ = c.ProbeSuperSdkStatus(context.Background(), "127.0.0.1")
+	if ready || !def {
+		t.Fatalf("缺端口段应为 ready=false definitive=true, got ready=%v def=%v", ready, def)
+	}
+
+	// 4. 81 可达且端口段完整 → ready=true, definitive=true
+	f.ctrHasPorts.Store(true)
+	ready, def, _ = c.ProbeSuperSdkStatus(context.Background(), "127.0.0.1")
+	if !ready || !def {
+		t.Fatalf("正常就绪应为 ready=true definitive=true, got ready=%v def=%v", ready, def)
 	}
 }

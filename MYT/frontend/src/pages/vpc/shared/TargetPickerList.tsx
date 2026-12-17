@@ -1,3 +1,5 @@
+// 目标选择列表（容器/节点多选）。
+
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Globe, Search } from 'lucide-react'

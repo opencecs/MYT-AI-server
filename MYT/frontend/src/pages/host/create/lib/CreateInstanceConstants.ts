@@ -1,3 +1,5 @@
+
+// CreateInstanceConstants（lib）：模块文件。
 import { formatOsVer, parseVersion, isEmulatorMirrorType, hasV3Marker, hasV3MarkerSaved } from '../../../mirror/constants'
 import type { MirrorItem, SavedMirror, PhoneModel } from '../../../../types/index'
 
@@ -37,6 +39,16 @@ export const RESOLUTION_OPTIONS = [
 // 默认分辨率（720P）：创建表单初值 + 切换 Tab 时 'model' 的重置目标
 export const DEFAULT_RESOLUTION = '720x1280x320'
 
+// 按给定 Tab 可选项校正分辨率：合法（含 'model' 仅模拟器 Tab）保持原值，
+// 不合法（'model' 传到容器 Tab、任意脏值）重置为默认 720P。
+// useCreateInstanceForm 的 setCreateType 与表单记忆回填（v2 跳过 setCreateType
+// 但仍需校正 resolution）共用同一份规则，避免两处判定漂移。
+export function normalizeResolution(createType: 'simulator' | 'container', resolution: string): string {
+  return resolutionOptions(createType === 'simulator').some(o => o.value === resolution)
+    ? resolution
+    : DEFAULT_RESOLUTION
+}
+
 // 分辨率可选项：'model'（跟随机型分辨率）只在模拟器 Tab 展示，容器 Tab 不展示。
 // 创建弹窗渲染下拉与「切 Tab 校验当前值是否仍可选」共用同一份规则，避免两处判定漂移。
 export function resolutionOptions(isSimulator: boolean) {
@@ -47,6 +59,7 @@ export const inputCls = 'w-full bg-gray-50 text-sm px-3 py-1.5 rounded-lg border
 export const selectCls = 'w-full bg-gray-50 text-sm px-3 py-1.5 rounded-lg border border-gray-200'
 export const labelCls = 'text-xs text-gray-500 mb-1 block'
 
+/** 字节数转 B/KB/MB/GB 可读文本（1024 进制）。 */
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)}KB`
@@ -130,10 +143,12 @@ export function parseAndroidVersionFromImage(imageUrl: string): string {
   return ''
 }
 
+/** 按安卓版本过滤在线镜像列表（版本为空时原样返回）。 */
 export function filterMirrorsByVersion(mirrors: MirrorItem[], osVer: string): MirrorItem[] {
   return mirrors.filter(m => m.os_ver === osVer)
 }
 
+/** 按设备类型与安卓版本过滤本地镜像（容器/模拟器镜像类型不混用）。 */
 export function filterLocalMirrors(savedMirrors: SavedMirror[], deviceType: string, osVer: string): SavedMirror[] {
   const lower = deviceType.toLowerCase()
   return savedMirrors.filter(m => {
@@ -151,6 +166,7 @@ export function filterLocalMirrorsByType(savedMirrors: SavedMirror[], deviceType
   )
 }
 
+/** 按安卓版本过滤机型列表（未指定版本时不过滤）。 */
 export function filterModelsByVersion(models: PhoneModel[], androidVersion: string): PhoneModel[] {
   if (!androidVersion) return models
   return models.filter(m => !m.android_version || String(m.android_version) === androidVersion)

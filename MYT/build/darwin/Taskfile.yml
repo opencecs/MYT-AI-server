@@ -5,7 +5,7 @@ includes:
 
 vars:
   # 应用版本号，发版时修改此处（同步 build/config.yml 和 build/windows/Taskfile.yml）
-  APP_VERSION: "1.4.5"
+  APP_VERSION: "4.1.9"
   # Signing configuration - edit these values for your project
   # SIGN_IDENTITY: "Developer ID Application: Your Company (TEAMID)"
   # KEYCHAIN_PROFILE: "my-notarize-profile"

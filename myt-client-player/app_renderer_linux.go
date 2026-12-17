@@ -33,6 +33,23 @@ func (a *App) setRendererRotation(rotated bool) {
 	}
 }
 
+// setRendererRotationPortrait tebox 专属：切到元数据形态的竖帧转正（true=竖帧
+// 旋转为横屏显示）。RTSP/V3 路径从不调用（rotPortrait 恒 false，与旧版逐位
+// 一致）；渲染器未建时暂存，建连时机见各渲染器 SetRotationPortrait。
+func (a *App) setRendererRotationPortrait(portrait bool) {
+	a.teboxPortrait.Store(portrait)
+	if r := a.X11Ren.Load(); r != nil {
+		r.SetRotationPortrait(portrait)
+	}
+}
+
+// setRendererForceFill tebox 强制覆盖专属（见 app_renderer_windows.go）。
+func (a *App) setRendererForceFill(fill bool) {
+	if r := a.X11Ren.Load(); r != nil {
+		r.SetForceFill(fill)
+	}
+}
+
 // captureRendererFrame captures a frame from the X11 renderer.
 func (a *App) captureRendererFrame() (data []byte, w, h int32, rotated bool) {
 	if r := a.X11Ren.Load(); r != nil {
@@ -40,6 +57,8 @@ func (a *App) captureRendererFrame() (data []byte, w, h int32, rotated bool) {
 	}
 	return nil, 0, 0, false
 }
+
+func (a *App) resetRendererProbeWindow() {}
 
 func (a *App) activeRenderer() frameRenderer {
 	if r := a.X11Ren.Load(); r != nil {
@@ -67,7 +86,8 @@ func (r *D3D11Renderer) SetOverlay(text string)      {}
 func (r *D3D11Renderer) IsWarp() bool          { return false }
 func (r *D3D11Renderer) DeviceHandle() uintptr { return 0 }
 func (r *D3D11Renderer) CanRenderNV12() bool   { return false }
-func (r *D3D11Renderer) TexBroken() bool       { return false }
+func (r *D3D11Renderer) TexBroken() bool          { return false }
+func (r *D3D11Renderer) SetColorMatrix(bt709 bool) {}
 
 // UnrefFrame Linux 无纹理帧路径，no-op（app_connect_cb.go 平台无关调用）。
 func (d *H264Decoder) UnrefFrame(frame uintptr) {}

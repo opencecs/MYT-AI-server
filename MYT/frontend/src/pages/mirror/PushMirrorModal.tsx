@@ -1,41 +1,48 @@
+// 镜像推送弹窗（目标设备选择 + 磁盘余量）。
+
 import { useState, useMemo,  useRef} from 'react'
 import { useTranslation } from 'react-i18next'
-import * as ImageService from '../../../bindings/github.com/moyunteng/myt/imageservicewrapper'
+import * as ImageService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/imageservicewrapper'
 import { MirrorItem, SavedMirror } from '../../types/index'
-import { useOnlineDevices } from '../../hooks/useOnlineDevices'
-import { useDeviceNotes } from '../../hooks/useNoteSync'
+import { useOnlineDevices } from '../../hooks/device/list/useOnlineDevices'
+import { useDeviceNotes } from '../../hooks/device/useNoteSync'
 import { useTaskQueue } from '../../hooks/taskQueue/useTaskQueue'
-import { showToast } from '../../components/Toast'
-import { useModalEnter } from '../../hooks/useModalAnimation'
+import { showToast } from '../../components/ui/Toast'
+import { getErrorMessage } from '../../utils/ui/error'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
 
 interface Props {
   mirror: MirrorItem | SavedMirror
   onClose: () => void
 }
 
+/** 字节数转 GB/MB 可读文本（磁盘容量展示）。 */
 function formatDisk(used?: number, total?: number): string {
   if (!total || total <= 0) return '-'
   const toGB = (b: number) => (b / 1024 / 1024 / 1024).toFixed(1)
   return used != null && used >= 0 ? `${toGB(used)} / ${toGB(total)} GB` : `${toGB(total)} GB`
 }
 
+/** 磁盘占用百分比（0~100，容量未知时返回 -1）。 */
 function diskUsagePercent(used?: number, total?: number): number {
   if (!used || !total || total <= 0) return 0
   return Math.round((used / total) * 100)
 }
 
+/** 磁盘占用条配色（占用率分档绿/黄/红）。 */
 function diskBarColor(pct: number): string {
   if (pct > 90) return 'bg-red-400'
   if (pct > 70) return 'bg-amber-400'
   return 'bg-green-400'
 }
 
+/** 镜像推送弹窗：选目标设备（展示磁盘余量）后推送本地/在线镜像。 */
 function PushMirrorModal({ mirror, onClose }: Props) {
   const rootRef = useRef<HTMLDivElement>(null)
   useModalEnter(rootRef)
   const { t } = useTranslation()
   const { devices } = useOnlineDevices()
-  const { addTask } = useTaskQueue()
+  const { addTask, updateTask } = useTaskQueue()
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [search, setSearch] = useState('')
   const { notes: deviceNotes } = useDeviceNotes()
@@ -82,13 +89,22 @@ function PushMirrorModal({ mirror, onClose }: Props) {
   const handlePush = async () => {
     if (selected.size === 0) return
     const deviceIPs = devices.filter(d => selected.has(d.ip)).map(d => d.ip)
-    addTask({ type: 'uploadImage', id: mirror.id, targets: deviceIPs.map(ip => ({ deviceIP: ip })), deviceIps: deviceIPs, total: deviceIPs.length, imageName: mirror.name, startTime: Date.now() })
+    const taskId = await addTask({ type: 'uploadImage', mirrorId: mirror.id, targets: deviceIPs.map(ip => ({ deviceIP: ip })), deviceIps: deviceIPs, total: deviceIPs.length, imageName: mirror.name, startTime: Date.now() })
     onClose()
     showToast(t('mirror:toast.pushAdded', { count: deviceIPs.length }), 'success')
     try {
       await ImageService.PushToDevices(mirror.id, deviceIPs)
-    } catch {
-      // error handled in task queue
+    } catch (err) {
+      // PushToDevices 同步报错（如本地镜像文件不存在）时 Go 侧不会发 upload-complete，
+      // 必须立即落 failed 终态，避免任务永久停在排队/进行中
+      const msg = getErrorMessage(err)
+      updateTask(taskId, {
+        status: 'failed',
+        failed: deviceIPs.length,
+        error: msg,
+        failedTargets: deviceIPs.map(ip => ({ deviceIp: ip, error: msg })),
+        endTime: Date.now(),
+      })
     }
   }
 

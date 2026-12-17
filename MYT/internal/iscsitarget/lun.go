@@ -3,6 +3,7 @@ package iscsitarget
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -17,13 +18,15 @@ type Backend interface {
 	Close() error
 }
 
-// validateName 校验磁盘名称，防止路径穿越
+var diskNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+// validateName 校验磁盘名称：仅允许 RFC 3722 安全字符，防路径穿越与 shell 注入
 func validateName(name string) error {
 	if name == "" {
 		return fmt.Errorf("名称不能为空")
 	}
-	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\:`) {
-		return fmt.Errorf("名称包含非法字符")
+	if strings.Contains(name, "..") || !diskNameRe.MatchString(name) {
+		return fmt.Errorf("名称仅允许字母、数字、点、下划线和短横线（1-64字符）")
 	}
 	return nil
 }
@@ -59,6 +62,7 @@ type SingleLUNProvider struct {
 	LunID int
 }
 
+// Get 读取 LUN 元数据。
 func (p *SingleLUNProvider) Get(id int) (*LUN, bool) {
 	// LUN 0 always maps to the underlying LUN
 	if id == 0 {
@@ -67,6 +71,7 @@ func (p *SingleLUNProvider) Get(id int) (*LUN, bool) {
 	return nil, false
 }
 
+// List 列出全部 LUN 元数据。
 func (p *SingleLUNProvider) List() []*LUN {
 	lun, ok := p.Mgr.Get(p.LunID)
 	if !ok {
@@ -87,6 +92,7 @@ type LUN struct {
 	FilePath string
 }
 
+// Type 返回后端类型（fixed/thin）。
 func (l *LUN) Type() string {
 	if l.Thin {
 		return "thin"
@@ -98,6 +104,7 @@ func (l *LUN) Type() string {
 type registryEntry struct {
 	StorageDir string `json:"storageDir"`
 	LUNID      int    `json:"lunId"`
+	Type       string `json:"type,omitempty"`
 }
 
 // --- 后端实现与管理器已拆分到：---

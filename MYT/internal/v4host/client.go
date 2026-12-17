@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/moyunteng/myt/internal/util"
 )
 
 const (
-	// DefaultPort V4 设备管理服务端口（V4 SDK 监听 8088，提供 GET /health）
+	// DefaultPort V4 设备 SDK 入口端口（compose 暴露 8088 供 pc-client 直连 tobox_player，
+	// 9000 仅供网页端 admin-server；8088 原生提供 /health、/android*、/ws/events 等全部接口）
 	DefaultPort = 8088
 	// healthPath V4 设备健康检查接口
 	healthPath = "/health"
@@ -20,7 +23,7 @@ const (
 	// TCP 重传（RTO 首次重传约 1s）；4s 太保守会让不可达候选白拖整轮扫描
 	healthTimeout = 1500 * time.Millisecond
 	// healthQuickTimeout V2/V3 名候选的降级探测超时：这些候选大概率不是 tebox
-	//（仅广播名后缀命中，8088 多半无服务），用长超时逐台白等会把整轮扫描拖慢；
+	//（仅广播名后缀命中，9000 管理入口多半无服务），用长超时逐台白等会把整轮扫描拖慢；
 	// 真正装了 tebox 的 V3 盒子 /health 在局域网内 300ms 内必回，500ms 已足够，
 	// 误杀概率可忽略（见 scan.go 的降级探测说明）
 	healthQuickTimeout = 500 * time.Millisecond
@@ -58,14 +61,14 @@ var probeTransport = &http.Transport{
 
 var healthClient = &http.Client{Transport: probeTransport}
 
-// Health 探测单台 V4 设备：GET http://{ip}:8088/health。
+// Health 探测单台 V4 设备：GET http://{ip}:9000/health（admin-server 管理入口）。
 // 判定：HTTP 200 + 响应体非空 + 合法 JSON 对象，三者缺一即失败（空体/非 JSON 也算失败）。
 func Health(ctx context.Context, ip string) (*Info, error) {
 	return healthAtTimeout(ctx, healthURL(ip), ip, healthTimeout)
 }
 
 // HealthQuick Health 的短超时变体（500ms）：用于扫描时对「广播名后缀判为
-// V2/V3」候选的降级探测——这些候选大概率 8088 上没有 tebox，短超时把探测失败
+// V2/V3」候选的降级探测——这些候选大概率 9000 管理入口上没有 tebox，短超时把探测失败
 // 的白等压到最低；已在列表的候选更不会走到这里（扫描层先按 IP 排除）。
 // 判定标准与 Health 完全一致，只是超时更短。
 func HealthQuick(ctx context.Context, ip string) (*Info, error) {
@@ -108,8 +111,9 @@ func healthAtTimeout(ctx context.Context, url, ip string, timeout time.Duration)
 		return nil, fmt.Errorf("/health 读取响应失败: %w", err)
 	}
 	// 首次接入期必须看到真实响应体：V4 /health 字段格式未定稿，日志是唯一的
-	// 格式校准依据（只打前 512 字节，避免异常大包刷屏）
-	log.Printf("[v4] /health 响应: ip=%s status=%d body=%q", ip, resp.StatusCode, truncateBody(body))
+	// 格式校准依据（只打前 512 字节，避免异常大包刷屏）。
+	// 高频调用（在线复核轮询），正文降 Debug。
+	util.Debugf("[v4] /health 响应: ip=%s status=%d body=%q", ip, resp.StatusCode, truncateBody(body))
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("/health 返回 HTTP %d", resp.StatusCode)

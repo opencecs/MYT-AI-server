@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/moyunteng/myt/internal/config"
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // --- v2 模式容器查询（V2 主机 = 裸 Docker 2375，无 SDK API）---
@@ -38,7 +39,9 @@ func (s *Service) isV2Mode() bool {
 }
 
 // queryV2Device v2 主机容器补拉：走注入的 v2ListAndroids 回调（Docker /containers/json）。
-// 结果与本地路径同构：MergeAndroidList + 成败记录 + onUpdated 通知。
+// 结果用 ReplaceAndroidListForDevice 整体替换该主机条目：2375 直查是权威全量快照
+// （成功返回即该主机完整云机集合），「删光容器」必须真实落库——MergeAndroidList
+// 的空结果保护（旧 mytsdk 忙时间歇返回空的历史兜底）会让幽灵条目永久残留。
 func (s *Service) queryV2Device(deviceID, ip string) {
 	s.mu.Lock()
 	v2ListAndroids := s.v2ListAndroids
@@ -53,11 +56,9 @@ func (s *Service) queryV2Device(deviceID, ip string) {
 		s.recordFail(deviceID)
 		return
 	}
-	s.configManager.MergeAndroidList([]config.DeviceAndroidResult{
-		{DeviceID: deviceID, Androids: androids},
-	}, start, map[string]string{deviceID: ip})
+	s.configManager.ReplaceAndroidListForDevice(deviceID, androids)
 	s.recordSuccess(deviceID)
-	log.Printf("[androidlist] ★ v2 容器查询完成 device=%s ip=%s count=%d 耗时=%v", deviceID, ip, len(androids), time.Since(start))
+	util.Debugf("[androidlist] ★ v2 容器查询完成 device=%s ip=%s count=%d 耗时=%v", deviceID, ip, len(androids), time.Since(start))
 	s.mu.Lock()
 	updateFn := s.onUpdated
 	s.mu.Unlock()
@@ -67,8 +68,8 @@ func (s *Service) queryV2Device(deviceID, ip string) {
 }
 
 // v2PollInterval v2 兜底轮询周期（主机无 eventws，容器状态变化无实时推送）。
-// 81 dc list 单台实测 ~3s，勾选设备并行拉取。
-const v2PollInterval = 60 * time.Second
+// 2375 直查为 Docker 原生接口（局域网实测 ~10ms），5s 轮询可让外部启停/重建快速体现在预览。
+const v2PollInterval = 5 * time.Second
 
 // pollV2Loop v2 容器列表低频兜底轮询：仅勾选设备（与截图轮询范围一致），
 // 列表快照与缓存比对、有变化才合并推送（无变化不触发前端全量重渲染）。
@@ -103,19 +104,13 @@ func (s *Service) pollV2Once() {
 	s.mu.Lock()
 	v2ListAndroids := s.v2ListAndroids
 	s.mu.Unlock()
-	// selectedIDs 由 selectedMu 守护（与 s.mu 不同锁），按各自字段取锁读
-	s.selectedMu.RLock()
-	selected := make(map[string]bool, len(s.selectedIDs))
-	for id := range s.selectedIDs {
-		selected[id] = true
-	}
-	s.selectedMu.RUnlock()
+	// legacy 与 owner 选择集取并集，后台轮询不会因任一页面而漏掉另一页面。
+	selected := s.selectedIDsSnapshot()
 	if v2ListAndroids == nil || len(selected) == 0 {
 		return
 	}
-	queryStartedAt := time.Now()
 
-	// 勾选设备 ∩ 在线设备（离线主机 81 不可达，跳过省请求）
+	// 勾选设备 ∩ 在线设备（离线主机 2375 不可达，跳过省请求）
 	targets := make([]config.DeviceCache, 0, len(selected))
 	for _, d := range s.configManager.GetOnlineDevices() {
 		if selected[d.DeviceID] && d.IP != "" {
@@ -157,7 +152,11 @@ func (s *Service) pollV2Once() {
 		return
 	}
 	log.Printf("[androidlist] v2 轮询检出变化: %d/%d 台", len(changedDevices), len(targets))
-	s.configManager.MergeAndroidList(changedDevices, queryStartedAt, nil)
+	// Replace 而非 Merge：2375 直查是权威全量快照（变化检出含「条目数变化」，
+	// 删光容器也要真实落库，Merge 的空结果保护会留幽灵条目）
+	for _, r := range changedDevices {
+		s.configManager.ReplaceAndroidListForDevice(r.DeviceID, r.Androids)
+	}
 	s.mu.Lock()
 	updateFn := s.onUpdated
 	s.mu.Unlock()
@@ -166,8 +165,11 @@ func (s *Service) pollV2Once() {
 	}
 }
 
-// v2SnapshotEqual 对比拉到的容器列表与缓存是否一致（数量 + 逐台关键状态）。
-// 端口绑定/分辨率等派生字段不参与对比——状态不变即视为无变化。
+// v2SnapshotEqual 对比拉到的容器列表与缓存是否一致（数量 + 逐台关键状态 + 端口映射）。
+// PortBindings 必须参与对比：新建容器的缓存条目可能缺地址字段（ContainerIP/PortBindings
+// 未回填），而 v2 无 WS 事件、只有本 60s 轮询兜底——不比端口的话缺端口条目会一直被
+// 判「无变化」，截图目标集永远选不中（setup.go 对 v2 无端口映射容器显式跳过抓图）。
+// nil 与空 map 视为相等（避免空绑定容器误检为变化）。
 func (s *Service) v2SnapshotEqual(deviceID string, androids []config.AndroidInfo) bool {
 	cached := s.configManager.GetAndroidsByDevice(deviceID)
 	if len(cached) != len(androids) {
@@ -182,7 +184,35 @@ func (s *Service) v2SnapshotEqual(deviceID string, androids []config.AndroidInfo
 		if !ok {
 			return false
 		}
-		if c.Status != a.Status || c.IndexNum != a.IndexNum || c.ID != a.ID {
+		if c.Status != a.Status || c.IndexNum != a.IndexNum || c.ID != a.ID || c.ContainerIP != a.ContainerIP || c.NetworkName != a.NetworkName {
+			return false
+		}
+		if len(c.PortBindings) != len(a.PortBindings) {
+			return false
+		}
+		for key, binds := range a.PortBindings {
+			cb, exists := c.PortBindings[key]
+			if !exists || len(cb) != len(binds) || !portBindingsEqual(cb, binds) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// portBindingsEqual 逐项比较端口映射切片（顺序无关，HostIP/HostPort 一致即等价）。
+func portBindingsEqual(a, b []config.PortBinding) bool {
+	used := make([]bool, len(a))
+	for _, x := range b {
+		matched := false
+		for i, y := range a {
+			if !used[i] && x.HostIP == y.HostIP && x.HostPort == y.HostPort {
+				used[i] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
 	}

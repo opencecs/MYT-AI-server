@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // --- 序列号 MAC 规范化 + 系统调用封装（ARP 全表 / 81 systeminfo HTTP） ---
@@ -49,7 +51,9 @@ func arpTable() (string, error) {
 	} else {
 		cmdName, args = "arp", []string{"-an"}
 	}
-	out, err := exec.Command(cmdName, args...).Output()
+	cmd := exec.Command(cmdName, args...)
+	util.HideCmdWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}

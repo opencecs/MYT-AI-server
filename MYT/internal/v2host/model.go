@@ -20,15 +20,32 @@ type PortJSON struct {
 	Type        string `json:"Type"`
 }
 
+// NetworkIPAMConfigJSON Docker /containers/json NetworkSettings.Networks.*.IPAMConfig 子集
+type NetworkIPAMConfigJSON struct {
+	IPv4Address string `json:"IPv4Address"`
+}
+
+// NetworkEndpointJSON Docker /containers/json NetworkSettings.Networks 条目子集
+type NetworkEndpointJSON struct {
+	IPAddress  string                 `json:"IPAddress"`
+	IPAMConfig *NetworkIPAMConfigJSON `json:"IPAMConfig,omitempty"`
+}
+
+// NetworkSettingsJSON Docker /containers/json NetworkSettings 子集
+type NetworkSettingsJSON struct {
+	Networks map[string]NetworkEndpointJSON `json:"Networks"`
+}
+
 // ContainerInfo Docker /containers/json 返回的容器条目子集
 type ContainerInfo struct {
-	ID     string            `json:"Id"`
-	Names  []string          `json:"Names"`
-	Image  string            `json:"Image"`
-	State  string            `json:"State"`  // running / exited / paused ...
-	Status string            `json:"Status"` // 人类可读状态（"Up 2 hours"）
-	Labels map[string]string `json:"Labels"`
-	Ports  []PortJSON        `json:"Ports"`
+	ID              string               `json:"Id"`
+	Names           []string             `json:"Names"`
+	Image           string               `json:"Image"`
+	State           string               `json:"State"`  // running / exited / paused ...
+	Status          string               `json:"Status"` // 人类可读状态（"Up 2 hours"）
+	Labels          map[string]string    `json:"Labels"`
+	Ports           []PortJSON           `json:"Ports"`
+	NetworkSettings *NetworkSettingsJSON `json:"NetworkSettings"`
 }
 
 // ProbeResult 单台主机的探测结果（前端展示用）

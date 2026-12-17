@@ -61,12 +61,14 @@ func Uninstall(deviceIP string, cb ProgressCallback) (*InstallResult, error) {
 
 // ---------- 状态查询 ----------
 
-// GetAgentStatus 通过 pip show 查询版本，Dashboard 端口探测运行状态
+// GetAgentStatus 通过 pip show 查询版本，Dashboard 端口探测运行状态。
+// SSH 连不上返回 error（不是「未安装」）；NOT_INSTALLED 是正常状态返回。
 func GetAgentStatus(deviceIP string) (*AgentStatus, error) {
 	output, err := maintenance.SSHExecSimple(deviceIP,
 		fmt.Sprintf("%s/bin/pip show hermes_agent 2>/dev/null || echo 'NOT_INSTALLED'", venvDir))
 	if err != nil {
-		return &AgentStatus{Installed: false, Status: "unknown"}, nil
+		// SSH 失败 ≠ 未安装：吞成 unknown 会让前端把网络问题误显示成已卸载
+		return nil, fmt.Errorf("连接设备 %s 失败: %w", deviceIP, err)
 	}
 
 	if strings.Contains(output, "NOT_INSTALLED") {
@@ -81,7 +83,9 @@ func GetAgentStatus(deviceIP string) (*AgentStatus, error) {
 		}
 	}
 	if version == "" {
-		return &AgentStatus{Installed: false, Status: "unknown"}, nil
+		// pip show 有输出但无 Version 行：安装损坏（半卸载/包损坏）。按未安装
+		// 处理会诱导重装掩盖损坏现场，明确报错提示人工检查。
+		return nil, fmt.Errorf("设备 %s pip show 输出无 Version 行（安装可能损坏）", deviceIP)
 	}
 
 	status := "stopped"

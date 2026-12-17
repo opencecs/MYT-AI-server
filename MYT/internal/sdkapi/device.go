@@ -2,7 +2,9 @@ package sdkapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,9 +59,9 @@ func parseNum(s string) int64 {
 }
 
 type NetworkInfo struct {
-	Gateway      string `json:"gateway"`
-	NetworkCIDR  string `json:"networkCIDR"`
-	Interface    string `json:"interface"`
+	Gateway     string `json:"gateway"`
+	NetworkCIDR string `json:"networkCIDR"`
+	Interface   string `json:"interface"`
 }
 
 type networkInfoWrapper struct {
@@ -150,6 +152,7 @@ func (c *Client) GetAPIVersionInfo() (*APIVersionInfo, error) {
 	}, nil
 }
 
+// GetAPIVersion 查询设备 SDK API 版本。
 func (c *Client) GetAPIVersion() (string, error) {
 	// 先尝试解析为 APIVersionInfo
 	body, err := c.get("/info")
@@ -175,6 +178,7 @@ func (c *Client) GetAPIVersion() (string, error) {
 	return version, nil
 }
 
+// GetDeviceInfo 查询设备信息。
 func (c *Client) GetDeviceInfo() (*DeviceInfo, error) {
 	body, err := c.get("/info/device")
 	if err != nil {
@@ -233,6 +237,7 @@ func ParseModelFromFirmware(version string) string {
 	return parts[1]
 }
 
+// GetNetworkInfo 查询设备网络信息。
 func (c *Client) GetNetworkInfo() (*NetworkInfo, error) {
 	body, err := c.get("/server/network")
 	if err != nil {
@@ -249,10 +254,78 @@ func (c *Client) GetNetworkInfo() (*NetworkInfo, error) {
 	return &wrapper.Info, nil
 }
 
+// RestartDevice 重启设备。
 func (c *Client) RestartDevice() error {
 	body, err := c.postJSON("/server/device/reboot", map[string]string{})
 	if err != nil {
 		return err
 	}
 	return c.parseMutationResponse(body)
+}
+
+// ErrDeviceRemarkUnsupported 表示设备端为老版本 SDK，尚未提供 /info/remark 接口（HTTP 404）。
+var ErrDeviceRemarkUnsupported = errors.New("设备 SDK 不支持设备备注接口")
+
+type deviceRemarkData struct {
+	Remark *string `json:"remark"`
+}
+
+func parseDeviceRemarkResponse(body []byte) (string, bool, error) {
+	resp, err := parseAPIResponse(body)
+	if err != nil {
+		return "", false, err
+	}
+	raw := strings.TrimSpace(string(resp.Data))
+	if raw == "" || raw == "null" {
+		return "", false, nil
+	}
+	var data deviceRemarkData
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		return "", false, err
+	}
+	if data.Remark == nil {
+		return "", false, nil
+	}
+	return *data.Remark, true, nil
+}
+
+func wrapRemarkHTTPError(err error) error {
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed:
+			return fmt.Errorf("%w: %v", ErrDeviceRemarkUnsupported, err)
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return fmt.Errorf("设备认证失败，请先检查设备密码 (%w)", err)
+		}
+	}
+	return err
+}
+
+// GetDeviceRemark 查询设备备注（GET /info/remark，SDK 免鉴权）。
+func (c *Client) GetDeviceRemark() (string, error) {
+	body, err := c.get("/info/remark")
+	if err != nil {
+		return "", wrapRemarkHTTPError(err)
+	}
+	remark, _, err := parseDeviceRemarkResponse(body)
+	return remark, err
+}
+
+// SetDeviceRemark 设置设备备注（POST /info/remark，需要设备鉴权；传空串清空，上限 256 字符）。
+func (c *Client) SetDeviceRemark(remark string) (string, error) {
+	body, err := c.postJSON("/info/remark", map[string]string{
+		"remark": remark,
+	})
+	if err != nil {
+		return "", wrapRemarkHTTPError(err)
+	}
+	saved, hasRemark, err := parseDeviceRemarkResponse(body)
+	if err != nil {
+		return "", err
+	}
+	if !hasRemark && remark != "" {
+		return remark, nil
+	}
+	return saved, nil
 }

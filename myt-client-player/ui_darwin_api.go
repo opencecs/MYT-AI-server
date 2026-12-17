@@ -2,6 +2,18 @@
 
 package main
 
+// darwinReadClipboard / darwinWriteClipboard — NSPasteboard cgo 直读写
+// （ObjC 实现在 ui_darwin_clipboard.m，主线程 dispatch_sync）。
+// 旧实现 exec pbpaste/pbcopy 子进程在无 locale 环境回落 C 编码导致中文乱码，
+// 已整体替换（无 pbpaste/pbcopy fallback）。
+
+/*
+#include <stdlib.h>
+char* darwinPasteboardRead(void);
+int darwinPasteboardWrite(const char* utf8);
+*/
+import "C"
+
 import (
 	"bytes"
 	"context"
@@ -14,6 +26,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 // ─── Clipboard ────────────────────────────────────────────────────────────
@@ -41,17 +54,18 @@ func (ui *DarwinUI) copyOrCutSelection(copy bool) {
 }
 
 func darwinReadClipboard() string {
-	out, err := exec.Command("pbpaste").Output()
-	if err != nil {
+	p := C.darwinPasteboardRead()
+	if p == nil {
 		return ""
 	}
-	return string(out)
+	defer C.free(unsafe.Pointer(p))
+	return C.GoString(p)
 }
 
 func darwinWriteClipboard(text string) {
-	cmd := exec.Command("pbcopy")
-	cmd.Stdin = strings.NewReader(text)
-	cmd.Run()
+	cs := C.CString(text)
+	defer C.free(unsafe.Pointer(cs))
+	C.darwinPasteboardWrite(cs)
 }
 
 // ─── IP Location ───────────────────────────────────────────────────────────

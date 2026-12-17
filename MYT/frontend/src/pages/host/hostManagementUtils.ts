@@ -1,8 +1,10 @@
-import { AndroidInfo, SlotExpiry, SlotInfo } from '../../types/index'
-import { compareIP } from '../../utils/ipCompare'
+
+// hostManagementUtils（host）：模块文件。
+import { AndroidInfo, DeviceState, SlotExpiry, SlotInfo } from '../../types/index'
+import { compareIP } from '../../utils/net/ipCompare'
 
 // deviceEqual 收敛到 utils/deviceMerge（DeviceSidebar 等共享组件复用），此处重导出保住既有导入面
-export { deviceEqual } from '../../utils/deviceMerge'
+export { deviceEqual } from '../../utils/device/deviceMerge'
 
 /**
  * 坑位授权信息归一化：QuerySlotInfo 返回的 SlotInfo[] → UI 用的 SlotExpiry[]。
@@ -70,6 +72,38 @@ export function computeViewScopeAndroids(
       (sidebarAndroidIds.has(a.id) ||
         (!sidebarHit.has(a.deviceId) && selectedDeviceIds.has(a.deviceId))))
     .sort(compare)
+}
+
+/**
+ * 某设备下「可见」容器列表（statusVisible 过滤，口径与三态勾选/展开区一致）。
+ * 供 handleExcludeAndroidFromDevice 排除单台容器时，把该设备其余可见容器写回
+ * sidebar 过滤器用（保持 viewScope 收窄语义）。
+ */
+export function buildDeviceVisibleAndroids(
+  androidList: AndroidInfo[],
+  deviceId: string,
+  statusVisible: (a: AndroidInfo) => boolean,
+): AndroidInfo[] {
+  return androidList.filter(a => a.deviceId === deviceId && statusVisible(a))
+}
+
+/**
+ * 分组树设备排序键：显示名（note || ip || device_id，与 DeviceListItem 行显示
+ * `note || displayName` 口径一致——用户看到的名字就是备注/IP）。
+ * 两个键都像 IPv4 时按数值序比较（192.0.2.9 < 192.0.2.10），否则字符串 localeCompare
+ * （note 与 IP 混排，纯字符串序，保持简单）。
+ */
+export function compareDeviceByDisplayName(
+  a: DeviceState,
+  b: DeviceState,
+  notes?: Record<string, string>,
+): number {
+  const key = (d: DeviceState) => notes?.[d.device_id] || d.ip || d.device_id
+  const ka = key(a)
+  const kb = key(b)
+  const isIPv4 = (s: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s)
+  if (isIPv4(ka) && isIPv4(kb)) return compareIP(ka, kb)
+  return ka.localeCompare(kb)
 }
 
 /**

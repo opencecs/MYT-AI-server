@@ -1,3 +1,5 @@
+// Package config 客户端配置管理：设备列表/容器列表/账号/镜像缓存等数据的
+// 内存权威存储 + 异步落档（atomic 脏标记，见 config.go）+ 前端事件通知。
 package config
 
 import (
@@ -111,18 +113,16 @@ func (m *Manager) androidListPathForMode() string {
 	return m.androidListLocalPath()
 }
 
+// GetAndroidList 返回 shared 容器列表快照。
 func (m *Manager) GetAndroidList() []AndroidInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.getAndroidListLocked()
 }
 
-// getAndroidListLocked 返回当前模式容器列表的拷贝（调用方需持读锁）
+// getAndroidListLocked 返回当前模式容器列表的深拷贝（调用方需持读锁）
 func (m *Manager) getAndroidListLocked() []AndroidInfo {
-	list := *m.androidListPtrLocked()
-	result := make([]AndroidInfo, len(list))
-	copy(result, list)
-	return result
+	return CloneAndroidList(*m.androidListPtrLocked())
 }
 
 // --- flush 用的按模式快照（各模式互不影响）---
@@ -151,10 +151,11 @@ func (m *Manager) getAndroidListV4Locked() []AndroidInfo {
 	return result
 }
 
+// SetAndroidList 整体替换 shared 容器列表。
 func (m *Manager) SetAndroidList(androids []AndroidInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	*m.androidListPtrLocked() = androids
+	*m.androidListPtrLocked() = CloneAndroidList(androids)
 	m.androidListDirtyPtr().Store(true)
 }
 
@@ -164,11 +165,7 @@ type DeviceAndroidResult struct {
 	Androids []AndroidInfo
 }
 
-// androidsPatchedAfter 判断设备在时刻 t 之后是否被 WS 补丁过（调用方需持 m.mu，
-// PatchAndroidStatus 写入、MergeAndroidList 读取）。
-func (m *Manager) androidsPatchedAfter(deviceID string, t time.Time) bool {
-	return m.androidLastPatchAt[deviceID].After(t)
-}
+const mergeWarnDebounce = 10 * time.Minute
 
 // MergeAndroidList 增量合并：只替换成功获取的设备数据。
 //
@@ -177,134 +174,40 @@ func (m *Manager) androidsPatchedAfter(deviceID string, t time.Time) bool {
 // 采用它会让刚被 WS 更新的状态回退。查询结果晚于补丁时（下次刷新/轮询）正常替换。
 // queryStartedAt 为零值时维持原语义（无防护，v2 无 WS 不受影响）。
 //
-// 单设备空结果保护（resultIPs）：某设备本次结果为空但缓存中该设备原有条目非空时，
-// 不覆盖、保留旧数据。mytsdk 忙时间歇返回 code=200 + data:[]（v2 实测），按成功
-// 处理会让单台主机的容器列表被整体清空（截图全丢、列表闪断，用户需手动刷新）。
-// 真实删光容器的场景由 ReplaceAndroidListForDevice（WS 快照/权威全量）与
-// RemoveAndroidsByDevice（显式删除/离线清理）负责，不走本保护。结果非空时正常
-// 覆盖，连续成功后缓存自然收敛。resultIPs: 设备ID → 查询来源 IP（仅失败日志用，
-// 缺省时日志不打 IP）。
-func (m *Manager) MergeAndroidList(results []DeviceAndroidResult, queryStartedAt time.Time, resultIPs map[string]string) {
+// 空结果防抖（仅 REST 查询路径，queryStartedAt 非零）：设备端接口瞬时故障返回空
+// 会把容器列表误清（显示消失），要求同设备连续 2 次查询都返回空才清——首次空
+// 仅记日志保留旧缓存，连续空视为真实 0 台落库；非空结果清零计数。
+// 快照/权威全量路径不受影响：ReplaceAndroidListForDevice（WS snapshot 用，
+// queryStartedAt 传零值）与 v2 模式的 Replace 语义直接清空。
+func (m *Manager) MergeAndroidList(results []DeviceAndroidResult, queryStartedAt time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// 收集本次成功获取的设备ID
-	updated := make(map[string]bool, len(results))
-	for _, r := range results {
-		if r.DeviceID == "" {
-			continue
-		}
-		updated[r.DeviceID] = true
-	}
-
-	// 保留未更新设备的旧数据
-	merged := make([]AndroidInfo, 0)
-	for _, a := range *m.androidListPtrLocked() {
-		if !updated[a.DeviceID] {
-			merged = append(merged, a)
-		}
-	}
-
-	// 追加本次获取的新数据（含空结果——设备确实没有安卓实例）。
-	// 例外：空结果但缓存中该设备原有条目非空 → 判为「疑似误报空」，保留旧数据
-	// 不覆盖（对齐老版 v2.html「失败置离线、数据保留」语义；v2 mytsdk 忙时间歇
-	// 返回空列表，覆盖即清空用户可见列表）。
-	for _, r := range results {
-		if !updated[r.DeviceID] {
-			continue
-		}
-		if !queryStartedAt.IsZero() && m.androidsPatchedAfter(r.DeviceID, queryStartedAt) {
-			log.Printf("[MergeAndroidList] 设备 %s 在查询发起后被 WS 补丁过，跳过整体替换（防旧快照回退）", r.DeviceID)
-			continue
-		}
-		if len(r.Androids) == 0 {
-			// 缓存中该设备原本就无条目：空结果是真实事实（新设备/已删光），照常写入
-			prev := m.androidsCountByDeviceLocked(r.DeviceID)
-			if prev == 0 {
-				continue
-			}
-			log.Printf("[MergeAndroidList] 设备 %s（ip=%s）返回空列表但缓存有 %d 条旧数据，疑似误报，保留旧数据不清空",
-				r.DeviceID, resultIPs[r.DeviceID], prev)
-			// 该设备旧条目在上方按 updated 已被丢弃，这里按原序补回
-			for _, a := range *m.androidListPtrLocked() {
-				if a.DeviceID == r.DeviceID {
-					merged = append(merged, a)
-				}
-			}
-			continue
-		}
-		merged = append(merged, r.Androids...)
-	}
-
-	if len(merged) == 0 && len(*m.androidListPtrLocked()) > 0 {
-		log.Printf("[MergeAndroidList] 警告：合并后列表为空（旧=%d, results=%d），保留旧数据", len(*m.androidListPtrLocked()), len(results))
-		m.androidListDirtyPtr().Store(true)
-		return
-	}
-
-	*m.androidListPtrLocked() = merged
+	m.androidState.merge(m.androidListPtrLocked(), results, queryStartedAt)
 	m.androidListDirtyPtr().Store(true)
-}
-
-// androidsCountByDeviceLocked 统计缓存中指定设备的容器条目数（调用方需持 m.mu）
-func (m *Manager) androidsCountByDeviceLocked(deviceID string) int {
-	n := 0
-	for _, a := range *m.androidListPtrLocked() {
-		if a.DeviceID == deviceID {
-			n++
-		}
-	}
-	return n
 }
 
 // ReplaceAndroidListForDevice 用权威全量替换某台设备的容器缓存（允许替换为空）。
 //
-// 与 MergeAndroidList 的区别：后者在「合并后整体为空」时保留旧数据——那个保护服务于
-// REST 查询失败/网关异常不能误清的场景。而 WS 快照 / 明确的 REST 全量是权威事实，
-// 设备上最后一台实例被删除后必须清空；用 Merge 会让幽灵条目永久残留
-// （V4 实例墙删除最后一台时必现）。
+// 与 MergeAndroidList 的区别：后者是增量合并，只覆盖 results 中出现的设备；
+// 本方法是单设备权威替换入口（WS 快照 / 明确的 REST 全量），允许清空。
 //
 // 只替换 deviceID 对应的条目，其他设备的缓存原样保留。
 func (m *Manager) ReplaceAndroidListForDevice(deviceID string, androids []AndroidInfo) {
-	if deviceID == "" {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	list := m.androidListPtrLocked()
-	kept := make([]AndroidInfo, 0, len(*list)+len(androids))
-	for _, a := range *list {
-		if a.DeviceID != deviceID {
-			kept = append(kept, a)
-		}
-	}
-	kept = append(kept, androids...)
-	*list = kept
+	replaceDevice(m.androidListPtrLocked(), deviceID, androids)
 	m.androidListDirtyPtr().Store(true)
 }
 
 // RemoveAndroidsByDevice 清除指定设备的全部容器缓存（设备离线时调用）。
-// 显式移除路径，不受 MergeAndroidList 的「合并为空保留旧数据」保护约束——
-// 那个保护只服务于"查询失败不能误清"的 merge 语义，离线是明确的业务事实。
-// 返回移除条目数（0=该设备本无缓存，调用方免发通知）。
+// 离线是明确的业务事实，直接清除；返回移除条目数（0=该设备本无缓存，调用方免发通知）。
 func (m *Manager) RemoveAndroidsByDevice(deviceID string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	list := m.androidListPtrLocked()
-	kept := make([]AndroidInfo, 0, len(*list))
-	for _, a := range *list {
-		if a.DeviceID != deviceID {
-			kept = append(kept, a)
-		}
+	removed := removeDevice(m.androidListPtrLocked(), deviceID)
+	if removed > 0 {
+		m.androidListDirtyPtr().Store(true)
 	}
-	removed := len(*list) - len(kept)
-	if removed == 0 {
-		return 0
-	}
-	*list = kept
-	m.androidListDirtyPtr().Store(true)
 	return removed
 }
 
@@ -322,6 +225,11 @@ var runnableStatuses = map[string]bool{
 	"restarting": true,
 	"resetting":  true,
 	"paused":     true, // 前端 paused 归一 starting（pause 后 ADB/9082 仍可用）
+}
+
+// androidHasAddress 判断容器是否已有可用地址信息。
+func androidHasAddress(a AndroidInfo) bool {
+	return a.IP != "" || len(a.PortBindings) > 0 || a.ContainerIP != ""
 }
 
 // isRunnableStatus 状态是否在可运行集合内（未知状态按不可运行处理）
@@ -349,9 +257,10 @@ func (m *Manager) GetRunningAndroids() []AndroidInfo {
 		}
 		result = append(result, a)
 	}
-	return result
+	return CloneAndroidList(result)
 }
 
+// GetAndroidsByDevice 返回指定设备容器。
 func (m *Manager) GetAndroidsByDevice(deviceID string) []AndroidInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -362,9 +271,10 @@ func (m *Manager) GetAndroidsByDevice(deviceID string) []AndroidInfo {
 			result = append(result, a)
 		}
 	}
-	return result
+	return CloneAndroidList(result)
 }
 
+// CleanAndroidsByDevice 清空指定设备容器（v2 主机离线清理）。
 func (m *Manager) CleanAndroidsByDevice(deviceID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

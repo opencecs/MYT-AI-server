@@ -1,24 +1,23 @@
 package iscsitarget
 
 import (
+	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
 )
 
-// LoadExisting 扫描存储目录，加载已有的 .img 文件（保留注册表中的 LUN ID）
+// LoadExisting 扫描存储目录，加载已有的 .img 文件（保留注册表中的 LUN ID 与类型）
 func (m *Manager) LoadExisting() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// 先加载注册表
-	if err := m.loadRegistry(); err != nil {
+	regEntries, err := m.loadRegistry()
+	if err != nil {
 		log.Printf("[iSCSI Target] 加载注册表失败: %v", err)
 	}
 
-	// 构建已用 LUN ID 集合
 	usedIDs := make(map[int]bool)
 
 	// 从注册表加载已知路径的磁盘
@@ -35,20 +34,19 @@ func (m *Manager) LoadExisting() error {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			continue
 		}
-		backend, thin, err := openBackend(path)
+		regEntry, hasEntry := regEntries[name]
+		backend, thin, err := openBackend(path, regEntry.Type)
 		if err != nil {
 			log.Printf("[iSCSI Target] 加载磁盘 %s 失败: %v", name, err)
 			continue
 		}
 
-		// 从注册表恢复 LUN ID，若不存在则分配新的
 		lunID := -1
-		if entry, ok := m.loadRegistryEntry(name); ok && entry.LUNID >= 0 {
-			lunID = entry.LUNID
+		if hasEntry && regEntry.LUNID >= 0 {
+			lunID = regEntry.LUNID
 		} else {
 			lunID = m.nextLUNIDUnlocked()
 		}
-		// 确保不与已有 ID 冲突
 		for usedIDs[lunID] {
 			lunID = m.nextLUNIDUnlocked()
 		}
@@ -75,7 +73,11 @@ func (m *Manager) LoadExisting() error {
 		}
 
 		path := filepath.Join(m.dir, entry.Name())
-		backend, thin, err := openBackend(path)
+		hintType := ""
+		if regEntry, ok := regEntries[name]; ok {
+			hintType = regEntry.Type
+		}
+		backend, thin, err := openBackend(path, hintType)
 		if err != nil {
 			continue
 		}
@@ -100,28 +102,13 @@ func (m *Manager) LoadExisting() error {
 	return nil
 }
 
-// loadRegistryEntry 从注册表获取指定磁盘的条目
-func (m *Manager) loadRegistryEntry(name string) (registryEntry, bool) {
-	b, err := os.ReadFile(m.registryPath())
-	if err != nil {
-		return registryEntry{}, false
-	}
-	var data map[string]registryEntry
-	if err := json.Unmarshal(b, &data); err != nil {
-		return registryEntry{}, false
-	}
-	entry, ok := data[name]
-	return entry, ok
-}
-
-// openBackend 自动检测并打开磁盘映像后端
-func openBackend(path string) (Backend, bool, error) {
+// openBackend 根据 Magic 头、注册表类型或兼容启发式打开磁盘映像后端
+func openBackend(path, hintType string) (Backend, bool, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, false, err
 	}
 
-	// 尝试作为 thin backend 打开
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
@@ -130,13 +117,43 @@ func openBackend(path string) (Backend, bool, error) {
 	n, _ := f.Read(header[:])
 	f.Close()
 
+	// 1. 带 v2 Magic 头的 thin 磁盘（绝对权威）
+	if n == 8 && bytes.Equal(header[:], []byte(thinMagic)) {
+		tb, err := OpenThinBackend(path)
+		if err != nil {
+			return nil, false, err
+		}
+		return tb, true, nil
+	}
+
+	// 2. 注册表明确记录了磁盘类型（兼容历史 v1）
+	if hintType == "thin" {
+		tb, err := OpenThinBackend(path)
+		if err != nil {
+			return nil, false, err
+		}
+		return tb, true, nil
+	}
+	if hintType == "fixed" {
+		b, err := OpenFixedBackend(path)
+		if err != nil {
+			return nil, false, err
+		}
+		return b, false, nil
+	}
+
+	// 3. 旧版无 type 的注册表或孤儿文件兜底判定：
+	//    虚拟容量必须是整 GB 且 <= 64TB，且物理大小符合 v1 empty(8B) / full(meta+virt) / partial
 	if n == 8 {
 		virtSize := int64(binary.LittleEndian.Uint64(header[:]))
-		expectedMeta := 8 + (virtSize+thinBlockSize-1)/thinBlockSize + 1
-		expectedMeta = (expectedMeta + 4095) & ^4095
-		if virtSize > 0 && virtSize > info.Size() && expectedMeta <= info.Size() {
-			if tb, err := OpenThinBackend(path); err == nil {
-				return tb, true, nil
+		const maxVirt = int64(64) << 40
+		if virtSize > 0 && virtSize%(1<<30) == 0 && virtSize <= maxVirt {
+			expectedMeta := 8 + (virtSize+thinBlockSize-1)/thinBlockSize + 1
+			expectedMeta = (expectedMeta + 4095) & ^4095
+			if info.Size() == 8 || info.Size() == expectedMeta+virtSize || (info.Size() >= expectedMeta && info.Size() < virtSize) {
+				if tb, err := OpenThinBackend(path); err == nil {
+					return tb, true, nil
+				}
 			}
 		}
 	}

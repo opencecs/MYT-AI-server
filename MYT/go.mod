@@ -3,8 +3,9 @@ module github.com/moyunteng/myt
 go 1.26.5
 
 require (
-	cnb.cool/openmyt/myt-sdk-golang v0.0.0-20260501082541-73f966ef2b34
+	cnb.cool/openmyt/myt-sdk-golang v1.12.0
 	github.com/coder/websocket v1.8.14
+	github.com/goccy/go-yaml v1.19.2
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/pkg/sftp v1.13.10
 	github.com/q191201771/lal v0.37.4

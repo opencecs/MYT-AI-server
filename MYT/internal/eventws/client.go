@@ -20,6 +20,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +36,9 @@ const (
 	// 真离线设备收不到拨号、无服务端压力；若需对齐协议文档可回退。
 	backoffInitial = 1 * time.Second
 	backoffMax     = 10 * time.Second
+	// 404（老 SDK 无 /ws/events）退避上限放宽到 30s（与 manager 离线复核兜底 30s 对齐），
+	// 首轮仍 1s→2s→4s→8s 快速重试，稳态下降低老 SDK 无效握手与下游去重压力。
+	backoffMax404 = 30 * time.Second
 	// 协议文档 §5：resync 限频 10s（服务端静默丢弃间隔不足的请求，客户端同样自律）
 	resyncMinInterval = 10 * time.Second
 	// 帧队列缓冲：读循环与消费解耦的蓄水池（一次开机序列 4-6 帧，256 足够吸收消费抖动）
@@ -80,13 +84,17 @@ type conn struct {
 
 	// public（公网网关透传）形态——数据源差异的全部落点：
 	// gatewayPath 非空 = public；getToken 每次拨号现取 Bearer JWT
-	// （15min 过期，重连自动换新）。local 形态两者为零值，逻辑不变。
-	gatewayPath string
-	getToken    func() (string, error)
+	// （15min 过期，重连自动换新）；refreshToken 遇 401 时强制失效并续期，
+	// 区分 B 端网关 JWT 401 与设备 8000 密码 401。local 形态三者为零值，逻辑不变。
+	gatewayPath  string
+	getToken     func() (string, error)
+	refreshToken func(staleToken string) (string, error)
 
 	seq       seqTracker
 	done      chan struct{}
 	closeOnce sync.Once
+	runCtx    context.Context
+	runCancel context.CancelFunc
 
 	resyncMu     sync.Mutex
 	lastResyncAt time.Time
@@ -96,15 +104,22 @@ type conn struct {
 
 	writeMu sync.Mutex // websocket 单写者保护（仅 resync 写路径）
 	ws      *websocket.Conn
+
+	// activeWatchdog 当前连接活跃看门狗（OnPingReceived 与 readLoop 共用，锁保护防并发替换）
+	watchMu        sync.Mutex
+	activeWatchdog *time.Timer
 }
 
 func newConn(deviceID, host string, getPassword func(string) string, h Handlers) *conn {
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &conn{
 		deviceID:    deviceID,
 		host:        host,
 		getPassword: getPassword,
 		handlers:    h,
 		done:        make(chan struct{}),
+		runCtx:      runCtx,
+		runCancel:   runCancel,
 	}
 }
 
@@ -155,16 +170,28 @@ func (c *conn) shouldLogDialFailure() bool {
 func (c *conn) Stop() {
 	c.closeOnce.Do(func() {
 		close(c.done)
+		if c.runCancel != nil {
+			c.runCancel()
+		}
 		c.writeMu.Lock()
 		ws := c.ws
 		c.writeMu.Unlock()
 		if ws != nil {
-			ws.Close(websocket.StatusNormalClosure, "client stop")
+			ws.CloseNow()
 		}
 	})
 }
 
-// run supervisor 循环：拨号 → 读循环 → 断开 → 退避重试（404 老 SDK 同此节奏）。
+// touchWatchdog 刷新当前连接的看门狗（协议层 Ping 与数据帧共用）。
+func (c *conn) touchWatchdog() {
+	c.watchMu.Lock()
+	if c.activeWatchdog != nil {
+		c.activeWatchdog.Reset(watchdogTimeout)
+	}
+	c.watchMu.Unlock()
+}
+
+// run supervisor 循环：拨号 → 读循环 → 断开 → 退避重试。
 func (c *conn) run() error {
 	backoff := backoffInitial
 	for {
@@ -174,15 +201,25 @@ func (c *conn) run() error {
 		default:
 		}
 
-		streamOK, _ := c.connectOnce() // 错误一律退避重连（404/网络断/读错误同此节奏）
+		streamOK, retryImmediate, isNotFound := c.connectOnce()
+
+		if retryImmediate {
+			// 服务端队列溢出 1013 主动踢线要求重同步：重置退避并立即重连拿新快照
+			backoff = backoffInitial
+			continue
+		}
 
 		// snapshot 帧收到过 → 事件流健康，重置退避；否则累积（防「连上即断」高频轰炸）
 		if streamOK {
 			backoff = backoffInitial
 		} else {
+			maxB := backoffMax
+			if isNotFound {
+				maxB = backoffMax404
+			}
 			backoff *= 2
-			if backoff > backoffMax {
-				backoff = backoffMax
+			if backoff > maxB {
+				backoff = maxB
 			}
 		}
 
@@ -195,32 +232,79 @@ func (c *conn) run() error {
 }
 
 // dialURL 拨号地址——数据源差异的唯一落点：public 走网关透传路径，local 直连设备。
+// gatewayPath 保留 SetPublicDialer 传入的完整 scheme：https→wss、http→ws
+// （网关 2026-12-09 域名化后为 https://ivi.opencecs.com，硬拼 ws:// 会被 nginx
+// 301 到 https 必然拨号失败）；无前缀的 host:port 按公网明文惯例回退 ws://。
 func (c *conn) dialURL() string {
 	if c.gatewayPath != "" {
-		return "ws://" + c.gatewayPath + "/ws/events"
+		rest := c.gatewayPath
+		scheme := "ws://"
+		switch {
+		case strings.HasPrefix(rest, "https://"):
+			scheme, rest = "wss://", rest[len("https://"):]
+		case strings.HasPrefix(rest, "http://"):
+			rest = rest[len("http://"):]
+		}
+		return scheme + rest + "/ws/events"
 	}
 	return "ws://" + c.host + "/ws/events"
 }
 
-// connectOnce 一轮连接生命周期。返回 streamOK：snapshot 是否成功收到（事件流健康，用于退避重置）。
-func (c *conn) connectOnce() (streamOK bool, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	ws, resp, dialErr := websocket.Dial(ctx, c.dialURL(), c.dialOptions())
+// connectOnce 一轮连接生命周期。
+// 返回 streamOK（snapshot 是否收到）、retryImmediate（1013 溢出踢线立即重连）、isNotFound（404 老 SDK）。
+func (c *conn) connectOnce() (streamOK, retryImmediate, isNotFound bool) {
+	baseCtx := c.runCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	var usedToken string
+	var opts *websocket.DialOptions
+	if c.getToken != nil {
+		tok, err := c.getToken()
+		if err != nil || tok == "" {
+			// B 端未登录或取 token 失败：不带空头拨号，避免被网关 401 误标为设备 8000 待认证（State=2）
+			if c.shouldLogDialFailure() {
+				log.Printf("[eventws] 设备 %s B 端网关未登录/获取 token 失败，暂不拨号: %v", c.deviceID, err)
+			}
+			c.reportState(stateOffline)
+			return false, false, false
+		}
+		usedToken = tok
+		opts = c.dialOptionsWithToken(tok)
+	} else {
+		opts = c.dialOptions()
+	}
+
+	ctx, cancel := context.WithTimeout(baseCtx, dialTimeout)
+	ws, resp, dialErr := websocket.Dial(ctx, c.dialURL(), opts)
 	cancel()
+
+	// 公网透传遇 401：先区分「B 端网关 JWT 失效」还是「设备 8000 密码错」
+	if dialErr != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && c.getToken != nil && c.refreshToken != nil {
+		newTok, rerr := c.refreshToken(usedToken)
+		if rerr != nil || newTok == "" {
+			if c.shouldLogDialFailure() {
+				log.Printf("[eventws] 设备 %s B 端网关 401 且 token 刷新失败（非设备 8000 密码错）: %v", c.deviceID, rerr)
+			}
+			c.reportState(stateOffline)
+			return false, false, false
+		}
+		if newTok != usedToken {
+			ctx2, cancel2 := context.WithTimeout(baseCtx, dialTimeout)
+			ws, resp, dialErr = websocket.Dial(ctx2, c.dialURL(), c.dialOptionsWithToken(newTok))
+			cancel2()
+		}
+	}
+
 	if dialErr != nil {
 		// 协议文档 §2：404=老 SDK；401/403/503 走普通退避重试。
-		// 老 SDK（WS 端点不存在）同样走退避重连（2026-09-08 用户决策：与普通
-		// 断线同节奏，设备升级出 WS 端点后秒级恢复事件推送）——404/401/403 都是
-		// 确定性失败，秒级重试的握手开销与日志必须节流（shouldLogDialFailure，
-		// 每 10 分钟一条）。
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			if c.shouldLogDialFailure() {
-				log.Printf("[eventws] 设备 %s(%s) WS 404——老 SDK（无 /ws/events 端点），按退避节奏重连探测升级", c.deviceID, c.host)
-				// 前端 console 日志随文件日志同频节流（否则每 1~10s 一条刷屏）
-				c.log("🔄 WS 404（老 SDK），退避重连探测升级")
+				log.Printf("[eventws] 设备 %s(%s) WS 404——老 SDK（无 /ws/events 端点），按低频退避探测升级", c.deviceID, c.host)
+				c.log("🔄 WS 404（老 SDK），低频退避探测升级")
 			}
 			c.reportState(stateOffline) // 状态上报经 manager 去重 + setup 侧 HTTP 复核
-			return false, nil
+			return false, false, true
 		}
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			if c.shouldLogDialFailure() {
@@ -228,37 +312,38 @@ func (c *conn) connectOnce() (streamOK bool, err error) {
 				c.log("🔑 401 认证失败（设备密码变更？），退避重试")
 			}
 			c.reportState(stateAuthFail) // 对齐 httpbeat 语义：认证失败 State=2
-			return false, nil
+			return false, false, false
 		}
 		if resp != nil && resp.StatusCode == http.StatusForbidden {
-			// deviceId 头与设备实际 ID 不匹配（客户端缓存串了设备/IP 复用）——
-			// 按 403 响应体提示清理缓存。文档 §2：code 62。
 			if c.shouldLogDialFailure() {
 				log.Printf("[eventws] 设备 %s(%s) WS 403——deviceId 不匹配（客户端缓存过期？IP 复用？）", c.deviceID, c.host)
 				c.log("🚫 403 deviceId 不匹配（本机记录=%s，设备实际 ID 不同），退避重试", c.deviceID)
 			}
 			c.reportState(stateOffline)
-			return false, nil
+			return false, false, false
 		}
-		// 拨号失败（超时/网络断/URL 非法等）：文件日志必须可见——否则设备被
-		// 判离线时无从排查（曾因网关地址带 scheme 拼出非法 URL 静默失败全离线）。
-		// 与 404 同频节流（每设备每 10 分钟一条）：千台规模的离线设备退避循环
-		// 每轮一条会刷屏（40 台离线 ≈ 4 行/s 持续）。故障恢复后自然消失。
 		if c.shouldLogDialFailure() {
 			log.Printf("[eventws] 设备 %s 拨号 %s 失败: %v", c.deviceID, c.dialURL(), dialErr)
 		}
 		c.reportState(stateOffline) // 拨号失败：设备不可达
-		return false, nil
+		return false, false, false
 	}
 
 	c.writeMu.Lock()
-	c.ws = ws
+	select {
+	case <-c.done:
+		c.writeMu.Unlock()
+		ws.CloseNow()
+		return false, false, false
+	default:
+		c.ws = ws
+	}
 	c.writeMu.Unlock()
 	defer func() {
 		c.writeMu.Lock()
 		c.ws = nil
 		c.writeMu.Unlock()
-		ws.Close(websocket.StatusNormalClosure, "bye")
+		ws.CloseNow()
 	}()
 
 	// 快照帧随容器数线性增长（37 容器实测 ~40KB，默认 32KB 限制直接 1009 断连）。
@@ -270,16 +355,31 @@ func (c *conn) connectOnce() (streamOK bool, err error) {
 	consumerDone := make(chan struct{})
 	go c.consume(frameCh, consumerDone)
 
-	// 看门狗：任意帧到达重置；超时主动断开读循环（Reader 返回错误）
+	// 看门狗：任意数据帧或协议层 Ping 到达重置；超时主动断开读循环（Reader 返回错误）
 	watchdog := time.AfterFunc(watchdogTimeout, func() {
-		log.Printf("[eventws] 设备 %s(%s) 90s 无帧——判通道死亡，断开重连", c.deviceID, c.host)
-		c.log("⏰ 90s 无帧——判通道死亡，断开重连")
+		log.Printf("[eventws] 设备 %s(%s) 90s 无帧/无Ping——判通道死亡，断开重连", c.deviceID, c.host)
+		c.log("⏰ 90s 无帧/无Ping——判通道死亡，断开重连")
 		c.reportState(stateOffline) // 心跳停止：判离线
-		ws.Close(websocket.StatusGoingAway, "watchdog")
+		ws.CloseNow()
 	})
+	c.watchMu.Lock()
+	c.activeWatchdog = watchdog
+	c.watchMu.Unlock()
 
-	readErr := c.readLoop(ws, watchdog, frameCh, &streamOK)
+	readErr := c.readLoop(ws, frameCh, &streamOK)
+
+	c.watchMu.Lock()
+	c.activeWatchdog = nil
+	c.watchMu.Unlock()
 	watchdog.Stop()
+
+	if readErr != nil && websocket.CloseStatus(readErr) == websocket.StatusTryAgainLater {
+		// 服务端队列溢出主动发 Close 1013 踢线：不断定离线闪烁，立即重连重拉快照
+		c.log("🔄 服务端队列溢出(1013)，立即重连重同步")
+		close(frameCh)
+		<-consumerDone
+		return true, true, false
+	}
 	if streamOK && readErr != nil {
 		// 之前事件流健康、现在读循环报错（TCP 断/服务端关闭）→ 判离线（重连成功后恢复在线）
 		c.reportState(stateOffline)
@@ -289,13 +389,17 @@ func (c *conn) connectOnce() (streamOK bool, err error) {
 	}
 	close(frameCh) // → consumer 退出
 	<-consumerDone
-	return streamOK, readErr
+	return streamOK, false, false
 }
 
 // readLoop 读循环：只收帧入队，零业务逻辑（§7）。每帧重置看门狗。
-func (c *conn) readLoop(ws *websocket.Conn, watchdog *time.Timer, frameCh chan<- []byte, streamOK *bool) error {
+func (c *conn) readLoop(ws *websocket.Conn, frameCh chan<- []byte, streamOK *bool) error {
+	baseCtx := c.runCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	for {
-		_, r, err := ws.Reader(context.Background())
+		_, r, err := ws.Reader(baseCtx)
 		if err != nil {
 			return err
 		}
@@ -303,17 +407,17 @@ func (c *conn) readLoop(ws *websocket.Conn, watchdog *time.Timer, frameCh chan<-
 		if err != nil {
 			return err
 		}
-		watchdog.Reset(watchdogTimeout)
-		// 任意数据帧 = 存活证据（WS 心跳即在线性）：上报在线。
-		// manager 侧两级去重——config 已在线则零副作用；被外部写歪时此处自愈。
-		// 旧实现只在首个 snapshot 上报一次，之后无人纠正。
-		c.reportState(stateOnline)
+		c.touchWatchdog()
 		if !*streamOK {
-			// snapshot 到达才算事件流真正健康（hello 只证明握手通）——用于退避重置。
-			// 修复「连上即断」场景（如读超限）下 hello 就重置退避导致的 1s 高频重连轰炸。
+			// snapshot 到达才算事件流真正健康（hello 只证明握手通，不提前报在线，避免
+			// snapshot 构建失败时闪在线+触发无谓的 QueryDevice/TriggerNow 级联）。
 			if f, perr := parseFrame(data); perr == nil && f != nil && f.Kind == frameSnapshot {
 				*streamOK = true
+				c.reportState(stateOnline)
 			}
+		} else {
+			// 事件流已健康：任意数据帧继续作为存活自愈证据（manager 侧去重，零副作用）
+			c.reportState(stateOnline)
 		}
 		select {
 		case frameCh <- data:
@@ -327,6 +431,11 @@ func (c *conn) readLoop(ws *websocket.Conn, watchdog *time.Timer, frameCh chan<-
 func (c *conn) consume(frameCh <-chan []byte, done chan<- struct{}) {
 	defer close(done)
 	for data := range frameCh {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		f, err := parseFrame(data)
 		if err != nil || f == nil {
 			continue // 解析失败/未知帧：忽略（前向兼容），连接不动
@@ -348,9 +457,9 @@ func (c *conn) consume(frameCh <-chan []byte, done chan<- struct{}) {
 			c.logEvent(f)
 			c.onEvent(f)
 		case frameResyncRequired:
-			c.log("🔄 服务端数据可能不全（docker 流重连过），请求 resync")
-			// 服务端数据可能不全（docker 流断线重连过）→ 拉新快照
-			c.SendResync()
+			// 服务端队列溢出后会紧接着发 Close 1013 关闭连接，由 connectOnce 识别 1013
+			// 走立即重连重新拿 snapshot，不再往即将关闭的连接发无意义的 SendResync()。
+			c.log("🔄 服务端队列溢出(resync-required)，等待 1013 重连重同步")
 		}
 	}
 }
@@ -510,17 +619,36 @@ func (c *conn) SendResync() {
 	}
 }
 
-// dialOptions 构造拨号头：BasicAuth（设备配了密码时，admin+密码，与 REST 同一套）+ deviceId。
+// dialOptions 构造拨号头与协议层 Ping 看门狗回调：local 走 BasicAuth，public 走 Bearer JWT + X-Device-Password。
 func (c *conn) dialOptions() *websocket.DialOptions {
+	if c.getToken != nil {
+		tok, _ := c.getToken()
+		return c.dialOptionsWithToken(tok)
+	}
+	return c.dialOptionsWithToken("")
+}
+
+func (c *conn) dialOptionsWithToken(tok string) *websocket.DialOptions {
 	h := http.Header{}
 	h.Set("deviceId", c.deviceID)
+	onPing := func(context.Context, []byte) bool {
+		// 服务端每 5s 发协议层 Ping 保活，而 stats 推送可配到 5~600s；
+		// 必须把协议层 Ping 纳入看门狗保活，否则调大 stats 间隔 >90s 会误杀健康连接。
+		c.touchWatchdog()
+		return true
+	}
 	if c.getToken != nil {
-		// public（网关透传）：Bearer JWT，每次拨号现取——token 15min 过期，
-		// 重连时自动换新。取失败则带空鉴权头拨号，网关回 401 → State 2 待认证。
-		if tok, err := c.getToken(); err == nil && tok != "" {
+		// public（网关透传）：B 端认证走 Authorization: Bearer <JWT>，
+		// 设备 8000 密码认证走 X-Device-Password（与 HTTP 透传同契约，二者独立不混淆）。
+		if tok != "" {
 			h.Set("Authorization", "Bearer "+tok)
 		}
-		return &websocket.DialOptions{HTTPHeader: h}
+		if c.getPassword != nil {
+			if pw := c.getPassword(c.deviceID); pw != "" {
+				h.Set("X-Device-Password", pw)
+			}
+		}
+		return &websocket.DialOptions{HTTPHeader: h, OnPingReceived: onPing}
 	}
 	if c.getPassword != nil {
 		// 密码 getter 契约是纯设备 IP（ipToDeviceID 按纯 IP 索引）——
@@ -529,7 +657,7 @@ func (c *conn) dialOptions() *websocket.DialOptions {
 			h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:"+pw)))
 		}
 	}
-	return &websocket.DialOptions{HTTPHeader: h}
+	return &websocket.DialOptions{HTTPHeader: h, OnPingReceived: onPing}
 }
 
 // deviceIPOf 从拨号 host（ip:port 形态）剥离端口，返回纯设备 IP。

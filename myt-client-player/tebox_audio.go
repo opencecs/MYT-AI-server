@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -60,14 +58,15 @@ const (
 // 250ms 清空）→ oto 播放。线程安全：Play 在 teboxcast 读循环 goroutine 串行
 // 调用；Reset/Close 可从其他 goroutine 调用。
 type teboxAudio struct {
-	mu      sync.Mutex
-	decoder uintptr // FF_CreateAACDecoder 句柄
-	buf     *audioBuffer
-	player  *oto.Player
-	outBuf  []byte
-	started bool
-	failed  bool // 初始化失败（记一次日志，之后静默，与上游 audio stays off 一致）
-	closed  bool
+	mu       sync.Mutex
+	decoder  uintptr // FF_CreateAACDecoder 句柄
+	channels int
+	buf      *audioBuffer
+	player   *oto.Player
+	outBuf   []byte
+	started  bool
+	failed   bool // 初始化失败（记一次日志，之后静默，与上游 audio stays off 一致）
+	closed   bool
 }
 
 // newTeboxAudio 创建未初始化的回放器（首次音频帧到达时才懒初始化，
@@ -106,6 +105,7 @@ func (a *teboxAudio) ensureInit(sampleRate, channels int) bool {
 		return false
 	}
 	a.decoder = handle
+	a.channels = channels
 	a.outBuf = make([]byte, teboxDecodeOutMax)
 
 	buf := newAudioBuffer()
@@ -200,13 +200,18 @@ func (a *teboxAudio) Play(adts []byte) {
 	if pcmSize <= 0 {
 		return
 	}
-	// 上游：SDL_GetQueuedAudioSize > AUDIO_MAX_QUEUED → SDL_ClearQueuedAudio。
-	// 仅起播后执行：预缓冲攒水阶段 oto 未消费，Buffered 天然会超过 60ms 阈值，
-	// 若此时清空 teboxAudioPreroll 永远攒不齐（阈值 5760B < 预缓冲 19200B）。
-	if a.started && a.buf.Buffered() > teboxAudioMaxQueued {
-		a.buf.Clear() // Clear 自取 ab.mu：oto 拉流 goroutine 会并发 Read，不可跨锁
+	// 稳态限积压：改为按帧对齐裁剪多余旧样本（WriteLowLatency 保留最新 60ms），
+	// 避免轻微 TCP 抖动超阈值时整池 Clear() 导致瞬时欠载咔哒/断音。
+	// 起播前预缓冲阶段仍直接 Write，确保攒够 teboxAudioPreroll（100ms）。
+	if a.started {
+		ch := a.channels
+		if ch <= 0 {
+			ch = 2
+		}
+		a.buf.WriteLowLatency(a.outBuf[:pcmSize], teboxAudioMaxQueued, ch*2)
+	} else {
+		a.buf.Write(a.outBuf[:pcmSize])
 	}
-	a.buf.Write(a.outBuf[:pcmSize])
 	// 预缓冲起播（残余「滋滋」修复）：攒够 teboxAudioPreroll（100ms）才让 oto
 	// 开始消费，避免起播阶段 ring 水位贴地 → mux 拉不满 → 渲染欠载咔哒。此后
 	// mux 内部 bufferSize（16384B ≈93ms）+ WASAPI 50ms 设备缓冲维持连续性，

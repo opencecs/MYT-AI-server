@@ -4,10 +4,14 @@
   "phoneModel": {
     "exportModel": "Export", "importModel": "Import",
     "exportTitle": "Export Model", "importTitle": "Import Model",
-    "suffixPlaceholder": "Backup suffix",
+    "suffixPlaceholder": "Backup name suffix (e.g. _test)",
     "exportSuccess": "Exported successfully", "importSuccess": "Imported successfully",
     "empty": "No model backups", "noContainer": "No cloud phones on this device",
-    "backupList": "Backup List", "delete": "Delete", "deleteSuccess": "Deleted successfully"
+    "backupList": "Backup List", "delete": "Delete", "deleteSuccess": "Deleted successfully",
+    "download": "Download", "downloadTitle": "Download Model Backup",
+    "downloadHint": "The backup will be downloaded to your local PC (model backup folder). The backup on the device will not be deleted.",
+    "downloadDone": "Downloaded, saved to: {{path}}",
+    "openDirFailed": "Failed to open model backup folder"
   },
   "android": {
     "deviceMode": "Device", "localMode": "Local",

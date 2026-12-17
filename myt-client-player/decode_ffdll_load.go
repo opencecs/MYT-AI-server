@@ -105,6 +105,7 @@ func resolveFFProcs(handle windows.Handle) error {
 		{"FF_ReopenSoftware", &ffProcReopenSoftware},
 		{"FF_IsSoftware", &ffProcIsSoftware},
 		{"FF_GetFrameErrorFlags", &ffProcFrameErrFlags},
+		{"FF_GetFrameColorspace", &ffProcFrameColorspace},
 	}
 	for _, p := range optionalProcs {
 		addr, err := windows.GetProcAddress(handle, p.name)

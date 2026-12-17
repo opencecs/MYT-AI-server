@@ -127,12 +127,20 @@
       <div class="card" id="tab-upload" style="display:none">
         <div class="card-title">文件上传</div>
         <div class="upload-dropzone" id="upload-dropzone">
-          <div class="dropzone-text">点击选择或拖拽文件上传<br><span style="font-size:10px;opacity:.6">上传路径 /sdcard/upload，APK 自动安装</span></div>
+          <div class="dropzone-text">点击选择或拖拽文件上传<br><span id="upload-hint1" style="font-size:10px;opacity:.6">上传路径 /sdcard/upload，APK 自动安装</span></div>
         </div>
         <label class="field-row block" id="upload-autogrant-row" style="margin-top:6px;cursor:pointer;align-items:center;gap:5px;user-select:none">
           <input type="checkbox" id="upload-autogrant" style="width:12px;height:12px;accent-color:var(--accent);margin:0">
           <span style="font-size:10.5px;color:var(--text-2,var(--text-3))">安装后自动授予运行时权限（仅 .apk）</span>
         </label>
+        <div class="field-row" style="margin-top:6px">
+          <div class="field-label">目标目录</div>
+          <div class="dir-select-wrap" id="dir-select-wrap">
+            <input class="text-input" id="upload-dir" placeholder="/sdcard/upload">
+            <button class="mini-btn" id="upload-dir-pick" type="button" title="从手机目录列表选择">选择</button>
+            <div class="dir-drop" id="upload-dir-drop"></div>
+          </div>
+        </div>
         <div class="status-msg" id="upload-status"></div>
         <div class="upload-progress" id="upload-progress" style="display:none">
           <div class="upload-progress-bar" id="upload-progress-bar"></div>
@@ -141,7 +149,7 @@
           <div class="field-label">选中文件</div>
           <div class="field-value" id="upload-filename"></div>
         </div>
-        <div style="font-size:10px;color:var(--text-3);margin-top:5px">上传路径: /sdcard/upload</div>
+        <div id="upload-hint2" style="font-size:10px;color:var(--text-3);margin-top:5px">上传路径: /sdcard/upload</div>
       </div>
       <div class="card" id="tab-batch" style="display:none">
         <div class="card-title">批量控制</div>
@@ -159,15 +167,11 @@
         <div class="card-title" style="margin-top:12px">推流</div>
         <div class="field-row">
           <div class="field-label">摄像头</div>
-          <select class="text-input" id="cam-select" disabled>
-            <option value="">加载中...</option>
-          </select>
+          <div id="cam-select"></div>
         </div>
         <div class="field-row">
           <div class="field-label">麦克风</div>
-          <select class="text-input" id="mic-select" disabled>
-            <option value="">不推音频</option>
-          </select>
+          <div id="mic-select"></div>
         </div>
         <div class="field-row block">
           <button class="accent-btn" id="cam-btn" disabled>开始推流</button>
@@ -197,7 +201,7 @@
           <div class="sect">方案</div>
           <div class="surface" style="margin-bottom:6px">
             <div class="srow" style="padding:3px 4px">
-              <select class="text-input" id="km-preset-select" style="border:none;background:transparent"></select>
+              <div id="km-preset-select"></div>
             </div>
           </div>
           <div class="btnrow">

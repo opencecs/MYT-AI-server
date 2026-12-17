@@ -1,9 +1,10 @@
-import { useMemo, useEffect, useState } from 'react'
+// 创建表单派生状态 hook（镜像/机型/坑位/DNS 解析）。
+
+import { useMemo, useEffect } from 'react'
 import type { AndroidInfo, SlotExpiry, PhoneModel, MirrorItem } from '../../../../types/index'
 import { filterMirrorsByDevice, filterContainerMirrorsByDevice, filterMirrorsByVersion, filterLocalMirrorsByType, filterModelsByVersion, mergeMirrors, isSpecialMirror, ANDROID_VERSIONS, type DisplayMirror } from './CreateInstanceConstants'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { getLastCreateSlots } from '../../../../hooks/useSlotMemory'
-import * as V2Service from '../../../../../bindings/github.com/moyunteng/myt/v2servicewrapper'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { getLastCreateSlots } from '../../../../hooks/slots/useSlotMemory'
 import type { FormState } from '../useCreateInstanceForm'
 
 export interface DerivedState {
@@ -27,7 +28,8 @@ export interface DerivedState {
   slotDotColor: (idx: number) => string
 }
 
-export function useDerivedState(form: FormState, deviceType: string, slotExpiry: SlotExpiry[], defaultSlot: number | undefined, deviceName: string, deviceIP: string, slotMemoryEnabled = false): DerivedState {
+/** 创建表单派生状态 hook：可用镜像/机型/坑位占用/DNS 解析/分辨率数值计算。 */
+export function useDerivedState(form: FormState, deviceType: string, slotExpiry: SlotExpiry[], defaultSlot: number | undefined, deviceName: string, slotMemoryEnabled = false, hostType = ''): DerivedState {
   const maxSlot = form.slotCountFallback
   const allSlots = Array.from({ length: maxSlot }, (_, i) => i + 1)
 
@@ -56,39 +58,25 @@ export function useDerivedState(form: FormState, deviceType: string, slotExpiry:
   const isSimulator = form.createType === 'simulator'
   const { mode } = useDeployMode()
   const isV2 = mode === 'v2'
+  // v2：主机付费属性（UDP 回复前缀落库的 host_type）：lgcloud=免费版,
+  // lgcloudpro=专业版；缺失/未知=旧落库数据，镜像分类与配额校验不做付费判定
+  const v2HostType = (hostType || '').toLowerCase()
   // v2：壳子 dType 是推送串第 4 段完整型号（如 r1p_v2）。device_name 保留完整
   // 型号，device_type 是发现层截断值（r1p_v2→R1P）——优先 device_name，空则退
   // device_type，统一小写比较。
   const v2Model = (deviceName || deviceType || '').toLowerCase()
 
-  // v2：主机安卓版本探测（81 get_key_value ANDROID_VERSION）。打开弹窗/设备
-  // 切换时异步探测；undefined=探测中（用默认 'and12' 过滤，避免先全量后收窄的
-  // 闪烁）、''=探测失败（跳过 os_ver 过滤，展示各版本——旧 mytsdk 无此接口时
-  // 不至于全空）、有值=严格按值过滤；cancelled 标记保证设备切换时旧响应不覆盖。
-  const [hostAndroidVer, setHostAndroidVer] = useState<string | undefined>(undefined)
-  useEffect(() => {
-    if (!isV2 || !deviceIP) return
-    let cancelled = false
-    V2Service.GetHostAndroidVersion(deviceIP)
-      .then((v: unknown) => { if (!cancelled) setHostAndroidVer(typeof v === 'string' ? v : '') })
-      .catch(() => { if (!cancelled) setHostAndroidVer('') })
-    return () => { cancelled = true }
-  }, [isV2, deviceIP])
-
-  // 壳子同款特例：p1 固定 and14；p1_10 探测到 and12（含探测失败取默认）强制 and14。
-  // null=探测失败，不过滤版本。
-  const v2AndroidVersion = useMemo(() => {
-    if (v2Model === 'p1') return 'and14'
-    if (hostAndroidVer === undefined) return 'and12'
-    if (hostAndroidVer === '') return null
-    if (v2Model === 'p1_10' && hostAndroidVer === 'and12') return 'and14'
-    return hostAndroidVer
-  }, [v2Model, hostAndroidVer])
+  // v2：主机安卓版本探测已移除——壳子镜像下拉无 os_ver 过滤（v2.html 全文 0 处
+  // os_ver），探测值此前只用于收窄镜像列表；主机实际版本由创建所选镜像决定，
+  // 无需展示。p1/p1_10 的 and14 特例同理失效（其唯一作用是锁定 os_ver 过滤档位）。
 
   // v2：壳子同款分类（ttype==dType / ttype2 含 dType / q1 兼容 C1），sort 降序。
   // 型号未知（旧数据 device_type=v2host 或空）时不过滤机型——宁多勿缺。
-  // os_ver 过滤：镜像 os_ver 必须等于主机安卓版本（=== 语义，os_ver 为空的
-  // 镜像被过滤，与壳子一致）。
+  // 付费属性收窄（壳子 v2.html 同款）：专业版主机（host_type=lgcloudpro）只给
+  // type=1 付费镜像，免费版主机只给 type=0；host_type 缺失/未知（旧落库数据）
+  // 不过滤，保持现状容错。
+  // 无 os_ver 过滤：壳子 initMirrorListOption（v2.html:666-684）全量 get_mirror_list
+  // 只做 type+机型两层过滤，版本与镜像由用户在下拉里自选。
   const filteredMirrors = useMemo(() => {
     if (isV2) {
       const model = v2Model
@@ -100,21 +88,24 @@ export function useDerivedState(form: FormState, deviceType: string, slotExpiry:
             return tt === model || t2.includes(model)
           })
         : form.mirrors
-      // 探测失败（null）时跳过 os_ver 过滤；否则严格 === 主机版本
-      const byVer = v2AndroidVersion == null
-        ? byModel
-        : byModel.filter(m => (m.os_ver || '') === v2AndroidVersion)
-      return [...byVer].sort((a, b) => (b.sort ?? 0) - (a.sort ?? 0))
+      const byHostType = v2HostType === 'lgcloudpro'
+        ? byModel.filter(m => m.type === 1)
+        : v2HostType === 'lgcloud'
+          ? byModel.filter(m => m.type !== 1)
+          : byModel
+      return [...byHostType].sort((a, b) => (b.sort ?? 0) - (a.sort ?? 0))
     }
     return isSimulator ? filterMirrorsByDevice(form.mirrors, deviceType) : filterContainerMirrorsByDevice(form.mirrors, deviceType)
-  }, [form.mirrors, deviceTypeLower, isSimulator, isV2, v2Model, v2AndroidVersion])
+  }, [form.mirrors, deviceTypeLower, isSimulator, isV2, v2Model, v2HostType])
 
   const displayMirrors = useMemo(() => {
     if (isV2) {
-      // v2：原样展示 + type=1 付费镜像加「专业版」后缀（壳子同款）；自定义地址入口由 MirrorDropdown 自带
+      // v2：原样展示。付费镜像的「专业版」后缀仅在付费/免费混排时有区分意义，
+      // 现镜像已按 host_type 收窄（专业版主机只见付费、免费主机只见免费），
+      // 不再加后缀（对齐壳子收窄后的下拉）。
       return filteredMirrors.map(m => ({
         id: m.id,
-        name: m.type === 1 ? `${m.name}（专业版）` : m.name,
+        name: m.name,
         url: m.url,
         os_ver: m.os_ver,
         source: 'online' as const,

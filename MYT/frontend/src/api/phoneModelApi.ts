@@ -1,5 +1,4 @@
-import * as PhoneModelService from '../../bindings/github.com/moyunteng/myt/phonemodelservice'
-import * as AIService from '../../bindings/github.com/moyunteng/myt/aiservicewrapper'
+import * as PhoneModelService from '../../bindings/github.com/moyunteng/myt/services/phonemodel/phonemodelservice'
 
 // --- 线上机型 ---
 
@@ -67,15 +66,4 @@ export async function GetModelCfg(modelName: string): Promise<string> {
 
 export async function GetModelDeviceInfo(modelName: string): Promise<string> {
   return await PhoneModelService.GetModelDeviceInfo(modelName) as string
-}
-
-export interface AIChatResponse {
-  content: string
-  paramsJSON: string
-}
-
-export async function AIChat(modelName: string, message: string): Promise<AIChatResponse> {
-  const req = JSON.stringify({ modelName, message })
-  const result = await AIService.AIChat(req)
-  return result as AIChatResponse
 }

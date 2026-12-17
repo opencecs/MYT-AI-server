@@ -93,7 +93,9 @@
     "portConflict": "P2P端口冲突，请更换",
     "missingListenPort": "缺少P2P端口",
     "startBtn": "启动P2P",
-    "addSuccess": "P2P分发已启动"
+    "addSuccess": "P2P分发已启动",
+    "macUnsupported": "macOS 暂不支持 P2P 推流（SRT），请使用 Windows 客户端，或改用「转发流」功能",
+    "startBlocked": "macOS 暂不支持 P2P 推流，请改用「转发流」"
   },
   "camera": {
     "available": "可用摄像头: {{list}}",
@@ -127,6 +129,8 @@
     "start": "启动",
     "stop": "停止",
     "started": "摄像头推流已启动",
+    "macUnsupported": "macOS 暂不支持 PC 摄像头推流，请在投屏窗口的侧边栏「音视频推流」中使用摄像头功能",
+    "startBlocked": "macOS 暂不支持 PC 摄像头推流",
     "deleted": "已删除",
     "deleteTitle": "删除摄像头推流",
     "deleteConfirm": "确定要删除这条摄像头推流吗？",

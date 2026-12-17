@@ -118,15 +118,14 @@ func TestHandleShellPayloadSplitsStreams(t *testing.T) {
 }
 
 func TestWindowSizeEncoding(t *testing.T) {
-	got := windowSize(30, 100)
-	if len(got) != 8 {
-		t.Fatalf("窗口大小消息应为 8 字节: %d", len(got))
+	// adbd 用 ASCII sscanf("%dx%d,%dx%d") 解析窗口大小，二进制编码会被静默忽略；
+	// 尺寸后的 ",0x0" 对应 xpix/ypix（与 AOSP shell_service.cpp 的 snprintf 格式一致）
+	got := string(windowSize(30, 100))
+	if got != "30x100,0x0" {
+		t.Fatalf("窗口大小消息异常: %q", got)
 	}
-	if rows := binary.LittleEndian.Uint16(got[0:]); rows != 30 {
-		t.Fatalf("rows 异常: %d", rows)
-	}
-	if cols := binary.LittleEndian.Uint16(got[2:]); cols != 100 {
-		t.Fatalf("cols 异常: %d", cols)
+	if got := string(windowSize(120, 30)); got != "120x30,0x0" {
+		t.Fatalf("rows/cols 顺序异常: %q", got)
 	}
 }
 

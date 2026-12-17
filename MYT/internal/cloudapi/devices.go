@@ -31,6 +31,12 @@ func (c *Client) ListDevices() ([]GatewayDevice, error) {
 // 调用方据此区分「账号下确实没有设备」（total==0，可整体清空列表）与
 // 「网关返回了设备但都不在线」（保留旧条目，仅置离线）。
 func (c *Client) ListDevicesWithTotal() ([]GatewayDevice, int, error) {
+	c.mu.RLock()
+	listDevices := c.listDevices
+	c.mu.RUnlock()
+	if listDevices != nil {
+		return listDevices()
+	}
 	return c.listDevicesWithTotalRetry(true)
 }
 
@@ -44,7 +50,7 @@ func (c *Client) listDevicesWithTotalRetry(allowRetry bool) ([]GatewayDevice, in
 	if err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequest("GET", GatewayURL+"/v1/devices", nil)
+	req, err := http.NewRequest("GET", c.gatewayBaseURL()+"/v1/devices", nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -60,16 +66,16 @@ func (c *Client) listDevicesWithTotalRetry(allowRetry bool) ([]GatewayDevice, in
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 
-	// 401 清除缓存 token 重试一次（授权 token 由 payment 侧自动刷新）
+	// 401：/v1/devices 不经过任何设备 8000，必为 B 端网关 token 失效，直接刷新/重登并重试一次
 	if resp.StatusCode == http.StatusUnauthorized && allowRetry {
-		c.mu.Lock()
-		c.cachedToken = ""
-		c.mu.Unlock()
-		return c.listDevicesWithTotalRetry(false)
+		if _, rerr := c.forceRefreshGateway(token); rerr == nil {
+			return c.listDevicesWithTotalRetry(false)
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("网关设备列表失败 (HTTP %d): %s", resp.StatusCode, string(raw))
 	}
+	c.markTokenHealthy(token)
 
 	var result struct {
 		Devices []GatewayDevice `json:"devices"`

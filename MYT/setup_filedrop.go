@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/moyunteng/myt/services/sdkapi"
+
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
@@ -11,7 +13,7 @@ import (
 // 落点命中后，WebView2 原生 API ICoreWebView2File.GetPath 拿到真实文件路径，BuildUploadEntries
 // stat 构建 UploadFileEntry，再通过 "files-dropped" 事件推给前端；前端按 targetId 决定是否接收
 // （如 BatchUploadModal 的 dropzone），实现"拖拽到指定区域上传"。
-func registerFileDropHandler(window *application.WebviewWindow, app *application.App, fileSvc *FileService) {
+func registerFileDropHandler(window *application.WebviewWindow, app *application.App, fileSvc *sdkapi.FileService) {
 	if window == nil || app == nil || fileSvc == nil {
 		return
 	}

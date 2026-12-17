@@ -1,3 +1,5 @@
+
+// PrefixBadge（shared）：组件文件。
 import { useTranslation } from 'react-i18next'
 import { prefixColor } from './VpcDomainShared'
 

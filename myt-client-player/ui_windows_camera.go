@@ -22,16 +22,18 @@ func (ui *WindowsUI) ListCameras() []string {
 }
 
 // StartCameraPush 启动推流（camName 摄像头名，空=不推视频；micName 麦克风名，空=不推音频；
-// src 视频源："cam"=真实摄像头 / "screenDevice"=窗口画面 / "screenDesktop"=电脑桌面）
-func (ui *WindowsUI) StartCameraPush(camName, micName, src string) bool {
+// src 视频源："cam"=真实摄像头 / "screenDevice"=窗口画面 / "screenDesktop"=电脑桌面；
+// transport 传输层：""/"tcp"=TLV（默认），"whip"=WHIP 固定端口链路——未启用时
+// CamPusher 内部按回退语义落 TLV）
+func (ui *WindowsUI) StartCameraPush(camName, micName, src, transport string) bool {
 	if ui.app.CamPusher == nil || !ui.app.CamPusher.Available() {
 		return false
 	}
-	if err := ui.app.CamPusher.Start(camName, micName, src); err != nil {
+	if err := ui.app.CamPusher.StartT(camName, micName, src, transport); err != nil {
 		logf("[cam] start push error: %v", err)
 		return false
 	}
-	logf("[cam] push started: src=%s cam=%s mic=%s", srcLabel(src), camName, micName)
+	logf("[cam] push started: src=%s transport=%s cam=%s mic=%s", srcLabel(src), transportOrTcp(transport), camName, micName)
 	return true
 }
 
@@ -52,10 +54,17 @@ func (ui *WindowsUI) CameraPushRunning() bool {
 	return ui.app.CamPusher.IsRunning()
 }
 
-// SetSpeakerOff 开关听筒（false=播放设备声音，true=静音）
+// SetSpeakerOff 开关听筒（false=播放设备声音，true=静音）。
+// 切换时清空残余音频队列与 PCM 缓冲，避免取消静音瞬间吐出静音前积压的旧声音。
 func (ui *WindowsUI) SetSpeakerOff(off bool) {
-	ui.app.SpeakerOff.Store(off)
+	prev := ui.app.SpeakerOff.Swap(off)
 	logf("[speaker] off=%v", off)
+	if prev != off {
+		ui.app.drainAudioQueue()
+		if aud := ui.app.Audio.Load(); aud != nil {
+			aud.Clear()
+		}
+	}
 }
 
 // IsSpeakerOff 听筒是否关闭
@@ -65,6 +74,15 @@ func (ui *WindowsUI) IsSpeakerOff() bool {
 
 // EvalCameraList 将摄像头列表发送到侧边栏
 func (ui *WindowsUI) EvalCameraList(cameras []string) {
+	if ui.nativeSide != nil {
+		list := append([]string(nil), cameras...)
+		ui.postSideAsync(func() {
+			if ui.nativeSide != nil {
+				ui.nativeSide.SetCameraList(list)
+			}
+		})
+		return
+	}
 	if ui.chromium == nil { return }
 	b, _ := json.Marshal(cameras)
 	js := fmt.Sprintf("if(window.updateCameraList)updateCameraList(%s)", string(b))
@@ -84,10 +102,35 @@ func (ui *WindowsUI) ListMics() []string {
 
 // EvalMicList 将麦克风列表发送到侧边栏
 func (ui *WindowsUI) EvalMicList(mics []string) {
+	if ui.nativeSide != nil {
+		list := append([]string(nil), mics...)
+		ui.postSideAsync(func() {
+			if ui.nativeSide != nil {
+				ui.nativeSide.SetMicList(list)
+			}
+		})
+		return
+	}
 	if ui.chromium == nil { return }
 	b, _ := json.Marshal(mics)
 	js := fmt.Sprintf("if(window.updateMicList)updateMicList(%s)", string(b))
 	ui.chromium.Eval(js)
+}
+
+// EvalUploadDirs 将设备目录列表发送到侧边栏（目标目录选择器）。
+func (ui *WindowsUI) EvalUploadDirs(dirs []string) {
+	if ui.nativeSide != nil {
+		list := append([]string(nil), dirs...)
+		ui.postSideAsync(func() {
+			if ui.nativeSide != nil {
+				ui.nativeSide.SetUploadDirs(list)
+			}
+		})
+		return
+	}
+	if ui.chromium == nil { return }
+	b, _ := json.Marshal(dirs)
+	ui.pushUploadJS(fmt.Sprintf("if(window.updateUploadDirs)updateUploadDirs(%s)", string(b)))
 }
 
 // pollCameraPushState 定时轮询共享状态并同步到侧边栏
@@ -97,7 +140,7 @@ func (ui *WindowsUI) pollCameraPushState() {
 		for {
 			time.Sleep(1000 * time.Millisecond)
 			if ui.app.CamPusher == nil { return }
-			ui.doSyncStateToPanel()
+			ui.syncStateToPanel()
 		}
 	}()
 }

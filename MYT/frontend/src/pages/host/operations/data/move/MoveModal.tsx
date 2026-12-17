@@ -1,15 +1,17 @@
-import { useState, useEffect, useMemo, useCallback,  useRef} from 'react'
+// 容器迁移弹窗（源 → 目标设备/坑位）。
+
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { emitSlotStatus } from '../../../../../utils/wailsEvent'
-import * as SdkApiService from '../../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as SlotService from '../../../../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
-import * as ScreenshotService from '../../../../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
+import { emitSlotStatus } from '../../../../../utils/net/wailsEvent'
+import * as SdkApiService from '../../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as SlotService from '../../../../../../bindings/github.com/moyunteng/myt/services/paymentauth/slotservicewrapper'
+import * as ScreenshotService from '../../../../../../bindings/github.com/moyunteng/myt/services/devicesvc/screenshotservicewrapper'
 import { DeviceState, AndroidInfo, SlotExpiry } from '../../../../../types/index'
-import { showToast } from '../../../../../components/Toast'
+import { showToast } from '../../../../../components/ui/Toast'
 import { fetchSingleDeviceSlots, RemoteDeviceInfo } from '../crossDeviceMove'
 import { useLiveTimer, SlotButton, DeviceItem } from './MoveComponents'
 import { useTaskQueue } from '../../../../../hooks/taskQueue/useTaskQueue'
-import { useModalEnter } from '../../../../../hooks/useModalAnimation'
+import Modal from '../../../../../components/ui/Modal'
 
 type MoveTarget = { type: 'same'; slot: number } | { type: 'cross'; deviceIP: string; deviceName: string; slot: number }
 type MoveStage = 'idle' | 'exporting' | 'done' | 'error'
@@ -25,6 +27,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 容器迁移弹窗：源容器 → 目标设备/坑位（含空间校验与进度）。 */
 function MoveModal({ deviceIP, deviceID, android, slotExpiry, androids, devices = [], displayName, onClose }: Props) {
   const { t } = useTranslation()
   const [slotCount, setSlotCount] = useState(12)
@@ -151,19 +154,28 @@ function MoveModal({ deviceIP, deviceID, android, slotExpiry, androids, devices 
     return devices.find(d => d.device_id === deviceID) || { device_id: deviceID, ip: deviceIP, state: 0, device_name: '', device_type: '', disk_used: 0, disk_total: 0 } as DeviceState
   }, [devices, deviceID, deviceIP])
 
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[600px] max-h-[80vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-6 py-3 border-b border-gray-100 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-medium text-gray-700">{t('host:move.title', { name: displayName || android.name })}</h3>
-            <p className="text-xs text-gray-400 mt-0.5">{t('host:move.subtitle', { slot: android.indexNum })}</p>
-          </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
-        </div>
-
+    <Modal
+      onClose={onClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[600px] max-h-[80vh]"
+      bodyClass="p-0"
+      titleClass="text-sm font-medium text-gray-700"
+      title={t('host:move.title', { name: displayName || android.name })}
+      subtitle={t('host:move.subtitle', { slot: android.indexNum })}
+      subtitleClass="text-xs"
+      footer={
+        <>
+          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">
+            {stage === 'done' ? t('button.close') : t('button.cancel')}
+          </button>
+          {stage === 'idle' && (
+            <button onClick={handleMove} disabled={!target}
+              className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50"
+            >{t('host:actionBar.move')}</button>
+          )}
+        </>
+      }
+    >
         {stage === 'idle' ? (
           <div className="flex flex-1 overflow-hidden">
             <div className="w-48 border-r border-gray-100 flex flex-col shrink-0">
@@ -252,18 +264,12 @@ function MoveModal({ deviceIP, deviceID, android, slotExpiry, androids, devices 
           </div>
         )}
 
-        <div className="flex justify-end gap-2 px-6 py-3 border-t border-gray-100">
-          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">
-            {stage === 'done' ? t('button.close') : t('button.cancel')}
-          </button>
           {stage === 'idle' && (
             <button onClick={handleMove} disabled={!target}
               className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50"
             >{t('host:actionBar.move')}</button>
           )}
-        </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
 

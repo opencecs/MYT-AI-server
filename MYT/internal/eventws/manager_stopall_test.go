@@ -12,8 +12,8 @@ import (
 // 再切回 local 时 Sync 必须能重建），且去重状态被清空。
 func TestStopAllKeepsServiceUsable(t *testing.T) {
 	s := NewService()
-	s.conns["dev1"] = newConn("dev1", "10.10.0.1", nil, nil)
-	s.conns["dev2"] = newConn("dev2", "10.10.0.2", nil, nil)
+	s.conns["dev1"] = newConn("dev1", "192.0.2.1", nil, nil)
+	s.conns["dev2"] = newConn("dev2", "192.0.2.2", nil, nil)
 	s.lastForward["dev1"] = time.Now()
 	s.lastState["dev1"] = 1
 
@@ -30,7 +30,7 @@ func TestStopAllKeepsServiceUsable(t *testing.T) {
 	}
 
 	// 与 Stop 的行为区分：Sync 在 stopped 时会直接返回，StopAll 后应继续工作。
-	devices := []config.DeviceCache{{DeviceID: "dev1", IP: "10.10.0.1"}}
+	devices := []config.DeviceCache{{DeviceID: "dev1", IP: "192.0.2.1"}}
 	s.Sync(devices)
 	if _, ok := s.conns["dev1"]; !ok {
 		t.Fatal("StopAll 后 Sync 应能重建 dev1 连接")

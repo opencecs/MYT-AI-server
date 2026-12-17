@@ -1,17 +1,17 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle } from 'lucide-react'
-import { emitSlotStatus } from '../../../../utils/wailsEvent'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { getDeviceId } from '../../../../utils/deviceId'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
-import * as PhoneModelService from '../../../../../bindings/github.com/moyunteng/myt/phonemodelservice'
+import { emitSlotStatus } from '../../../../utils/net/wailsEvent'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/services/devicesvc/screenshotservicewrapper'
+import * as PhoneModelService from '../../../../../bindings/github.com/moyunteng/myt/services/phonemodel/phonemodelservice'
 import type { AndroidInfo, PhoneModel, MirrorItem } from '../../../../types/index'
-import { getErrorMessage } from '../../../../utils/error'
-import { cast } from '../../../../utils/cast'
-import { useTaskQueue } from '../../../../hooks/taskQueue/useTaskQueue'
-import Select from '../../../../components/Select'
+import { getErrorMessage } from '../../../../utils/ui/error'
+import { cast } from '../../../../utils/screencast/cast'
+import { useTaskQueue, registerTaskAbort, unregisterTaskAbort } from '../../../../hooks/taskQueue/useTaskQueue'
+import Select from '../../../../components/ui/Select'
 import { deviceFetch, getAndroidVerFromImage } from './modelSwitchUtils'
 
 // ============== 模拟器流程：SDK V3 /android/switchModel（需重启）==============
@@ -26,6 +26,9 @@ export function EmulatorSection({ androids, mirrors, onSwitched, onClose }: { an
   const [selectedModelId, setSelectedModelId] = useState('__random__')
   const [selectedLocalModel, setSelectedLocalModel] = useState('__random__')
   const [selectedBackupModel, setSelectedBackupModel] = useState('__random__')
+  // 本地/备份页签生效的开关（线上机型下发即随机，不适用；仅 backup 页签生效 restoreOriginal 的旧语义已废弃）
+  const [keepMac, setKeepMac] = useState(false)
+  const [restoreOriginal, setRestoreOriginal] = useState(false)
   const [running, setRunning] = useState(false)
   const { addTask, updateTask } = useTaskQueue()
 
@@ -97,9 +100,14 @@ export function EmulatorSection({ androids, mirrors, onSwitched, onClose }: { an
       deviceIps,
       total: androids.length,
     })
+    const ac = new AbortController()
+    registerTaskAbort(taskId, ac)
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     onClose?.() // 提交即关闭：进度在任务队列面板看（与其他批量弹窗一致）
 
+    let completed = 0, failed = 0
+    const failedTargets: Array<{ deviceIp?: string; machineName?: string; slot?: number; error: string }> = []
+    const targetProgress: Record<string, { status: 'pending' | 'running' | 'done' | 'failed'; progress: number; stage?: string; error?: string }> = {}
     try {
       // 随机 = 每台云机独立挑选（对齐创建云机的机型随机语义），不再全员统一一个。
       // 本地机型 push 按设备×机型去重缓存：同一 zip 不重复上传（文件导入 5 分钟级），
@@ -115,9 +123,10 @@ export function EmulatorSection({ androids, mirrors, onSwitched, onClose }: { an
       }
       const pick = <T,>(arr: T[]): T | undefined => (arr.length > 0 ? arr[Math.floor(Math.random() * arr.length)] : undefined)
 
-      let completed = 0, failed = 0
-      const failedTargets: Array<{ deviceIp?: string; machineName?: string; slot?: number; error: string }> = []
-      for (const a of androids) {
+      for (const [idx, a] of androids.entries()) {
+        if (ac.signal.aborted) break
+        targetProgress[String(idx)] = { status: 'running', progress: 15, stage: 'switching' }
+        updateTask(taskId, { targetProgress: { ...targetProgress } })
         try {
           const deviceId = getDeviceId(a, deployMode)
           let modelId = ''
@@ -140,23 +149,49 @@ export function EmulatorSection({ androids, mirrors, onSwitched, onClose }: { an
               if (picked) modelStatic = picked
             }
           }
-          await SdkApiService.SwitchModel(deviceId, a.name, modelId, localModel, modelStatic, 0, 0, '')
+          if (ac.signal.aborted) break
+          await SdkApiService.SwitchModel(deviceId, {
+            Name: a.name, ModelID: modelId, LocalModel: localModel, ModelStatic: modelStatic,
+            Latitude: 0, Longitude: 0, CountryCode: '',
+            RestoreOriginal: modelType === 'online' ? false : restoreOriginal,
+            KeepMac: modelType === 'online' ? false : keepMac,
+          })
           ScreenshotService.InvalidateSlot(deviceId, a.indexNum).catch(() => {})
           emitSlotStatus(`${deviceId}_${a.indexNum}`, 'starting')
           onSwitched?.(a)
           completed++
+          targetProgress[String(idx)] = { status: 'done', progress: 100, stage: 'done' }
         } catch (err) {
+          if (ac.signal.aborted) break
           failed++
-          // 失败原因透出到任务详情（此前静默吞掉，失败无从排查）
-          failedTargets.push({ deviceIp: getDeviceId(a, deployMode), machineName: a.name, slot: a.indexNum, error: getErrorMessage(err) })
+          const msg = getErrorMessage(err)
+          failedTargets.push({ deviceIp: getDeviceId(a, deployMode), machineName: a.name, slot: a.indexNum, error: msg })
+          targetProgress[String(idx)] = { status: 'failed', progress: 0, stage: 'failed', error: msg }
         }
-        const pct = Math.round((completed + failed) / androids.length * 100)
-        updateTask(taskId, { progress: pct, completed, failed, failedTargets, status: 'running' })
+        if (completed + failed < androids.length) {
+          const pct = Math.min(99, Math.round((completed + failed) / androids.length * 100))
+          updateTask(taskId, { progress: pct, completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, status: 'running' })
+        }
       }
-      updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, failedTargets, endTime: Date.now() })
+      if (ac.signal.aborted) return
+      updateTask(taskId, {
+        status: failed === 0 ? 'completed' : 'failed',
+        progress: 100,
+        completed,
+        failed,
+        failedTargets: [...failedTargets],
+        targetProgress: { ...targetProgress },
+        ...(failed > 0 ? { error: failedTargets[0]?.error || '' } : {}),
+        endTime: Date.now(),
+      })
     } catch (err) {
+      if (ac.signal.aborted) return
       updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now() })
     } finally {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, endTime: Date.now() })
+      }
+      unregisterTaskAbort(taskId)
       setRunning(false)
     }
   }
@@ -210,6 +245,19 @@ export function EmulatorSection({ androids, mirrors, onSwitched, onClose }: { an
           {showLocalWarning && <span className="text-red-500"> · {t('host:batchSwitchModel.localWarning')}</span>}
         </span>
       </div>
+
+      {(modelType === 'local' || modelType === 'backup') && (
+        <div className="space-y-2">
+          <label className="flex items-center gap-2 cursor-pointer w-fit">
+            <input type="checkbox" checked={keepMac} onChange={e => setKeepMac(e.target.checked)} className="w-3.5 h-3.5 rounded border-gray-300 text-blue-500 focus:ring-blue-400" />
+            <span className="text-xs text-gray-600">{t('host:batchSwitchModel.keepMac')} <span className="text-gray-300">{t('host:batchSwitchModel.keepMacHint')}</span></span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer w-fit">
+            <input type="checkbox" checked={restoreOriginal} onChange={e => setRestoreOriginal(e.target.checked)} className="w-3.5 h-3.5 rounded border-gray-300 text-blue-500 focus:ring-blue-400" />
+            <span className="text-xs text-gray-600">{t('host:batchSwitchModel.restoreOriginal')} <span className="text-gray-300">{t('host:batchSwitchModel.restoreOriginalHint')}</span></span>
+          </label>
+        </div>
+      )}
 
       <div className="flex justify-end pt-1">
         <button onClick={handleApply} disabled={!canApply || running}

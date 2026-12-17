@@ -41,6 +41,7 @@
    不用 C++/WinRT（cppwinrt 目录）投影——免 /std:c++17 与 C++/WinRT
    模板开销，纯 vtable 调用更接近现有 C 风格代码。 */
 #include <inspectable.h>
+#include <windows.foundation.h>
 #include <windows.graphics.capture.h>
 #include <Windows.Graphics.Capture.Interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -57,7 +58,10 @@ namespace {
     Microsoft::WRL::ComPtr<ID3D11Texture2D>       g_staging;
     UINT                                          g_stagingW = 0, g_stagingH = 0;
     HWND                                          g_hwnd = NULL;
+    bool                                          g_roInitialized = false;
 }
+
+extern "C" __declspec(dllexport) void D3D11R_WgcClose(void);
 
 /* GetDXGIInterfaceFromObject 手工展开：IInspectable → IDirect3DDxgiInterfaceAccess
    → 拿出 D3D11 纹理指针（frame pool 产出的 GPU BGRA 帧表面）。 */
@@ -75,13 +79,16 @@ static HRESULT wgcCreateDevice() {
     return D3D11CreateDevice(
         NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags,
         NULL, 0, D3D11_SDK_VERSION,
-        g_device.GetAddressOf(), NULL, g_ctx.GetAddressOf());
+        g_device.ReleaseAndGetAddressOf(), NULL, g_ctx.ReleaseAndGetAddressOf());
 }
 
 /* wgcEnsureRuntime 版本检查 + device + RoInitialize + WinRT IDirect3DDevice 包装。
    两个 Init 入口的公共前段。返回 0 成功；-1 系统/参数不支持；-2 device 失败；
    -3 activation 失败。 */
 static int wgcEnsureRuntime() {
+    /* 先清可能残留的旧 session/device，避免重复 Init 覆盖 ComPtr 泄漏 */
+    D3D11R_WgcClose();
+
     /* Win10 1903+ 才有 CreateForWindow/CreateForMonitor / CreateFreeThreaded（contract 6.0）。
        RtlGetVersion 声明在 wdm/ntddk（SDK 不随桌面应用头分发），改为
        动态加载 ntdll——免额外 SDK 头依赖，桌面应用标准做法。 */
@@ -97,19 +104,24 @@ static int wgcEnsureRuntime() {
     HRESULT hr = wgcCreateDevice();
     if (FAILED(hr)) return -2;
 
-    /* RoInitialize（多线程，进程内幂等可重复） */
+    /* RoInitialize（多线程，仅 SUCCEEDED 时记账以与 D3D11R_WgcClose 配对 RoUninitialize） */
     hr = RoInitialize(RO_INIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE && hr != S_FALSE) return -3;
+    if (SUCCEEDED(hr)) {
+        g_roInitialized = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        D3D11R_WgcClose();
+        return -3;
+    }
 
     /* DXGI device → WinRT IDirect3DDevice 包装（interop 标准流程） */
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
     hr = g_device.As(&dxgiDevice);
-    if (FAILED(hr)) return -2;
+    if (FAILED(hr)) { D3D11R_WgcClose(); return -2; }
     Microsoft::WRL::ComPtr<::IInspectable> inspectable;
     hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectable.GetAddressOf());
-    if (FAILED(hr)) return -3;
+    if (FAILED(hr)) { D3D11R_WgcClose(); return -3; }
     hr = inspectable.As(&g_winrtDevice);
-    if (FAILED(hr)) return -3;
+    if (FAILED(hr)) { D3D11R_WgcClose(); return -3; }
     return 0;
 }
 
@@ -134,9 +146,9 @@ static int wgcSetupWithItem(Microsoft::WRL::ComPtr<::IInspectable>& itemInspecta
     hr = poolStatics->CreateFreeThreaded(
         g_winrtDevice.Get(),
         ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        2, size, g_framePool.GetAddressOf());
+        2, size, g_framePool.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return -5;
-    hr = g_framePool->CreateCaptureSession(g_item.Get(), g_session.GetAddressOf());
+    hr = g_framePool->CreateCaptureSession(g_item.Get(), g_session.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return -5;
     /* 关黄色边框：Win11+（contract 12.0）支持；旧系统 QI 失败直接忽略 */
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3> s3;
@@ -295,9 +307,12 @@ __declspec(dllexport) int D3D11R_WgcGrabFrame(uint8_t* outBuf, int outBufSize,
     return 0;
 }
 
-/* D3D11R_WgcGrabFrameRect 取最新帧并按 src 像素矩形裁剪 → 最近邻缩放到 dstW x dstH。
-   srcX/Y/W/H 为帧内像素矩形（调用方按 GetWindowRect 逻辑矩形 × 帧尺寸/显示器逻辑尺寸
-   换算，见 camera_push_wgc.go）；越界部分自动 clamp、输出对应区域为黑（0）。
+/* D3D11R_WgcGrabFrameRect 取最新帧并按 src 像素矩形裁剪 → 等比高质量重采样到 dstW x dstH。
+   srcX/Y/W/H 为帧内像素矩形（调用方按投屏画布客户区屏幕矩形 × 帧尺寸/显示器逻辑尺寸
+   换算，见 camera_push_winrect.go）；自动保持纵横比居中补黑边，防止拉变形：
+   - 同尺寸：直接逐行拷贝，零插值损失；
+   - 缩小：二维面积平均（Area/Box Filter），避免桌面小字断笔与锯齿；
+   - 放大：像素中心对齐双线性插值，消除最近邻锯齿重影。
    返回 0 成功；-1 暂无新帧；-2 未初始化；-3 参数/缓冲无效；-4 失败；-5 src 矩形无效。
    布局：BGRA 顶行在前，紧凑无 padding（dstW*dstH*4）。 */
 __declspec(dllexport) int D3D11R_WgcGrabFrameRect(uint8_t* outBuf, int outBufSize,
@@ -318,37 +333,158 @@ __declspec(dllexport) int D3D11R_WgcGrabFrameRect(uint8_t* outBuf, int outBufSiz
     if (x1 - x0 <= 0 || y1 - y0 <= 0) return -5; /* 窗口完全移出捕获范围 */
     int sw = x1 - x0, sh = y1 - y0;
 
+    /* 等比拟合目标尺寸并居中补黑边 */
+    int dw, dh;
+    if ((int64_t)dstW * sh <= (int64_t)dstH * sw) {
+        dw = dstW;
+        dh = (int)((int64_t)dstW * sh / sw);
+    } else {
+        dh = dstH;
+        dw = (int)((int64_t)dstH * sw / sh);
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw > dstW) dw = dstW;
+    if (dh > dstH) dh = dstH;
+    int offX = (dstW - dw) / 2;
+    int offY = (dstH - dh) / 2;
+
     D3D11_MAPPED_SUBRESOURCE mapped;
     ZeroMemory(&mapped, sizeof(mapped));
     HRESULT hr = g_ctx->Map(g_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) return -4;
-    /* 最近邻采样（与 Go 侧 normalizeBGRA 同策略，QR 码条形锐度优先）；
-       越界区域保持 memset 的黑。 */
+
     memset(outBuf, 0, (SIZE_T)dstW * dstH * 4);
     const uint8_t* base = (const uint8_t*)mapped.pData;
-    for (int dy = 0; dy < dstH; dy++) {
-        int sy = y0 + (int)((int64_t)sh * dy / dstH);
-        const uint8_t* srow = base + (SIZE_T)mapped.RowPitch * sy;
-        uint8_t* drow = outBuf + (SIZE_T)dstW * 4 * dy;
-        for (int dx = 0; dx < dstW; dx++) {
-            int sx = x0 + (int)((int64_t)sw * dx / dstW);
-            memcpy(drow + (SIZE_T)dx * 4, srow + (SIZE_T)sx * 4, 4);
+    const SIZE_T pitch = (SIZE_T)mapped.RowPitch;
+
+    if (sw == dw && sh == dh) {
+        /* 1:1 像素对齐：直接逐行拷贝，零插值损耗 */
+        for (int dy = 0; dy < dh; dy++) {
+            const uint8_t* srow = base + pitch * (SIZE_T)(y0 + dy) + (SIZE_T)x0 * 4;
+            uint8_t* drow = outBuf + (SIZE_T)((dy + offY) * dstW + offX) * 4;
+            memcpy(drow, srow, (SIZE_T)dw * 4);
+        }
+    } else if (dw < sw || dh < sh) {
+        /* 缩小：精确二维面积平均（Area/Box Filter），保留 1px 细字体笔画不丢失 */
+        const double scaleX = (double)sw / (double)dw;
+        const double scaleY = (double)sh / (double)dh;
+        for (int dy = 0; dy < dh; dy++) {
+            double fy0 = dy * scaleY;
+            double fy1 = (dy + 1) * scaleY;
+            int iy0 = (int)fy0;
+            int iy1 = (int)fy1;
+            if (iy1 < iy0) iy1 = iy0;
+            if (iy1 >= sh) iy1 = sh - 1;
+            uint8_t* drow = outBuf + (SIZE_T)((dy + offY) * dstW + offX) * 4;
+            for (int dx = 0; dx < dw; dx++) {
+                double fx0 = dx * scaleX;
+                double fx1 = (dx + 1) * scaleX;
+                int ix0 = (int)fx0;
+                int ix1 = (int)fx1;
+                if (ix1 < ix0) ix1 = ix0;
+                if (ix1 >= sw) ix1 = sw - 1;
+
+                double sumB = 0.0, sumG = 0.0, sumR = 0.0, sumW = 0.0;
+                for (int sy = iy0; sy <= iy1; sy++) {
+                    double wy = 1.0;
+                    if (sy < fy0) wy -= (fy0 - sy);
+                    if (sy + 1 > fy1) wy -= (sy + 1 - fy1);
+                    if (wy <= 0.0) continue;
+                    const uint8_t* srow = base + pitch * (SIZE_T)(y0 + sy);
+                    for (int sx = ix0; sx <= ix1; sx++) {
+                        double wx = 1.0;
+                        if (sx < fx0) wx -= (fx0 - sx);
+                        if (sx + 1 > fx1) wx -= (sx + 1 - fx1);
+                        if (wx <= 0.0) continue;
+                        double w = wx * wy;
+                        const uint8_t* sp = srow + (SIZE_T)(x0 + sx) * 4;
+                        sumB += sp[0] * w;
+                        sumG += sp[1] * w;
+                        sumR += sp[2] * w;
+                        sumW += w;
+                    }
+                }
+                uint8_t* dp = drow + (SIZE_T)dx * 4;
+                if (sumW > 0.0) {
+                    int b = (int)(sumB / sumW + 0.5);
+                    int g = (int)(sumG / sumW + 0.5);
+                    int r = (int)(sumR / sumW + 0.5);
+                    dp[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+                    dp[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                    dp[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+                    dp[3] = 255;
+                }
+            }
+        }
+    } else {
+        /* 放大：像素中心对齐双线性插值（8-bit 定点权重），消除最近邻块状锯齿 */
+        for (int dy = 0; dy < dh; dy++) {
+            double fy = ((dy + 0.5) * (double)sh / (double)dh) - 0.5;
+            if (fy < 0.0) fy = 0.0;
+            if (fy > (double)(sh - 1)) fy = (double)(sh - 1);
+            int sy0 = (int)fy;
+            int sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+            int wy1 = (int)((fy - sy0) * 256.0 + 0.5);
+            int wy0 = 256 - wy1;
+            const uint8_t* srow0 = base + pitch * (SIZE_T)(y0 + sy0);
+            const uint8_t* srow1 = base + pitch * (SIZE_T)(y0 + sy1);
+            uint8_t* drow = outBuf + (SIZE_T)((dy + offY) * dstW + offX) * 4;
+            for (int dx = 0; dx < dw; dx++) {
+                double fx = ((dx + 0.5) * (double)sw / (double)dw) - 0.5;
+                if (fx < 0.0) fx = 0.0;
+                if (fx > (double)(sw - 1)) fx = (double)(sw - 1);
+                int sx0 = (int)fx;
+                int sx1 = sx0 + 1 < sw ? sx0 + 1 : sx0;
+                int wx1 = (int)((fx - sx0) * 256.0 + 0.5);
+                int wx0 = 256 - wx1;
+
+                const uint8_t* p00 = srow0 + (SIZE_T)(x0 + sx0) * 4;
+                const uint8_t* p10 = srow0 + (SIZE_T)(x0 + sx1) * 4;
+                const uint8_t* p01 = srow1 + (SIZE_T)(x0 + sx0) * 4;
+                const uint8_t* p11 = srow1 + (SIZE_T)(x0 + sx1) * 4;
+                int w00 = wx0 * wy0;
+                int w10 = wx1 * wy0;
+                int w01 = wx0 * wy1;
+                int w11 = wx1 * wy1;
+
+                uint8_t* dp = drow + (SIZE_T)dx * 4;
+                dp[0] = (uint8_t)((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16);
+                dp[1] = (uint8_t)((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16);
+                dp[2] = (uint8_t)((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768) >> 16);
+                dp[3] = 255;
+            }
         }
     }
     g_ctx->Unmap(g_staging.Get(), 0);
     return 0;
 }
 
-/* D3D11R_WgcClose 释放全部资源（session/pool/staging/device） */
+/* D3D11R_WgcClose 释放全部资源（显式 IClosable::Close + session/pool/staging/device + RoUninitialize） */
 __declspec(dllexport) void D3D11R_WgcClose(void) {
-    g_session = nullptr;
-    g_framePool = nullptr;
+    auto closeWinRT = [](auto& ptr) {
+        if (ptr) {
+            Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IClosable> closable;
+            if (SUCCEEDED(ptr.As(&closable)) && closable) {
+                closable->Close();
+            }
+            ptr = nullptr;
+        }
+    };
+    closeWinRT(g_session);
+    closeWinRT(g_framePool);
     g_item = nullptr;
     g_staging = nullptr;
-    g_winrtDevice = nullptr;
+    g_stagingW = 0;
+    g_stagingH = 0;
+    closeWinRT(g_winrtDevice);
     g_ctx = nullptr;
     g_device = nullptr;
     g_hwnd = NULL;
+    if (g_roInitialized) {
+        g_roInitialized = false;
+        RoUninitialize();
+    }
 }
 
 } /* extern "C" */

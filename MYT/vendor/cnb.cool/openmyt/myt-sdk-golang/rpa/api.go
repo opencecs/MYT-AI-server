@@ -378,7 +378,9 @@ func (c *Client) Swipe(ctx context.Context, id, x0, y0, x1, y1 int, millis int64
 // KeyPress 按键
 func (c *Client) KeyPress(ctx context.Context, code int) error {
 	pkg := NewPkgData(nil)
-	pkg.WrapInt(code)
+	pkg.WrapInt(1)    // ACTION_DOWN
+	pkg.WrapInt(2)    // ACTION_UP
+	pkg.WrapInt(code) // keycode
 
 	data, err := pkg.Bytes()
 	if err != nil {

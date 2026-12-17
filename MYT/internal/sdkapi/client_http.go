@@ -238,6 +238,17 @@ func (c *Client) putRaw(path string, payload any) ([]byte, error) {
 	return rbody, nil
 }
 
+// HTTPStatusError 表示设备接口返回 HTTP >= 400 的状态错误，保留状态码供上层识别（如 404 老 SDK 降级、401 鉴权提示）。
+type HTTPStatusError struct {
+	Path       string
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return e.Message
+}
+
 // httpError 从 HTTP 响应构造有意义的错误信息
 func httpError(path string, statusCode int, body []byte) error {
 	// 提取 HTML 标题作为错误描述
@@ -246,14 +257,22 @@ func httpError(path string, statusCode int, body []byte) error {
 		titleEnd := strings.Index(bodyStr[titleStart:], "</title>")
 		if titleEnd > 0 {
 			title := strings.TrimSpace(bodyStr[titleStart+7 : titleStart+titleEnd])
-			return fmt.Errorf("%s 失败: HTTP %d %s", path, statusCode, title)
+			return &HTTPStatusError{
+				Path:       path,
+				StatusCode: statusCode,
+				Message:    fmt.Sprintf("%s 失败: HTTP %d %s", path, statusCode, title),
+			}
 		}
 	}
 	preview := bodyStr
 	if len(preview) > 200 {
 		preview = preview[:200]
 	}
-	return fmt.Errorf("%s 失败: HTTP %d %s", path, statusCode, strings.TrimSpace(preview))
+	return &HTTPStatusError{
+		Path:       path,
+		StatusCode: statusCode,
+		Message:    fmt.Sprintf("%s 失败: HTTP %d %s", path, statusCode, strings.TrimSpace(preview)),
+	}
 }
 
 func friendlyNetError(err error) string {

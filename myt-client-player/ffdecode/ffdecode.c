@@ -54,12 +54,18 @@ extern "C" {
 /* ─── Exported API ─────────────────────────────────────────────────────────── */
 
 /* C++ 编译时保持 C 符号名（避免 name mangling 导致 Go purego 找不到导出函数） */
-#if defined(_WIN32) && defined(__cplusplus)
-#define FFDEC_API extern "C" __declspec(dllexport)
-#elif defined(_WIN32)
-#define FFDEC_API __declspec(dllexport)
+#if defined(_WIN32)
+  #if defined(__cplusplus)
+    #define FFDEC_API extern "C" __declspec(dllexport)
+  #else
+    #define FFDEC_API __declspec(dllexport)
+  #endif
 #else
-#define FFDEC_API extern "C" __attribute__((visibility("default")))
+  #if defined(__cplusplus)
+    #define FFDEC_API extern "C" __attribute__((visibility("default")))
+  #else
+    #define FFDEC_API __attribute__((visibility("default")))
+  #endif
 #endif
 
 FFDEC_API void FF_Init(void);
@@ -97,6 +103,7 @@ FFDEC_API int FF_ReopenSoftware(void* handle);
 /* FF_IsSoftware：返回 1=当前 codec 已开为软解（无 hwDevCtx 或 codec 已关），
    0=硬解。供 Go 侧判断是否已回退，避免重复调用。 */
 FFDEC_API int FF_IsSoftware(void* handle);
+FFDEC_API int FF_GetFrameColorspace(void* handle);
 
 
 /* ─── AAC Decoder API ─────────────────────────────────────────────────────── */
@@ -130,6 +137,7 @@ typedef struct FFDecoder {
     int                    needpli;       /* 绿帧/黑帧标记需补帧（Go 侧查询后发 PLI） */
     int                    badStreak;     /* 连续 UV=0 坏帧计数（单帧丢弃保上一帧，≥2 帧降级灰度） */
     int                    frameErrorFlags; /* 最近 receive 帧的 decode_error_flags（FF_GetFrameErrorFlags 读） */
+    int                    frameColorspace; /* 最近 receive 帧的 AVColorSpace（FF_GetFrameColorspace 读，1=BT.709） */
     /* 黑帧滑动窗口（占比判定）：窗口内黑帧按连续性合并成段，最近 BLACK_WIN_MS
        内黑段覆盖时长之和 ≥25% 判异常 → 丢弃保上一帧；<25% 放行（宽容：
        低频黑可能是真黑屏内容）。不依赖 streak 连续性，成对交替也能拦住。 */
@@ -149,6 +157,8 @@ typedef struct FFDecoder {
     int                    width;
     int                    height;
     enum AVPixelFormat     swsSrcFmt;
+    int                    swsSrcColorspace; /* 缓存当前 sws 上下文的 SWS_CS_* 系数 */
+    int                    swsSrcFullRange;  /* 缓存当前 sws 上下文的 srcRange（0=limited, 1=full） */
 
     AVBufferRef*           hwDevCtx;
 
@@ -366,10 +376,25 @@ FFDEC_API void FF_SetTextureOutput(void* handle, int enable) {
    画面随机异常 → 探针难判（不是全黑、UV 非全 0），上屏即闪。解码器自己知道
    错了：由 Go 侧在渲染前查询本标志，非 0 则丢弃保上一帧。
    可选导出（旧版 dll 缺失时 Go 侧自动跳过）。 */
+static int resolveFrameColorspace(FFDecoder* d, const AVFrame* f) {
+    int cs = f ? (int)f->colorspace : (int)AVCOL_SPC_UNSPECIFIED;
+    if (cs == AVCOL_SPC_UNSPECIFIED && d && d->ctx) {
+        cs = (int)d->ctx->colorspace;
+    }
+    return cs;
+}
+
 FFDEC_API int FF_GetFrameErrorFlags(void* handle) {
     FFDecoder* d = (FFDecoder*)handle;
     if (!d || !d->ctx) return -1;
     return d->frameErrorFlags;
+}
+
+/* FF_GetFrameColorspace 返回最近 receive 帧的 AVColorSpace 枚举值（1=BT.709，5/6=BT.601，2=未指定）。 */
+FFDEC_API int FF_GetFrameColorspace(void* handle) {
+    FFDecoder* d = (FFDecoder*)handle;
+    if (!d || !d->ctx) return AVCOL_SPC_UNSPECIFIED;
+    return d->frameColorspace;
 }
 
 /* FF_ReopenSoftware：硬解卡死回退软解（mpv force_fallback 等价物）。
@@ -440,12 +465,24 @@ FFDEC_API int FF_DecodeTexture(void* handle, const uint8_t* data, int dataLen,
     d->pkt->size = dataLen;
 
     int ret = avcodec_send_packet(d->ctx, d->pkt);
-    if (ret < 0 && ret != AVERROR(EAGAIN)) return ret;
-
-    ret = avcodec_receive_frame(d->ctx, d->frame);
-    d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
-    if (ret == AVERROR(EAGAIN)) return 2;
-    if (ret < 0) return ret;
+    if (ret == AVERROR(EAGAIN)) {
+        /* 解码器内部输出缓冲满、当前包未被消费：先取出已就绪帧腾出缓冲，
+           再把当前 packet 重新送入，避免静默丢帧导致参考链断裂花屏。 */
+        ret = avcodec_receive_frame(d->ctx, d->frame);
+        d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
+        if (ret == 0) d->frameColorspace = resolveFrameColorspace(d, d->frame);
+        if (ret == AVERROR(EAGAIN)) return 2;
+        if (ret < 0) return ret;
+        (void)avcodec_send_packet(d->ctx, d->pkt);
+    } else if (ret < 0) {
+        return ret;
+    } else {
+        ret = avcodec_receive_frame(d->ctx, d->frame);
+        d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
+        if (ret == 0) d->frameColorspace = resolveFrameColorspace(d, d->frame);
+        if (ret == AVERROR(EAGAIN)) return 2;
+        if (ret < 0) return ret;
+    }
 
     if (!isHwPixelFormat((enum AVPixelFormat)d->frame->format)) {
         return 4;  /* 软解帧已 receive，保留 d->frame 给 FF_ReceiveBGRA 取 BGRA（不 unref，避免重复 send_packet） */
@@ -506,6 +543,7 @@ FFDEC_API int FF_ReceiveTexture(void* handle, void** outTexture, int* outSubIdx,
 
     int ret = avcodec_receive_frame(d->ctx, d->frame);
     d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
+    if (ret == 0) d->frameColorspace = resolveFrameColorspace(d, d->frame);
     if (ret == AVERROR(EAGAIN)) return 2;
     if (ret < 0) return ret;
 
@@ -701,15 +739,35 @@ static int frameToBGRA(FFDecoder* d, AVFrame* frame,
     enum AVPixelFormat srcFmt = (enum AVPixelFormat)srcFrame->format;
     if (srcFmt < 0) return 0;
 
+    /* 按解码帧 VUI 色彩空间与范围动态选用矩阵系数：设备端 RTSP 流常为 BT.709 Limited，
+       写死 BT.601 会导致暖色/肤色红通道偏低、整体偏绿黄；未指定时按历史默认 BT.601 Limited。 */
+    int frameCs = resolveFrameColorspace(d, srcFrame);
+    int swsCs = (frameCs == AVCOL_SPC_BT709) ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    enum AVColorRange frameRange = srcFrame->color_range;
+    if (frameRange == AVCOL_RANGE_UNSPECIFIED && d->ctx) {
+        frameRange = d->ctx->color_range;
+    }
+    int srcRange = (frameRange == AVCOL_RANGE_JPEG ||
+                    srcFmt == AV_PIX_FMT_YUVJ420P ||
+                    srcFmt == AV_PIX_FMT_YUVJ422P ||
+                    srcFmt == AV_PIX_FMT_YUVJ444P) ? 1 : 0;
+
     int needSize = w * h * 4;
     if (d->bgraBufSize < needSize || d->width != w || d->height != h ||
-        d->swsSrcFmt != srcFmt) {
-        free(d->bgraBuf);
-        d->bgraBuf = (uint8_t*)malloc(needSize);
-        d->bgraBufSize = needSize;
+        d->swsSrcFmt != srcFmt || d->swsSrcColorspace != swsCs ||
+        d->swsSrcFullRange != srcRange) {
+        if (d->bgraBufSize < needSize) {
+            uint8_t* newBuf = (uint8_t*)malloc(needSize);
+            if (!newBuf) return 0;
+            free(d->bgraBuf);
+            d->bgraBuf = newBuf;
+            d->bgraBufSize = needSize;
+        }
         d->width = w;
         d->height = h;
         d->swsSrcFmt = srcFmt;
+        d->swsSrcColorspace = swsCs;
+        d->swsSrcFullRange = srcRange;
 
         if (d->sws) sws_freeContext(d->sws);
         d->sws = sws_getContext(w, h, srcFmt,
@@ -717,16 +775,12 @@ static int frameToBGRA(FFDecoder* d, AVFrame* frame,
                                 SWS_BILINEAR, NULL, NULL, NULL);
         if (!d->sws) return 0;
 
-        /* Fix green tint on Intel iGPU: D3D11VA may output limited-range BT.601
-           YUV while sws_scale defaults assume the same — but the actual range
-           can differ by driver. Force full-range output with standard BT.601
-           coefficients to eliminate color space mismatch. */
         {
-            const int *srcCoeffs = sws_getCoefficients(SWS_CS_ITU601);
-            const int *dstCoeffs = sws_getCoefficients(SWS_CS_ITU601);
+            const int *srcCoeffs = sws_getCoefficients(swsCs);
+            const int *dstCoeffs = sws_getCoefficients(swsCs);
             sws_setColorspaceDetails(d->sws,
-                srcCoeffs, 0,   /* src: BT.601, limited range */
-                dstCoeffs, 1,   /* dst: BT.601, full range */
+                srcCoeffs, srcRange, /* src: 按流 VUI 匹配 BT.709 / BT.601 与 limited / full */
+                dstCoeffs, 1,        /* dst: full range BGRA */
                 0, 1 << 16, 1 << 16);
         }
     }
@@ -758,7 +812,13 @@ static int frameToBGRA(FFDecoder* d, AVFrame* frame,
             }
             if (!dark) break;
         }
+#ifdef _WIN32
         uint64_t nowMs = (uint64_t)GetTickCount64();
+#else
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t nowMs = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+#endif
         /* 帧间隔（仅新开黑段估算用），封顶 BLACK_EST_CAP_MS（50ms） */
         uint64_t est = (d->blackLastMs != 0 && nowMs > d->blackLastMs)
                      ? nowMs - d->blackLastMs : 0;
@@ -844,14 +904,23 @@ FFDEC_API int FF_Decode(void* handle,
     d->pkt->size = dataLen;
 
     int ret = avcodec_send_packet(d->ctx, d->pkt);
-    if (ret < 0 && ret != AVERROR(EAGAIN)) {
+    if (ret == AVERROR(EAGAIN)) {
+        /* 内部缓冲满、当前包未被消费：先收一帧腾空再重发当前包，避免静默丢帧 */
+        ret = avcodec_receive_frame(d->ctx, d->frame);
+        d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
+        if (ret == 0) d->frameColorspace = resolveFrameColorspace(d, d->frame);
+        if (ret == AVERROR(EAGAIN)) return 0;
+        if (ret < 0) return ret;
+        (void)avcodec_send_packet(d->ctx, d->pkt);
+    } else if (ret < 0) {
         return ret;
+    } else {
+        ret = avcodec_receive_frame(d->ctx, d->frame);
+        d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
+        if (ret == 0) d->frameColorspace = resolveFrameColorspace(d, d->frame);
+        if (ret == AVERROR(EAGAIN)) return 0;
+        if (ret < 0) return ret;
     }
-
-    ret = avcodec_receive_frame(d->ctx, d->frame);
-    d->frameErrorFlags = (ret == 0) ? d->frame->decode_error_flags : 0;
-    if (ret == AVERROR(EAGAIN)) return 0;
-    if (ret < 0) return ret;
 
     /* 首帧策略（回退旧版行为）：无关键帧门控，收到什么渲染什么。
        FFmpeg 自行拒绝无参考帧的 P 帧（receive_frame 报错返回，Go 侧丢弃）。
@@ -870,15 +939,21 @@ FFDEC_API int FF_Flush(void* handle,
     FFDecoder* d = (FFDecoder*)handle;
     if (!d || !d->ctx) return -1;
 
-    /* drain: send_packet(NULL) drains buffered frames, then avcodec_flush_buffers
-       must reset the decoder -- otherwise it stays in EOF state and every
-       subsequent send_packet returns EAGAIN (decode silently stops). */
-    avcodec_send_packet(d->ctx, NULL);
-    while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
-        av_frame_unref(d->frame);
+    if (avcodec_is_open(d->ctx)) {
+        /* drain: send_packet(NULL) drains buffered frames, then avcodec_flush_buffers
+           must reset the decoder -- otherwise it stays in EOF state and every
+           subsequent send_packet returns EAGAIN (decode silently stops). */
+        avcodec_send_packet(d->ctx, NULL);
+        while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
+            av_frame_unref(d->frame);
+        }
+        avcodec_flush_buffers(d->ctx);
     }
-    avcodec_flush_buffers(d->ctx);
-    /* flush 后清黑帧窗口历史（seek/流切换后不留旧黑占比，重新宽容判定） */
+    /* flush 后清黑帧窗口历史与坏帧状态（seek/流切换后不留旧状态，重新宽容判定） */
+    d->badStreak = 0;
+    d->frameErrorFlags = 0;
+    d->frameColorspace = AVCOL_SPC_UNSPECIFIED;
+    d->needpli = 0;
     d->blackSegN = 0;
     d->blackLastWasBlack = 0;
     d->blackLastMs = 0;
@@ -969,7 +1044,7 @@ FFDEC_API int FF_DecodeAAC(void* handle,
         av_channel_layout_copy(&inCL, &d->frame->ch_layout);
         swr_alloc_set_opts2(&d->swr,
                                 &outCL, AV_SAMPLE_FMT_S16, frameSampleRate,
-                                &inCL, (AVSampleFormat)d->frame->format, frameSampleRate,
+                                &inCL, (enum AVSampleFormat)d->frame->format, frameSampleRate,
                                 0, NULL);
         av_channel_layout_uninit(&outCL);
         av_channel_layout_uninit(&inCL);

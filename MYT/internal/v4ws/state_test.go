@@ -69,8 +69,12 @@ func TestClientNoSnapshotNoOnline(t *testing.T) {
 	defer c.Stop()
 
 	m.waitConn(t, 2*time.Second)
-	waitFor(t, 2*time.Second, func() bool { return rec.hellos == 1 }, "hello 未到达")
-	// 给消费循环足够时间处理（若错误地在 hello 上报在线，这里能抓到）
+	// hellos 由消费 goroutine 写、waitFor 闭包读，加锁同步
+	waitFor(t, 2*time.Second, func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.hellos == 1
+	}, "hello 未到达")	// 给消费循环足够时间处理（若错误地在 hello 上报在线，这里能抓到）
 	time.Sleep(100 * time.Millisecond)
 	if log.contains(StateOnline) {
 		t.Errorf("未收到 snapshot 不应上报在线, states=%v", log.snapshot())

@@ -46,12 +46,26 @@ func (a *App) connectTebox() error {
 
 	src := NewTeboxSource(a.CastHost, a.CastPort, a.CastID)
 	src.SetOnH264Frame(a.startDecodePipeline(connectStart))
+	// 旋转元数据（codec=48）：优先级高于分辨率宽高比兜底（tebox_orientation.go）
+	src.SetOnRotation(a.SetTeboxRotation)
 	src.SetOnState(func(connected bool) {
 		if connected {
 			// 断线重连：清空音频队列（上游 avcodec_flush_buffers 等价物），
 			// 防止重连突发积压（play_aac 250ms 上限兜底之外的及时清理）
 			if aud := a.teboxAudio.Load(); aud != nil {
 				aud.Reset()
+			}
+			// 非首次冷启动的内部重连：清旧流残留视频帧 + Flush 旧 DPB + 等新流 IDR，防瞬时花屏
+			if a.firstFrameSent.Load() {
+				if cleared := drainAllNalu(a.naluCh); cleared > 0 {
+					logf("[tebox] reconnect drained %d stale frames\n", cleared)
+				}
+				if dec := a.Decoder.Load(); dec != nil {
+					dec.Flush()
+				}
+				resetErrorFrameFilter()
+				gateForceWaitIDR("tebox-reconnect")
+				a.overlay.MarkWaitingNewStream()
 			}
 			a.setConnState(ConnConnected, 0)
 		} else {
@@ -90,9 +104,27 @@ func (a *App) connectTebox() error {
 			src.SetOnAudio(aud.Play)
 		}
 	}
+	videoStats.Reset()
+	resetErrorFrameFilter()
+	gateOn()
+
 	a.Video = src
 	if err := src.Start(); err != nil {
-		in.Close()
+		gateOff()
+		a.stopPipelines()
+		a.Video = nil
+		if ac := a.teboxAudioConn.Swap(nil); ac != nil {
+			ac.Close()
+		}
+		if aud := a.teboxAudio.Swap(nil); aud != nil {
+			aud.Close()
+		}
+		a.teboxIn.Swap(nil)
+		if ctrl := a.Ctrl.Swap(nil); ctrl != nil {
+			(*ctrl).Close()
+		} else {
+			in.Close()
+		}
 		if d := a.Decoder.Swap(nil); d != nil {
 			d.Close()
 		}

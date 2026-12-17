@@ -37,21 +37,36 @@ type App struct {
 	teboxAudioConn atomic.Pointer[teboxcast.AudioClient]
 	// teboxIn tebox 输入适配器（tebox 模式连接时创建，Ctrl+V 粘贴用）
 	teboxIn atomic.Pointer[TeboxInput]
+	// teboxRotMeta tebox 旋转元数据是否已出现（codec=48 首次到达置位，此后
+	// 分辨率宽高比兜底永久失效，方向只信元数据——tebox_orientation.go）
+	teboxRotMeta atomic.Bool
+	// teboxPortrait tebox 元数据形态（codec=48）的竖帧转正开关：tebox 分支专用，
+	// RTSP/V3 路径恒 false（tebox_orientation.go SetTeboxRotation 驱动）。
+	teboxPortrait atomic.Bool
+	// teboxUserRotOverride 用户强制旋转三态覆盖（teboxRotOverrideNone/Portrait/
+	// Landscape）：侧边栏「旋转」按钮驱动（App.ToggleRotate tebox 分支）。生效时
+	// 覆盖自动信号（元数据/宽高比），自动结论记入 teboxAutoRotated/AutoPortrait。
+	teboxUserRotOverride atomic.Int32
+	// teboxAutoRotated/AutoPortrait 自动信号（元数据/宽高比兜底）的最新结论：
+	// 用户覆盖生效中只记录不落地，解除覆盖（ToggleRotate 循环回自动）时恢复落地。
+	teboxAutoRotated  atomic.Bool
+	teboxAutoPortrait atomic.Bool
 	// connectGen 连接代际（tebox 异步建连兜底定时器防旧代际误触发重连）
 	connectGen atomic.Int64
 
 	// 听筒开关（false=播放设备声音，true=静音）
 	SpeakerOff atomic.Bool
 
+	// UploadTargetDir 侧边栏上传目标目录（可选，空=默认 /sdcard/upload）。
+	// 消息传入 + 启动读回 + 落盘持久化，见 app_upload_target.go。
+	UploadTargetDir atomic.Pointer[string]
+
 	// UI 回调（由 UI 层注入，不分组）
 	OnConnStateChange func(state int, retry int)
 	OnFirstFrame      func()
 	OnSignalShutdown  func()
 	OnClaritySwitched func(level int) // 清晰度切换成功（RTSP 重连完成，档位已生效）
-	// OnTeboxRefit tebox 方向自适应翻转（竖↔横）后 UI 层窗口 refit 请求
-	// （tebox_orientation.go 调用；Windows 实现重置一次性初始 fit 标记，
-	// 泵下一拍 tryRefitOnSourceChange 按新方向 refit；未注册=无操作）。
-	OnTeboxRefit func()
+	OnAutoRotate      func()          // RTSP 收到采集端 CMD_ROTATE_EVENT 自动翻转方向后触发
 	// RequestClose 请求关闭窗口（control server POST /close 用；UI 层注入，
 	// 实现为 PostMessage(hParent, WM_DESTROY)，与 OnSignalShutdown 同款）。
 	RequestClose func()
@@ -60,8 +75,10 @@ type App struct {
 	ControlPort int
 
 	// UI 状态（UI 层频繁读写，不分组）
-	Rotated atomic.Bool
-	Topmost atomic.Bool
+	Rotated             atomic.Bool
+	rtspLastDeviceRot   atomic.Int32 // 采集端最近一次上报的 CMD_ROTATE_EVENT 角度（-1=未收到）
+	rtspUserRotOverride atomic.Bool  // RTSP 用户手动旋转覆盖（设备再次转屏时自动解除）
+	Topmost             atomic.Bool
 	Clarity int32
 	// claritySwitching 清晰度切换的 RTSP 快速重连防重入标记
 	claritySwitching atomic.Bool
@@ -74,8 +91,11 @@ type App struct {
 	CamPusher *CameraPusher
 
 	// playerHwnd 主窗口句柄（UI 层创建窗口后 Store；screenWindow 源选
-	// 「被遮挡窗口」的参照矩形用，见 camera_push_wgc.go）
+	// 「被遮挡窗口」的参照矩形用，以及 winrect 设 WDA_EXCLUDEFROMCAPTURE 用）
 	playerHwnd atomic.Uintptr
+	// videoHwnd 左侧投屏画布子窗口句柄（ui.hSdlArea；winrect 裁剪精准对齐投屏画面区，
+	// 不含标题栏、底部导航栏、右侧侧边栏与窗口阴影边框）
+	videoHwnd atomic.Uintptr
 
 	// Keymap 键位映射引擎（NewApp 中构造，输入入口处拦截）
 	Keymap *KeymapEngine
@@ -87,6 +107,7 @@ func NewApp() *App {
 		Clarity:   2,
 		connState: newConnState(),
 	}
+	app.rtspLastDeviceRot.Store(-1)
 	app.Keymap = NewKeymapEngine(app)
 	return app
 }
@@ -97,6 +118,10 @@ func (a *App) storeCtrl(s controlSink) { a.Ctrl.Store(&s) }
 // SetPlayerHwnd / PlayerHwnd 主窗口句柄存取（UI 层创建窗口后调用）。
 func (a *App) SetPlayerHwnd(hwnd uintptr) { a.playerHwnd.Store(hwnd) }
 func (a *App) PlayerHwnd() uintptr        { return a.playerHwnd.Load() }
+
+// SetVideoHwnd / VideoHwnd 投屏画布子窗口句柄存取（winrect 精准对齐视频显示区）。
+func (a *App) SetVideoHwnd(hwnd uintptr) { a.videoHwnd.Store(hwnd) }
+func (a *App) VideoHwnd() uintptr        { return a.videoHwnd.Load() }
 
 func (a *App) Connect() error {
 	if a.Connected.Load() {
@@ -161,7 +186,8 @@ func (a *App) Connect() error {
 	// Don't attempt RTSP connection if shutdown is already in progress.
 	select {
 	case <-a.shutdownCh:
-		if ctrl := a.Ctrl.Load(); ctrl != nil {
+		a.stopPipelines()
+		if ctrl := a.Ctrl.Swap(nil); ctrl != nil {
 			(*ctrl).Close()
 		}
 		if d := a.Decoder.Swap(nil); d != nil {
@@ -171,9 +197,17 @@ func (a *App) Connect() error {
 	default:
 	}
 
+	// 必须在 Video.Start()（PLAY 开始推流）之前开启门控并重置会话状态，
+	// 消除 PLAY 返回后首个 IDR 已到达却被 gateOn() 复位 firstIDRSeen 的竞态。
+	videoStats.Reset()
+	resetErrorFrameFilter()
+	a.resetRendererProbeWindow()
+	gateOn()
+
 	// 视频源经 VideoSource 抽象触发连接（错误语义与 RTSPClient.Connect 一致）
 	a.Video = NewRTSPSource(a.RTSP, a.RTSPURL, a.User, a.Pass, a.RTSPTCP)
 	if err := a.Video.Start(); err != nil {
+		gateOff()
 		if errors.Is(err, ErrSessionKicked) {
 			logf("[conn] session kicked by another client (454 in SETUP)\n")
 			a.kicked.Store(true)
@@ -181,7 +215,8 @@ func (a *App) Connect() error {
 		} else {
 			a.setConnState(ConnError, 0)
 		}
-		if ctrl := a.Ctrl.Load(); ctrl != nil {
+		a.stopPipelines()
+		if ctrl := a.Ctrl.Swap(nil); ctrl != nil {
 			(*ctrl).Close()
 		}
 		if d := a.Decoder.Swap(nil); d != nil {
@@ -196,7 +231,6 @@ func (a *App) Connect() error {
 	logf("[perf] total connect: %dms\n", time.Since(connectStart).Milliseconds())
 
 	a.startStallWatchdog()
-	gateOn() // 丢包感知帧门控：新会话参考链从 IDR 起步，清历史状态（frame_gate.go）
 
 	go func() {
 		// 首帧看护：设备批量投屏高负载时，响应 PLAY 后可能不立即推流。
@@ -224,6 +258,7 @@ func (a *App) Disconnect() {
 	a.Connected.Store(false)
 	a.firstFrameSent.Store(false)
 	a.firstFramePresented.Store(false) // 重连时重置，让 overlay 重新显示加载提示
+	a.overlay.OnDisconnect()
 	a.framesDecoded.Store(0)
 	a.droppedFrames.Store(0)
 	a.gpuFrameLogCount.Store(0) // 帧管线日志是会话级的，重连后要重新打（防排障误导）
@@ -231,6 +266,8 @@ func (a *App) Disconnect() {
 	a.audioInitFailed.Store(false)
 	a.texFallbackDone.Store(false)
 	a.swFallbackDone.Store(false)
+	a.rtspLastDeviceRot.Store(-1)
+	a.rtspUserRotOverride.Store(false)
 	a.stopStallWatchdog()
 	gateOff() // 关帧门控（断连：复位污染标志、停 IDR 看门狗）
 	a.stopClipboardSync()
@@ -238,12 +275,7 @@ func (a *App) Disconnect() {
 	if a.Keymap != nil {
 		a.Keymap.releaseAllPublic()
 	}
-	// Close the NALU channel to terminate the decode goroutine
-	if a.naluCh != nil {
-		close(a.naluCh)
-		a.naluCh = nil
-	}
-	// tebox 模式：停视频源（RTSP 模式仍走下方 a.RTSP.Close()，避免双重关闭）
+	// 先停视频源再停解码/音频管线，避免视频回调与停管线并发竞态
 	if a.CastMode == CastModeTebox {
 		if v := a.Video; v != nil {
 			v.Stop()
@@ -258,6 +290,7 @@ func (a *App) Disconnect() {
 		}
 	}
 	a.RTSP.Close()
+	a.stopPipelines()
 	if dec := a.Decoder.Swap(nil); dec != nil {
 		dec.Close()
 	}

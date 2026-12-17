@@ -1,0 +1,79 @@
+{
+  "page": {
+    "title": "固件管理",
+    "subtitle": "r1q 设备固件版本查看与刷写（当前仅显示已启用的固件）"
+  },
+  "device": {
+    "title": "r1q 设备",
+    "empty": "暂无 r1q 设备",
+    "offline": "离线",
+    "online": "在线",
+    "count": "{{count}} 台 r1q 设备",
+    "refresh": "刷新设备"
+  },
+  "list": {
+    "title": "可刷写固件",
+    "loading": "加载固件列表…",
+    "loadFailed": "固件列表加载失败",
+    "empty": "暂无匹配 {{gen}} 版本代的固件",
+    "currentBadge": "当前版本",
+    "targetBadge": "目标固件",
+    "selectHint": "点击固件条目选定要刷写的版本",
+    "size": "{{size}}",
+    "buildAt": "构建时间",
+    "changelog": "更新说明",
+    "noChangelog": "暂无更新说明",
+    "download": "下载",
+    "downloadStarting": "已开始下载",
+    "cached": "已下载",
+    "redownload": "重新下载（覆盖本地已下载版本）",
+    "cancelDownload": "取消下载",
+    "downloading": "下载中…",
+    "downloadFailed": "下载失败",
+    "crossModeBadge": "跨模式",
+    "groupV2": "v2 固件",
+    "groupV3": "v3 固件",
+    "groupGeneric": "通用固件"
+  },
+  "panel": {
+    "title": "设备固件",
+    "noDevice": "请选择一台 r1q 设备",
+    "currentVersion": "当前固件版本",
+    "currentVersionLoading": "查询中…",
+    "currentVersionFailed": "查询失败：设备可能离线",
+    "currentVersionUnknown": "未知（设备未上报版本）",
+    "firmwareGen": "版本代",
+    "targetVersion": "目标固件",
+    "flash": "刷写固件",
+    "flashing": "刷写中…",
+    "flashNoFw": "请先在左侧选定目标固件",
+    "flashNeedDownload": "固件未下载，请先下载",
+    "noTarget": "未选定目标固件",
+    "noTargetHint": "在左侧列表点击固件条目选定要刷写的版本",
+    "flashDone": "刷写完成：{{count}} 台（{{version}}）",
+    "flashDoneNoVersion": "刷写完成：{{count}} 台",
+    "flashFailed": "刷写失败",
+    "flashFailedToast": "刷写失败 {{count}} 台：{{reason}}",
+    "flashNoDevice": "请先在左侧勾选在线设备",
+    "flashQueued": "已提交刷写任务（{{count}} 台），可在任务队列查看进度",
+    "flashCanceled": "刷写已取消",
+    "flashDoneBadge": "任务已完成"
+  },
+  "confirm": {
+    "title": "刷写固件",
+    "batchHeader": "确定将 {{count}} 台设备刷写到固件 {{version}}（目标模式 {{targetGen}}）？",
+    "batchItem": "· {{device}}（当前 {{deviceGen}}）",
+    "batchCrossItem": "· {{device}}（当前 {{deviceGen}} → 目标 {{targetGen}}）【跨模式】",
+    "batchCrossWarning": "标【跨模式】的设备将清空主机全部数据（云机容器按新环境重建），刷写后在当前模式下不可用，需切换部署模式重新扫描。请确认已备份！",
+    "batchFooter": "刷写任务已入队，刷写期间设备不可用且将自动重启，请勿断电。进度可在任务队列面板查看。"
+  },
+  "stage": {
+    "queued": "排队中",
+    "verifyZip": "校验解包固件",
+    "uploading": "上传固件包",
+    "submitting": "提交刷写指令",
+    "rebooting": "设备重启中·等待模式确认",
+    "done": "完成",
+    "canceled": "已取消"
+  }
+}

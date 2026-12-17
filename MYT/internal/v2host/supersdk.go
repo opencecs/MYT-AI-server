@@ -39,10 +39,17 @@ type EnsureResult struct {
 	Message     string `json:"message"`
 }
 
-// dockerProgressLine /images/create 的 stream 响应行（只需读完驱动进度，不解析细节）
+// dockerProgressLine /images/create 的 stream 响应行（进度回调按需扩展；
+// current/total 为 0 的行（如 status 段）不触发进度回调）
 type dockerProgressLine struct {
-	Status string `json:"status"`
-	Error  string `json:"error"`
+	Status         string          `json:"status"`
+	Error          string          `json:"error"`
+	ProgressDetail *progressDetail `json:"progressDetail,omitempty"`
+}
+
+type progressDetail struct {
+	Current int64 `json:"current"`
+	Total   int64 `json:"total"`
 }
 
 // EnsureSuperSdk 确保超级 SDK 就绪（幂等：已就绪直接返回 Ready=true）。
@@ -265,7 +272,11 @@ func (c *Client) createSuperSdkContainer(ctx context.Context, ip string) error {
 		exposedPorts[fmt.Sprintf("%d/udp", i)] = struct{}{}
 	}
 	payload := map[string]any{
-		"Image": SuperSdkImage,
+		"Image":        SuperSdkImage,
+		"ExposedPorts": exposedPorts,
+		"Labels": map[string]string{
+			"myt_plugin_name": superSdkContainerName,
+		},
 		"HostConfig": map[string]any{
 			"RestartPolicy": map[string]string{"Name": "always"},
 			"Privileged":    true,
@@ -340,6 +351,43 @@ func (c *Client) hasSuperSdkPortRange(ctx context.Context, ip string) (bool, err
 		}
 	}
 	return false, nil
+}
+
+// ProbeSuperSdkStatus 探测主机 81 超级 SDK 真实就绪态：
+//   - ready=true, definitive=true：81 接口响应正常且（若 2375 可 inspect）20000-20050 端口段完整；
+//   - ready=false, definitive=true：2375 确证 myt_sdk 容器缺失、未运行或缺 20000-20050 端口段（允许将缓存从 true 翻回 false）；
+//   - ready=false, definitive=false：仅网络/81 超时且 2375 无法确证缺失（瞬时抖动，保持防抖不降级）。
+//
+// 优先调轻量 /systeminfo，失败再回退 ListContainersViaSDK（兼容仅暴露 dc_api 的旧版/单测）。
+func (c *Client) ProbeSuperSdkStatus(ctx context.Context, ip string) (ready bool, definitive bool, err error) {
+	sdkErr := func() error {
+		if _, err := c.SystemInfo(ctx, ip); err == nil {
+			return nil
+		}
+		_, err := c.ListContainersViaSDK(ctx, ip)
+		return err
+	}()
+	if sdkErr == nil {
+		hasPorts, perr := c.hasSuperSdkPortRange(ctx, ip)
+		if perr == nil && !hasPorts {
+			return false, true, fmt.Errorf("超级 SDK 容器缺 20000-20050 端口段，需重建")
+		}
+		return true, true, nil
+	}
+	// 81 不可达时用 2375 复核容器状态：确证未安装/未运行/缺端口段时标 definitive=true
+	ctr, cerr := c.findSuperSdkContainer(ctx, ip)
+	if cerr == nil {
+		if ctr == nil {
+			return false, true, fmt.Errorf("未检测到 %s 容器: %w", superSdkContainerName, sdkErr)
+		}
+		if !strings.EqualFold(ctr.State, "running") {
+			return false, true, fmt.Errorf("%s 容器未运行(%s): %w", superSdkContainerName, ctr.State, sdkErr)
+		}
+		if hasPorts, perr := c.hasSuperSdkPortRange(ctx, ip); perr == nil && !hasPorts {
+			return false, true, fmt.Errorf("超级 SDK 容器缺 20000-20050 端口段: %w", sdkErr)
+		}
+	}
+	return false, false, sdkErr
 }
 
 // removeSuperSdkContainer 删除 myt_sdk 容器（DELETE /containers/{name}?force=1）。

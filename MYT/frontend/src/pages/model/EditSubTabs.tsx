@@ -1,3 +1,5 @@
+
+// EditSubTabs（model）：组件文件。
 import { useTranslation } from 'react-i18next'
 import { OVERLAY_LABELS, type FieldDef } from './modelFields'
 

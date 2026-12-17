@@ -21,6 +21,8 @@ type TeboxSource struct {
 	onState func(connected bool)
 	// onAudio AAC 记录回调（nil=不收音频，-noaudio 时保持 nil 零开销跳过）
 	onAudio func(payload []byte)
+	// onRotation 旋转元数据回调（codec=48 记录，nil=忽略该记录）
+	onRotation func(quadrant int)
 }
 
 // NewTeboxSource 创建 tebox 视频源适配器。
@@ -36,6 +38,9 @@ func (s *TeboxSource) SetOnState(cb func(connected bool)) { s.onState = cb }
 
 // SetOnAudio 注册 AAC 音频记录回调（codec=16 的记录逐帧吐出，nil=不收音频）。
 func (s *TeboxSource) SetOnAudio(cb func(payload []byte)) { s.onAudio = cb }
+
+// SetOnRotation 注册旋转元数据回调（codec=48 记录的四分之一圈数 0..3，nil=忽略）。
+func (s *TeboxSource) SetOnRotation(cb func(quadrant int)) { s.onRotation = cb }
 
 // Start 启动 teboxcast 客户端（断线由其内部每 1s 重连并重发握手行）。
 func (s *TeboxSource) Start() error {
@@ -53,6 +58,7 @@ func (s *TeboxSource) Start() error {
 	}
 	s.client.OnState = s.onState
 	s.client.OnAudio = s.onAudio
+	s.client.OnRotation = s.onRotation
 	return s.client.Start()
 }
 

@@ -43,8 +43,12 @@ type sdkListResponse struct {
 // 与 FetchLatestVersionOfType 同款纪律：该网关对未知路径会以 200 + HTML
 // （SPA 兜底）响应，必须以 JSON 解析成功 + code_id==200 为准。
 func ListVersions(sdkType string) ([]SdkVersion, error) {
+	return listVersions(sdkType, http.DefaultTransport)
+}
+
+func listVersions(sdkType string, transport http.RoundTripper) ([]SdkVersion, error) {
 	listURL := apiBase + "/sdk/list?sdk_type=" + url.QueryEscape(sdkType)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: transport}
 	resp, err := client.Get(listURL)
 	if err != nil {
 		return nil, fmt.Errorf("查询SDK版本列表失败 (%s): %w", listURL, err)
@@ -68,4 +72,24 @@ func ListVersions(sdkType string) ([]SdkVersion, error) {
 		lr.Data.Versions = []SdkVersion{} // 未知 sdk_type：返回空列表而非 nil
 	}
 	return lr.Data.Versions, nil
+}
+
+// FindVersionDescription 按 sdkType 和版本字符串精确匹配版本，返回首个文件的描述。
+// 查无此版本或 files 为空时返回空串，供调用方保持描述缺省而不借用其他版本日志。
+func FindVersionDescription(sdkType, version string) (string, error) {
+	return FindVersionDescriptionWithTransport(http.DefaultTransport, sdkType, version)
+}
+
+// FindVersionDescriptionWithTransport 同 FindVersionDescription，允许测试注入 HTTP transport。
+func FindVersionDescriptionWithTransport(transport http.RoundTripper, sdkType, version string) (string, error) {
+	versions, err := listVersions(sdkType, transport)
+	if err != nil {
+		return "", err
+	}
+	for _, item := range versions {
+		if item.SdkType == sdkType && item.Version == version && len(item.Files) > 0 {
+			return item.Files[0].Description, nil
+		}
+	}
+	return "", nil
 }

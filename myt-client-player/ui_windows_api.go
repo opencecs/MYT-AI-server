@@ -154,6 +154,9 @@ func (ui *WindowsUI) sendIPLocResult(ok bool, errMsg string) {
 	}
 	ui.mu.Lock()
 	ui.pendingJS = js
+	ui.ipLocResPending = true
+	ui.ipLocResOK = ok
+	ui.ipLocResErr = errMsg
 	ui.mu.Unlock()
 	procPostMessageW.Call(uintptr(ui.hParent), WM_APP_IPLOC, 0, 0)
 }
@@ -219,6 +222,9 @@ func (ui *WindowsUI) sendSMSResult(ok bool, errMsg string) {
 	}
 	ui.mu.Lock()
 	ui.smsResultJS = js
+	ui.smsResPending = true
+	ui.smsResOK = ok
+	ui.smsResErr = errMsg
 	ui.mu.Unlock()
 	procPostMessageW.Call(uintptr(ui.hParent), WM_APP_SMS_RESULT, 0, 0)
 }
@@ -267,6 +273,9 @@ func (ui *WindowsUI) sendContactResult(ok bool, errMsg string) {
 	}
 	ui.mu.Lock()
 	ui.contactResultJS = js
+	ui.contactResPend = true
+	ui.contactResOK = ok
+	ui.contactResErr = errMsg
 	ui.mu.Unlock()
 	procPostMessageW.Call(uintptr(ui.hParent), WM_APP_CONTACT_RESULT, 0, 0)
 }

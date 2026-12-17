@@ -95,7 +95,10 @@ tasks:
     generates:
       - frontend/bindings/**/*
     cmds:
-      - wails3 generate bindings -f '{{.BUILD_FLAGS}}' -clean=true -ts
+      # 不加 -ts：TS 生成器对跨包 internal/agent 类型引用会产出带 .js 扩展名的
+      # import（如 internal/agent/models.js），vite 无 extensionAlias 解析失败导致
+      # 前端构建报错；与 scripts/dev.sh 的无 -ts 口径保持一致（已验证可用）。
+      - wails3 generate bindings -f '{{.BUILD_FLAGS}}' -clean=true
 
   generate:icons:
     summary: Generates Windows `.ico` and Mac `.icns` from an image; on macOS, `-iconcomposerinput appicon.icon -macassetdir darwin` also produces `Assets.car` from a `.icon` file (skipped on other platforms).

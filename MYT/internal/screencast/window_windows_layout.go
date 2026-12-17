@@ -175,95 +175,95 @@ func ComputeGridLayout(count int, scale float64, sampleHwnd uintptr, sideW int, 
 	// 视频区 baseH = windowHeight - extraH。cellH = windowHeight（不再加 extraH）。
 	const margin = 2.0
 
-	// 枚举列数 c=1..n，选窗口面积最大的布局（比固定 ceil√n 铺满率更高）。
-	// 每个列数算 rows=ceil(n/c)，双向推算窗口尺寸取窄（保证不超屏），选面积最大者。
-	bestCols, bestRows := 1, count
-	var bestW, bestH float64
-	for c := 1; c <= count; c++ {
-		r := (count + c - 1) / c
-		// 每格可用空间：availW = (屏宽 - (c-1)×margin) / c，availH 同理
-		availW := (float64(cx) - float64(c-1)*margin) / float64(c)
-		availH := (float64(cy) - float64(r-1)*margin) / float64(r)
-		if availW <= 0 || availH <= 0 {
-			continue
+	// 复刻 player updateMatrixUIScale（方向无关：短边对 BaseClientW，长边对 BaseClientH）：
+	// 给定真实客户区 (cw, ch)，算出播放器最终生效的 navBarH 与 scaledSideW。
+	playerChrome := func(cw, ch float64) (navBarH, scaledSideW float64) {
+		shortSide, longSide := cw, ch
+		if shortSide > longSide {
+			shortSide, longSide = longSide, shortSide
 		}
-
-		// navBar + sideW 都按 matrixUIScale 缩放（复刻 player updateMatrixUIScale）：
-		//   scale = min(客户区宽/baseClientW, 客户区高/baseClientH)，clamp[0.3,1.0]
-		//   navBar = clamp(NavBarHeight×scale, NavBarMinHeight, NavBarHeight)
-		//   sideW = clamp(SideCollapsedW×scale, SideCollapsedMin, SideCollapsedW)
-		// 客户区宽高用 avail-frame 估算（缩放比例足够准）。
-		clientW := availW - float64(frameW)
-		clientH := availH - float64(frameH)
-		scaleW := clientW / BaseClientW
-		scaleH := clientH / BaseClientH
-		uiScale := scaleW
-		if scaleH < uiScale {
-			uiScale = scaleH
-		}
+		uiScale := minFloat(shortSide/BaseClientW, longSide/BaseClientH)
 		if uiScale > 1.0 {
 			uiScale = 1.0
 		}
 		if uiScale < 0.3 {
 			uiScale = 0.3
 		}
-		navBarH := float64(NavBarHeight) * uiScale
+		navBarH = float64(int(float64(NavBarHeight) * uiScale))
 		if navBarH < NavBarMinHeight {
 			navBarH = NavBarMinHeight
 		}
-		// sideW 按 matrixUIScale 缩放（NoSidebar 时传入 sideW=0，缩放后仍 0）
-		scaledSideW := float64(sideW) * uiScale
-		if sideW > 0 && scaledSideW < SideCollapsedMin {
-			scaledSideW = SideCollapsedMin
-		}
-		extraHf := float64(frameH) + navBarH // 边框高 + 缩放后 navBar
-
-		// 双向推算窗口尺寸，取窄者（保证不超屏）：
-		// 从宽推：sdlW = availW - sideW - extraW → sdlH = sdlW/repAspect → winH = sdlH + navBar + frameH
-		// 从高推：sdlH = availH - navBar - frameH → sdlW = sdlH×repAspect → winW = sdlW + sideW + extraW
-		// sdlArea = (winW - sideW - extraW) × (winH - navBar - frameH)，比例 = repAspect 无黑边。
-		// sideW 用缩放后的 scaledSideW（与 player 实际一致），避免主程序多算 sideW → sdlArea 偏胖黑边。
-		// 从宽推
-		sdlW := availW - scaledSideW - float64(frameW)
-		winHfromW := 0.0
-		winWfromW := 0.0
-		if sdlW > 0 {
-			sdlH := sdlW / repAspect
-			winHfromW = sdlH + extraHf
-			winWfromW = availW // 宽用满
-		}
-		// 从高推
-		sdlH := availH - extraHf
-		winWfromH := 0.0
-		winHfromH := 0.0
-		if sdlH > 0 {
-			sdlWfromH := sdlH * repAspect
-			winWfromH = sdlWfromH + scaledSideW + float64(frameW)
-			winHfromH = availH // 高用满
-		}
-
-		// 取窄方向（两边都不超可用空间）
-		var w, h float64
-		if winHfromW > 0 && winHfromW <= availH && winWfromW > 0 {
-			// 从宽推的高不超 availH → 用从宽推
-			w, h = winWfromW, winHfromW
-		} else if winWfromH > 0 && winWfromH <= availW && winHfromH > 0 {
-			// 从高推的宽不超 availW → 用从高推
-			w, h = winWfromH, winHfromH
-		} else if winHfromW > 0 && winWfromH > 0 {
-			// 都超了，取面积较小者（至少能放下）
-			if winWfromW*winHfromW <= winWfromH*winHfromH {
-				w, h = winWfromW, winHfromW
-			} else {
-				w, h = winWfromH, winHfromH
+		if sideW > 0 {
+			scaledSideW = float64(int(float64(sideW) * uiScale))
+			if scaledSideW < SideCollapsedMin {
+				scaledSideW = SideCollapsedMin
 			}
-		} else {
+		}
+		return navBarH, scaledSideW
+	}
+
+	// 枚举列数 c=1..n，选窗口面积最大的布局（比固定 ceil√n 铺满率更高）。
+	// 每个列数算 rows=ceil(n/c)，用窗口真实客户区迭代收敛 chrome（navBarH/scaledSideW）
+	// 使 sdlArea 比例严格等于 repAspect（消除 availW 粗估与横屏短长边错位导致的黑边）。
+	bestCols, bestRows := 1, count
+	var bestW, bestH, bestNavBarH float64
+	for c := 1; c <= count; c++ {
+		r := (count + c - 1) / c
+		availW := (float64(cx) - float64(c-1)*margin) / float64(c)
+		availH := (float64(cy) - float64(r-1)*margin) / float64(r)
+		if availW <= 0 || availH <= 0 {
+			continue
+		}
+
+		// 先按 avail 估初值，再用算出的真实窗口客户区迭代 3 次收敛（与 player updateMatrixUIScale 逐像素对齐）
+		cwEst := availW - float64(frameW)
+		chEst := availH - float64(frameH)
+		var w, h, navBarH float64
+		valid := false
+		for iter := 0; iter < 3; iter++ {
+			var scaledSideW float64
+			navBarH, scaledSideW = playerChrome(cwEst, chEst)
+			extraHf := float64(frameH) + navBarH
+
+			sdlW := availW - scaledSideW - float64(frameW)
+			winHfromW, winWfromW := 0.0, 0.0
+			if sdlW > 0 {
+				winHfromW = sdlW/repAspect + extraHf
+				winWfromW = availW
+			}
+			sdlH := availH - extraHf
+			winWfromH, winHfromH := 0.0, 0.0
+			if sdlH > 0 {
+				winWfromH = sdlH*repAspect + scaledSideW + float64(frameW)
+				winHfromH = availH
+			}
+
+			valid = false
+			if winHfromW > 0 && winHfromW <= availH && winWfromW > 0 {
+				w, h, valid = winWfromW, winHfromW, true
+			} else if winWfromH > 0 && winWfromH <= availW && winHfromH > 0 {
+				w, h, valid = winWfromH, winHfromH, true
+			} else if winHfromW > 0 && winWfromH > 0 {
+				if winWfromW*winHfromW <= winWfromH*winHfromH {
+					w, h, valid = winWfromW, winHfromW, true
+				} else {
+					w, h, valid = winWfromH, winHfromH, true
+				}
+			}
+			if !valid {
+				break
+			}
+			cwEst = w - float64(frameW)
+			chEst = h - float64(frameH)
+		}
+		if !valid {
 			continue
 		}
 
 		// 选窗口面积最大的列数
 		if w*h > bestW*bestH {
 			bestW, bestH = w, h
+			bestNavBarH = navBarH
 			bestCols, bestRows = c, r
 		}
 	}
@@ -271,27 +271,8 @@ func ComputeGridLayout(count int, scale float64, sampleHwnd uintptr, sideW int, 
 	cols, rows := bestCols, bestRows
 	windowWidth, windowHeight := bestW, bestH
 
-	// 重新算 extraH/navBar（用选中列数的 avail，保证与枚举时一致）
-	availH := (float64(cy) - float64(rows-1)*margin) / float64(rows)
-	availW := (float64(cx) - float64(cols-1)*margin) / float64(cols)
-	clientW := availW - float64(frameW)
-	clientH := availH - float64(frameH)
-	uiScale := clientW / BaseClientW
-	if h := clientH / BaseClientH; h < uiScale {
-		uiScale = h
-	}
-	if uiScale > 1.0 {
-		uiScale = 1.0
-	}
-	if uiScale < 0.3 {
-		uiScale = 0.3
-	}
-	navBarH := float64(NavBarHeight) * uiScale
-	if navBarH < NavBarMinHeight {
-		navBarH = NavBarMinHeight
-	}
 	extraW := frameW
-	extraH := int(float64(frameH) + navBarH) // 边框高 + 缩放后 navBar
+	extraH := int(float64(frameH) + bestNavBarH) // 边框高 + 收敛后的 navBar
 
 	// cell = 窗口整体尺寸。base = 客户区净尺寸（不含边框）。
 	cellW := windowWidth

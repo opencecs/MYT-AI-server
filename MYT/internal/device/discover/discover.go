@@ -1,3 +1,5 @@
+// Package discover 设备发现：UDP 广播监听 + 定向探测，发现候选设备
+// 并经 protocol 验证后回调落库（local/v2 两种模式口径）。
 package discover
 
 import (
@@ -21,10 +23,12 @@ type Device struct {
 	DeviceName string `json:"device_name"`
 	Version    string `json:"version"`
 	Port       int    `json:"port"`
+	// HostType UDP 回复前缀（lgcloud/lgcloudpro），v2 付费属性判定用
+	HostType string `json:"host_type,omitempty"`
 }
 
 const (
-	listenTimeout = 2 * time.Second  // 硬上限：无论是否收到回复，最长等这么久
+	listenTimeout = 2 * time.Second        // 硬上限：无论是否收到回复，最长等这么久
 	idleTimeout   = 600 * time.Millisecond // 静默窗口：连续无新报文即提前收工
 	resultBufSize = 512
 )
@@ -37,6 +41,7 @@ type Discoverer struct {
 	dialPort int
 }
 
+// NewDiscoverer 创建设备发现器。
 func NewDiscoverer() *Discoverer {
 	return &Discoverer{}
 }
@@ -60,6 +65,7 @@ func (d *Discoverer) listen() (net.PacketConn, error) {
 	return listenConfig.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")
 }
 
+// Discover 执行一轮发现，返回候选设备。
 func (d *Discoverer) Discover(ctx context.Context) ([]Device, error) {
 	addrs := d.collectBroadcastAddresses()
 	if len(addrs) == 0 {
@@ -80,16 +86,23 @@ func (d *Discoverer) Discover(ctx context.Context) ([]Device, error) {
 	return found, nil
 }
 
-// DiscoverManually 对指定 IP 列表定向发送 UDP 魔术字节，返回成功发现的设备和无响应 IP
+// DiscoverManually 对指定 IP 列表定向发送 UDP 魔术字节，返回成功发现的设备和无响应 IP。
 func (d *Discoverer) DiscoverManually(ctx context.Context, ips []string) ([]Device, []string) {
+	found, failed, _ := d.DiscoverManuallyErr(ctx, ips)
+	return found, failed
+}
+
+// DiscoverManuallyErr 同 DiscoverManually，额外返回失败 IP 列表与探测器内部错误
+// （UDP 监听创建失败等——区别于「设备无响应」，调用方据此归因，P2-5）。
+func (d *Discoverer) DiscoverManuallyErr(ctx context.Context, ips []string) ([]Device, []string, error) {
 	if len(ips) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	conn, err := d.listen()
 	if err != nil {
 		log.Printf("[discover:manual] 创建UDP监听失败: %v", err)
-		return nil, ips
+		return nil, ips, fmt.Errorf("创建 UDP 监听失败: %w", err)
 	}
 	defer conn.Close()
 
@@ -108,7 +121,7 @@ func (d *Discoverer) DiscoverManually(ctx context.Context, ips []string) ([]Devi
 	}
 
 	log.Printf("[discover:manual] 完成: 成功=%d 失败=%d", len(found), len(failedIPs))
-	return found, failedIPs
+	return found, failedIPs, nil
 }
 
 // scan 一次发现会话（广播/单播共用）：向 targets 发魔术字节并收回复。
@@ -259,6 +272,7 @@ func (d *Discoverer) recvReplies(ctx context.Context, conn net.PacketConn, resul
 			DeviceName: reply.DeviceName,
 			Version:    protocol.ParseVersion(reply.DeviceName),
 			Port:       protocol.ScreenshotPort,
+			HostType:   reply.HostType,
 		}
 	}
 }

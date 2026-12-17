@@ -1,22 +1,23 @@
 import { useState, useEffect, useCallback, memo, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SlotService from '../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
-import * as AndroidListService from '../../../bindings/github.com/moyunteng/myt/androidlistservicewrapper'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import { useNavigation } from '../../hooks/useNavigation'
+import * as SlotService from '../../../bindings/github.com/moyunteng/myt/services/paymentauth/slotservicewrapper'
+import * as AndroidListService from '../../../bindings/github.com/moyunteng/myt/services/devicesvc/androidlistservicewrapper'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useNavigation } from '../../hooks/ui/useNavigation'
 import type { DeviceState } from '../../types'
-import DeviceList from './components/DeviceList'
-import ActionBar from './components/ActionBar'
-import ScreenshotView from './components/ScreenshotView'
-import MultiDeviceSlotView from './components/MultiDeviceSlotView'
+import DeviceList from './components/deviceList/DeviceList'
+import ActionBar from './components/actions/ActionBar'
+import ScreenshotView from './components/screenshot/ScreenshotView'
+import MultiDeviceSlotView from './components/deviceList/MultiDeviceSlotView'
 import CreateInstanceModal from './create/CreateInstanceModal'
 import CreateInstanceV4Dialog from './create/v4/CreateInstanceV4Dialog'
 import { useHostManagement } from './useHostManagement'
-import { useSdkVersions } from '../../hooks/useSdkVersions'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { useCardScale } from '../../hooks/useCardScale'
-import { useSingleCastScale } from '../../hooks/useSingleCastScale'
+import { useSdkVersions } from '../../hooks/sdk/useSdkVersions'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { useCardScale } from '../../hooks/ui/anim/useCardScale'
+import { useSingleCastScale } from '../../hooks/ui/anim/useSingleCastScale'
 
+/** 云机 tab 页面壳：useHostManagement 数据 + ActionBar + 截图/坑位两视图 + 全部弹窗。 */
 function HostManagement() {
   const { t } = useTranslation()
   const navigate = useNavigation()
@@ -33,7 +34,7 @@ function HostManagement() {
     viewMode, handleViewModeChange, orientation, setOrientation,
     createTarget, setCreateTarget, androidList, slotExpiry,
     selectedAndroidIds, mirrors, readyKeys, setReadyKeys,
-    discoverDevices, handleSelectDevice, handleToggleSelect,
+    discoverDevices, handleSelectDevice, handleRefreshSelected, handleToggleSelect,
     handleExcludeAndroidFromDevice,
     handleSelectAll, handleDeselectAll, handleDeleteDevice,
     handleToggleAndroidSelect, handleSelectAllAndroids,
@@ -66,8 +67,8 @@ function HostManagement() {
     setCreateTarget(device)
   }, [setCreateTarget])
 
-  // 设备 SDK 版本：低版本（<208）设备在列表标记提示（部分 WS 功能不可用）
-  const { lowSdkIds } = useSdkVersions(devices)
+  // 设备 SDK 版本：低版本（<208「SDK过期」）与黑名单坏版本（「SDK异常」）徽章判定
+  const { sdkVersions } = useSdkVersions(devices)
 
   const [cardScale, setCardScale] = useCardScale() // 缩放滑条持久化（localStorage，android-client 同款）
   const [singleCastScale, setSingleCastScale] = useSingleCastScale() // 单台投屏窗口大小（localStorage + Go config 落档）
@@ -76,13 +77,11 @@ function HostManagement() {
   // ScreenshotView 内部会因此重渲染；若这里内联 filter，每次都是新数组引用，
   // 下游 groupedAndroids → slotCountMap effect → filteredGroups → 每张卡片
   // 全链路 memo 一起失效（115 台设备时表现为整页每秒重渲染 = 卡顿）。
-  const screenshotModeAndroids = useMemo(
-    // 截图模式只跟随有效容器集合：容器级勾选收窄（左侧勾了某设备的部分容器 → 只展示
-    // 勾选的那些），单击查看（selectedDevice）不并入显示范围——否则取消最后一个勾选时
-    // 截图卡片永远残留一台（无途径清空 selectedDevice）
-    () => androidList.filter(a => effectiveAndroids.includes(a)),
-    [androidList, effectiveAndroids],
-  )
+  const screenshotModeAndroids = useMemo(() => {
+    // 截图模式只跟随有效容器集合：用 Set O(N) 替代 Array.includes O(N²) 线性查找
+    const effSet = new Set(effectiveAndroids)
+    return androidList.filter(a => effSet.has(a))
+  }, [androidList, effectiveAndroids])
   // 坑位模式（多设备）：分区来源 = 勾选设备 ∪ 有效集合中的未勾选设备（仅勾容器未勾
   // 设备时，该设备的分区也要出现，否则其容器在列表模式无处渲染）。
   const slotModeDevices = useMemo(() => {
@@ -142,7 +141,7 @@ function HostManagement() {
         viewMode={viewMode}
         scanning={scanning}
         pendingDevices={pendingDevices}
-        lowSdkIds={lowSdkIds}
+        sdkVersions={sdkVersions}
         onSelect={handleSelectDevice}
         onToggleSelect={handleToggleSelect}
         onSelectAll={handleSelectAll}
@@ -181,10 +180,12 @@ function HostManagement() {
           onSelectAllAndroids={handleSelectAllAndroids}
           onDeselectAllAndroids={handleDeselectAllAndroids}
           hasSelectedDevices={selectedDeviceIds.size > 0}
+          onRefresh={handleRefreshSelected}
         />
         <div className="flex-1 overflow-auto px-4 pb-4">
           {viewMode === 'screenshot' ? (
             <ScreenshotView
+              owner="host"
               androids={screenshotModeAndroids} allAndroids={androidList} devices={devices}
               slotExpiry={slotExpiry} mirrors={mirrors}
               orientation={orientation} onOrientationChange={setOrientation}
@@ -198,6 +199,7 @@ function HostManagement() {
               singleCastScale={singleCastScale}
               onSingleCastScaleChange={setSingleCastScale}
               layout="flat"
+              selfTab="host"
               tagControl={tagControl}
               showOffline={showOffline}
               onCreateInstance={(d, slot) => openCreateInstance(d, slot)}

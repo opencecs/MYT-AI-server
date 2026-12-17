@@ -116,6 +116,7 @@ func (m *Manager) getDeviceListV4Locked() []DeviceCache {
 	return result
 }
 
+// GetDeviceList 返回设备列表快照。
 func (m *Manager) GetDeviceList() []DeviceCache {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -140,6 +141,7 @@ func (m *Manager) GetDeviceListAsDiscover() []discover.Device {
 	return result
 }
 
+// SetDeviceList 整体替换设备列表。
 func (m *Manager) SetDeviceList(devices []DeviceCache) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -182,13 +184,15 @@ func (m *Manager) upsertDeviceLocked(d DeviceCache) bool {
 	for i, existing := range *list {
 		if existing.DeviceID == d.DeviceID {
 			if existing.IP == d.IP && existing.DeviceType == d.DeviceType &&
-				existing.DeviceName == d.DeviceName && existing.Version == d.Version {
+				existing.DeviceName == d.DeviceName && existing.Version == d.Version &&
+				existing.HostType == d.HostType {
 				return false
 			}
 			(*list)[i].IP = d.IP
 			(*list)[i].DeviceType = d.DeviceType
 			(*list)[i].DeviceName = d.DeviceName
 			(*list)[i].Version = d.Version
+			(*list)[i].HostType = d.HostType
 			m.deviceListDirtyPtr().Store(true)
 			return true
 		}

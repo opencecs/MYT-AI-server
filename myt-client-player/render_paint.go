@@ -6,7 +6,7 @@ import (
 	"unsafe"
 )
 
-func (r *Renderer) RenderFrame() {
+func (r *Renderer) RenderFrame() bool {
 	var newest *VideoFrame
 	for {
 		select {
@@ -29,11 +29,13 @@ done:
 		r.recycleFrameBuf(newest)
 		r.mu.Unlock()
 		framePool.Put(newest)
+		return true
 	} else if r.srcW.Load() > 0 && r.srcH.Load() > 0 && r.hBitmap != 0 {
 		r.repaintDIB()
 	} else if r.srcW.Load() == 0 && r.srcH.Load() == 0 {
 		r.renderIdle()
 	}
+	return false
 }
 
 func (r *Renderer) renderIdle() {
@@ -128,7 +130,7 @@ func (r *Renderer) renderFrame(frame *VideoFrame) {
 		return
 	}
 
-	rotated := r.rotated.Load() && frame.Width >= frame.Height
+	rotated := dispRotated(r.rotated.Load(), r.rotPortrait.Load(), frame.Width, frame.Height)
 
 	if r.captureReq.Load() {
 		frameCopy := make([]byte, len(frame.Data))
@@ -202,10 +204,21 @@ func (r *Renderer) renderFrame(frame *VideoFrame) {
 			r.recreateDIB(rotW, rotH, hdc)
 		}
 		if r.pBits != nil {
-			rotateBGRA90CW(frame.Data, unsafe.Slice((*byte)(r.pBits), int(rotW)*int(rotH)*4), srcW, srcH)
+			dst := unsafe.Slice((*byte)(r.pBits), int(rotW)*int(rotH)*4)
+			if r.rotPortrait.Load() {
+				// RotMode 2（tebox 竖帧转正）：90° CCW（2026-11-14 方向翻转，
+				// 与 D3D/Metal mode2 顶点表、scaleMouseCoords CCW 逆变换一致）。
+				rotateBGRA90CCW(frame.Data, dst, srcW, srcH)
+			} else {
+				// RotMode 1（V3 横帧转正）：90° CW，语义不变。
+				rotateBGRA90CW(frame.Data, dst, srcW, srcH)
+			}
 			r.blitRotated(hdc, memDC, rotW, rotH, winW, winH)
 		}
 	} else {
+		// 未旋转分支的 letterbox 也可能处于「显示旋转生效但当前帧是横帧直通」
+		// 的过渡态（RotMode 2 下流中途变横屏），几何判定用 dispRotated 结论
+		//（与 blitRotated 内 r.letterbox() 同一判定）保持一致。
 		drawW, drawH, offX, offY := r.letterbox()
 
 		// Paint letterbox bars BEFORE StretchBlt to clear ghost pixels
@@ -223,6 +236,14 @@ func (r *Renderer) renderFrame(frame *VideoFrame) {
 }
 
 // SetFill 设置画面拉伸填满模式（跳过 letterbox 比例，SDL 区满幅渲染）。
+// SetForceFill tebox 强制覆盖专属：覆盖生效时拉伸填满窗口，解除覆盖恢复
+// 阈值 letterbox（letterbox() 计算纳入 forceFill，见 render.go）。
+func (r *Renderer) SetForceFill(fill bool) {
+	if r.forceFill.Swap(fill) != fill {
+		r.lbStale.Store(true)
+	}
+}
+
 func (r *Renderer) SetFill(fill bool) {
 	r.fill.Store(fill)
 	r.lbStale.Store(true)
@@ -298,6 +319,29 @@ func (r *Renderer) blitRotated(hdc, memDC uintptr, rotW, rotH, winW, winH int32)
 		memDC, 0, 0, uintptr(rotW), uintptr(rotH),
 		0x00CC0020,
 	)
+}
+
+// rotateBGRA90CCW 像素旋转 90°逆时针（RotMode 2 tebox 竖帧转正专用）。
+// 语义：dst（rotW=h × rotH=w）中 dst[y][x] = src[h-1-x][y]——源帧顶边落到
+// 显示区左边（与 D3D/Metal mode2 顶点表同向；rotateBGRA90CW 的镜像）。
+func rotateBGRA90CCW(src, dst []byte, w, h int32) {
+	src32 := unsafe.Slice((*uint32)(unsafe.Pointer(&src[0])), int(w)*int(h))
+	dst32 := unsafe.Slice((*uint32)(unsafe.Pointer(&dst[0])), int(w)*int(h))
+	const tileSize int32 = 64
+	// src(sx,sy) → dst(dx=sy, dy=w-1-sx)：按源列分块，固定 sx 时目标行
+	// dy=w-1-sx 连续（dst 行主序 rotW=h），src 侧跨行读（步长 w）。
+	for xStart := int32(0); xStart < w; xStart += tileSize {
+		xEnd := xStart + tileSize
+		if xEnd > w {
+			xEnd = w
+		}
+		for x := xStart; x < xEnd; x++ {
+			dstRow := dst32[(w-1-x)*h : (w-1-x)*h+h]
+			for y := int32(0); y < h; y++ {
+				dstRow[y] = src32[y*w+x]
+			}
+		}
+	}
 }
 
 func rotateBGRA90CW(src, dst []byte, w, h int32) {

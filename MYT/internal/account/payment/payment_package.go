@@ -51,7 +51,7 @@ func (s *Service) GetDeviceBindStatus(deviceIDs []string, token string) ([]Devic
 	}
 
 	var apiResp struct {
-		Code any              `json:"code"`
+		Code any             `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &apiResp); err != nil {
@@ -117,7 +117,7 @@ func (s *Service) BindHost(deviceID, token string) error {
 
 	var apiResp struct {
 		Code any    `json:"code"`
-		Msg string `json:"msg"`
+		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(body, &apiResp); err != nil {
 		return fmt.Errorf("解析绑定响应失败: %w", err)
@@ -153,7 +153,7 @@ func (s *Service) UnbindHost(deviceIDs []string, token, vcode, vkey string) erro
 
 	var apiResp struct {
 		Code any    `json:"code"`
-		Msg string `json:"msg"`
+		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(body, &apiResp); err != nil {
 		return fmt.Errorf("解析解绑响应失败: %w", err)

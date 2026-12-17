@@ -40,8 +40,12 @@ type Renderer struct {
 	width   int32
 	height  int32
 	rotated atomic.Bool
-	fill    atomic.Bool
-	frameCh chan *VideoFrame
+	// rotPortrait tebox 元数据形态竖帧转正开关（tebox 专属，RTSP 恒 false）。
+	rotPortrait atomic.Bool
+	fill        atomic.Bool
+	// forceFill tebox 强制覆盖专属：覆盖生效时拉伸填满窗口（SetForceFill）。
+	forceFill   atomic.Bool
+	frameCh     chan *VideoFrame
 	input   InputHandler
 	overlay string
 
@@ -128,7 +132,9 @@ func (r *Renderer) letterbox() (drawW, drawH, offX, offY int32) {
 		}
 	}
 	// 受限填满：比例偏差 ≤ 阈值时拉伸填满（与 Windows GDI/D3D11 同一判定）。
-	geo := computeLetterbox(r.width, r.height, r.srcW.Load(), r.srcH.Load(), r.rotated.Load(), r.fill.Load())
+	rot := dispRotated(r.rotated.Load(), r.rotPortrait.Load(), r.srcW.Load(), r.srcH.Load())
+	geo := computeLetterbox(r.width, r.height, r.srcW.Load(), r.srcH.Load(),
+		rot, r.fill.Load() || r.forceFill.Load())
 	r.lbGeo.Store(&geo)
 	r.lbStale.Store(false)
 	return geo.drawW, geo.drawH, geo.offX, geo.offY
@@ -228,6 +234,25 @@ func (r *Renderer) SetRotation(rotated bool) {
 	}
 }
 
+// SetRotationPortrait tebox 元数据形态专属：竖帧转正开关。纯 Go 判定路径
+// （renderFrame/letterbox/ScaleMouseCoords 读 rotPortrait），渲染器重建时从
+// App.teboxPortrait 恢复。
+func (r *Renderer) SetRotationPortrait(portrait bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rotPortrait.Swap(portrait) != portrait {
+		r.invalidateLetterbox()
+	}
+}
+
+// SetForceFill tebox 强制覆盖专属：覆盖生效时拉伸填满窗口，解除覆盖恢复
+// 阈值 letterbox（letterbox() 计算纳入 forceFill）。
+func (r *Renderer) SetForceFill(fill bool) {
+	if r.forceFill.Swap(fill) != fill {
+		r.invalidateLetterbox()
+	}
+}
+
 func (r *Renderer) SetOverlay(text string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -321,15 +346,16 @@ func (r *Renderer) CaptureFrame() (data []byte, w, h int32, rotated bool) {
 
 func (r *Renderer) ScaleMouseCoords(mx, my int32) (sx, sy uint16, srcW, srcH int32, ok bool) {
 	srcW, srcH = r.srcW.Load(), r.srcH.Load()
-	rotated := r.rotated.Load()
+	rotated := dispRotated(r.rotated.Load(), r.rotPortrait.Load(), srcW, srcH)
 
 	g := r.lbGeo.Load()
 	if g == nil {
 		return 0, 0, 0, 0, false
 	}
-	sx, sy, ok = scaleMouseCoords(mx, my, g, srcW, srcH, rotated)
+	sx, sy, ok = scaleMouseCoords(mx, my, g, srcW, srcH, rotated, r.rotPortrait.Load())
 	return
 }
 
 func (r *Renderer) LBGeo() *letterboxGeo { return r.lbGeo.Load() }
 func (r *Renderer) IsRotated() bool      { return r.rotated.Load() }
+func (r *Renderer) IsRotPortrait() bool { return r.rotPortrait.Load() }

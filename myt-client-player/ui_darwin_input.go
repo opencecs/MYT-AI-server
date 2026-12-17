@@ -51,6 +51,21 @@ var macVKMap = map[int]macKeyInfo{
 	0x3A: {226, 0x40000000 | 226}, 0x3D: {230, 0x40000000 | 230},
 	0x37: {227, 0x40000000 | 227}, 0x36: {231, 0x40000000 | 231},
 	0x39: {57, 0x40000000 | 57},
+	// macOS 小键盘（无 NumLock 概念，numeric keypad 独立键码）：
+	// 0x52-0x5C 数字 0-9（其中 0x59-0x5C 为 6-9），0x41 '.'，0x43 '*'，0x45 '+'，0x4B '-'，0x4C Enter。
+	// scancode/sym 对齐 Windows 侧 win32_keys.go 的 SC_KP*（SDL 2.0 表）与
+	// K_KP*（sym = scancode | SDLScanMask），键名与 keymap.go 的
+	// buildVKToJSCode 一致（Numpad0…NumpadEnter），保证双平台键位映射同名。
+	0x52: {98, 0x40000000 | 98}, 0x53: {89, 0x40000000 | 89},
+	0x54: {90, 0x40000000 | 90}, 0x55: {91, 0x40000000 | 91},
+	0x56: {92, 0x40000000 | 92}, 0x57: {93, 0x40000000 | 93},
+	0x58: {94, 0x40000000 | 94}, 0x59: {95, 0x40000000 | 95},
+	0x5B: {96, 0x40000000 | 96}, 0x5C: {97, 0x40000000 | 97},
+	0x41: {99, 0x40000000 | 99},   // NumpadDecimal '.'
+	0x43: {85, 0x40000000 | 85},   // NumpadMultiply '*'
+	0x45: {87, 0x40000000 | 87},   // NumpadAdd '+'
+	0x4B: {86, 0x40000000 | 86},   // NumpadSubtract '-'
+	0x4C: {40, 0x40000000 | 40},   // NumpadEnter
 }
 
 func macVKToKeyName(vk int) string {

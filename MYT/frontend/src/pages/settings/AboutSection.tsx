@@ -2,14 +2,19 @@ import { useState, useEffect, useRef } from 'react'
 import * as AppService from '../../../bindings/github.com/moyunteng/myt/appservice'
 import { useUpdateState } from '../../hooks/useUpdateCheck'
 import { useTranslation } from 'react-i18next'
+import { showToast } from '../../components/ui/Toast'
+import { Browser } from '@wailsio/runtime'
+import { WEBVIEW_DOWNLOAD_URL, type WebviewCheckResult } from '../../app/webviewWarning'
 
+/** 字节数转 GB/MB 可读文本（存储占用展示）。 */
 function formatSize(bytes: number): string {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
   return (bytes / 1024 / 1024).toFixed(1) + ' MB'
 }
 
-function AboutSection() {
+/** 关于设置分区：版本信息 + 存储占用 + 自更新检查入口。 */
+function AboutSection({ webviewInfo }: { webviewInfo?: WebviewCheckResult | null }) {
   const { t } = useTranslation()
   const [version, setVersion] = useState('')
   const [buildTime, setBuildTime] = useState('')
@@ -37,12 +42,16 @@ function AboutSection() {
 
   const toggleAutoCheck = async () => {
     const next = !autoCheck
-    try { await AppService.SetAutoCheckUpdate(next); setAutoCheck(next) } catch {}
+    try { await AppService.SetAutoCheckUpdate(next); setAutoCheck(next) } catch (e) {
+      showToast(t('settings:operationFailed'), 'error')
+    }
   }
 
   const toggleAutoDownload = async () => {
     const next = !autoDownload
-    try { await AppService.SetAutoDownloadUpdate(next); setAutoDownload(next) } catch {}
+    try { await AppService.SetAutoDownloadUpdate(next); setAutoDownload(next) } catch (e) {
+      showToast(t('settings:operationFailed'), 'error')
+    }
   }
 
   const switchBtn = (on: boolean, onClick: () => void) => (
@@ -102,6 +111,27 @@ function AboutSection() {
             <span className="text-gray-400">{t('settings:techStack')}</span>
             <span className="text-gray-600">{t('settings:techStackValue')}</span>
           </div>
+          {/* WebView2 Runtime 版本 + 状态（客服远程指导用）：启动检测结果经 App 下传，
+              null = 非 Windows/检测中（不显示行）；点击版本可跳官方下载页。 */}
+          {webviewInfo && (
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-gray-400">{t('settings:webviewRuntime')}</span>
+              <div className="flex items-center gap-2">
+                <span className="text-gray-600 font-mono">{webviewInfo.version || '-'}</span>
+                {webviewInfo.installed && !webviewInfo.tooOld ? (
+                  <span className="text-[10px] text-green-600 bg-green-50 px-1.5 py-0.5 rounded">{t('settings:webviewOk')}</span>
+                ) : (
+                  <button
+                    onClick={() => Browser.OpenURL(WEBVIEW_DOWNLOAD_URL)}
+                    className="text-[10px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded hover:bg-amber-100 cursor-pointer"
+                    title={t('settings:webviewUpgrade')}
+                  >
+                    {webviewInfo.installed ? t('settings:webviewTooOldBadge') : t('settings:webviewNotInstalledBadge')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
         <div className="mt-2 pt-2 border-t border-gray-200 text-center">
           <span className="text-[10px] text-blue-500 cursor-pointer hover:text-blue-600">{t('settings:website')}</span>
@@ -111,6 +141,7 @@ function AboutSection() {
   )
 }
 
+/** 自更新流程弹窗群（发现新版本/下载进度/安装确认）。 */
 export function UpdateModals() {
   const { t } = useTranslation()
   const { updateStep, updateResult, updateError, downloadProgress, downloadStep, startDownload, dismissUpdate } = useUpdateState()

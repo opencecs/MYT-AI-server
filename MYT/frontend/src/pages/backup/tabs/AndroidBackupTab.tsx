@@ -1,16 +1,19 @@
+// 安卓云机备份 Tab（备份/恢复列表与操作）。
+
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { RefreshCw, Upload, Download, Archive, Repeat, FolderOpen, Layers } from 'lucide-react'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as SlotService from '../../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as SlotService from '../../../../bindings/github.com/moyunteng/myt/services/paymentauth/slotservicewrapper'
 import { DeviceState, AndroidInfo } from '../../../types/index'
-import { getDeviceId } from '../../../utils/deviceId'
-import { useDeployMode } from '../../../hooks/useDeployMode'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
-import { showToast } from '../../../components/Toast'
-import { getErrorMessage } from '../../../utils/error'
+import { getDeviceId } from '../../../utils/device/deviceId'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import { showToast } from '../../../components/ui/Toast'
+import { getErrorMessage } from '../../../utils/ui/error'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
-import { useDeviceAndroids } from '../../../hooks/useDeviceAndroids'
+import { useDeviceAndroids } from '../../../hooks/device/useDeviceAndroids'
+import { useActiveTab } from '../../../hooks/ui/useNavigation'
 import { ExportConfirmModal, ImportModal, SwitchBackupModal, BackupListModal } from './AndroidBackupModals'
 import { SlotMachinesModal } from './SlotMachinesModal'
 
@@ -18,17 +21,15 @@ interface Props {
   device: DeviceState
 }
 
-interface DeviceBackup { name: string; size: string; mtimestamp: number }
-interface LocalBackup { name: string; size: number }
-
 // 备份云机 Tab：坑位卡片网格（坑位数与主机 tab 一致，来自 SlotService.GetSlotCount）
 export function AndroidBackupTab({ device }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
   const { mode } = useDeployMode()
+  const activeTab = useActiveTab()
   const deviceId = getDeviceId(device, mode)
   // 云机列表 + 刷新机制与主机 tab 对齐（useDeviceAndroids）
-  const androids = useDeviceAndroids(device.device_id)
+  const androids = useDeviceAndroids(device.device_id, activeTab === 'backup')
   // 坑位数：与 SlotView 相同，来自设备真实坑位（不再硬编码 8）
   const [slotCount, setSlotCount] = useState(12)
   useEffect(() => {
@@ -69,39 +70,43 @@ export function AndroidBackupTab({ device }: Props) {
   }
 
   // 导入云机（设备模式）
-  const handleImportDevice = async (indexNum: number, backupName: string, newName: string, start: boolean, keepMac: boolean) => {
+  const handleImportDevice = async (indexNum: number, backupName: string, newName: string, start: boolean, keepMac: boolean, androidType: string) => {
     const taskId = await addTask({ type: 'importAndroid', deviceIps: [deviceId], total: 1, machineName: backupName, slotIndex: indexNum })
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     setBusy('import_' + indexNum)
     setImportTarget(null)
+    setSwitchTarget(null)
     try {
-      await SdkApiService.ImportAndroid(deviceId, backupName, indexNum, newName, start, keepMac, taskId)
+      await SdkApiService.ImportAndroidWithType(deviceId, backupName, indexNum, newName, start, keepMac, androidType, taskId)
       updateTask(taskId, { status: 'completed', progress: 100, completed: 1 })
       showToast(t('backup:android.importSuccess'), 'success')
     } catch (err) {
-      updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now() })
-      showToast(getErrorMessage(err), 'error')
+      const msg = getErrorMessage(err)
+      updateTask(taskId, { status: 'failed', failed: 1, error: msg, failedTargets: [{ deviceIp: deviceId, machineName: backupName, slot: indexNum, error: msg }], endTime: Date.now() })
+      showToast(msg, 'error')
     } finally { setBusy('') }
   }
 
-  // 导入云机（本地模式）
-  const handleImportLocal = async (indexNum: number, machineName: string, newName: string, keepMac: boolean) => {
-    const taskId = await addTask({ type: 'importAndroid', deviceIps: [deviceId], total: 1, machineName, slotIndex: indexNum })
+  // 导入云机（本地模式：支持默认备份目录名或自选任意本地文件路径）
+  const handleImportLocal = async (indexNum: number, target: string, displayName: string, newName: string, start: boolean, keepMac: boolean, androidType: string) => {
+    const taskId = await addTask({ type: 'importAndroid', deviceIps: [deviceId], total: 1, machineName: displayName, slotIndex: indexNum })
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     setBusy('import_' + indexNum)
     setImportTarget(null)
+    setSwitchTarget(null)
     try {
-      await SdkApiService.ImportAndroidFromFile(deviceId, machineName, indexNum, newName, keepMac, taskId)
+      await SdkApiService.ImportAndroidFromFileWithType(deviceId, target, indexNum, newName, start, keepMac, androidType, taskId)
       updateTask(taskId, { status: 'completed', progress: 100, completed: 1 })
       showToast(t('backup:android.importSuccess'), 'success')
     } catch (err) {
-      updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now() })
-      showToast(getErrorMessage(err), 'error')
+      const msg = getErrorMessage(err)
+      updateTask(taskId, { status: 'failed', failed: 1, error: msg, failedTargets: [{ deviceIp: deviceId, machineName: displayName, slot: indexNum, error: msg }], endTime: Date.now() })
+      showToast(msg, 'error')
     } finally { setBusy('') }
   }
 
   const fmtDevice = () => {
-    const note = device.alias || device.device_id
+    const note = device.device_name || device.device_id
     return mode === 'public' ? note : `${note} (${device.ip})`
   }
 
@@ -124,7 +129,6 @@ export function AndroidBackupTab({ device }: Props) {
 
   const iconBtn = 'w-8 h-8 flex items-center justify-center rounded-full transition-all'
   const iconEnabled = 'text-gray-400 hover:bg-blue-50 hover:text-blue-600'
-  const iconDisabled = 'text-gray-200 cursor-not-allowed'
 
   return (
     <div className="flex flex-col h-full">
@@ -199,8 +203,8 @@ export function AndroidBackupTab({ device }: Props) {
 
       {switchTarget !== null && (
         <SwitchBackupModal slot={switchTarget} deviceId={deviceId}
-          onConfirmDevice={(name, newName, keepMac) => handleImportDevice(switchTarget, name, newName, true, keepMac)}
-          onConfirmLocal={(name, newName, keepMac) => handleImportLocal(switchTarget, name, newName, keepMac)}
+          onConfirmDevice={(name, newName, keepMac, androidType) => handleImportDevice(switchTarget, name, newName, true, keepMac, androidType)}
+          onConfirmLocal={(target, displayName, newName, keepMac, androidType) => handleImportLocal(switchTarget, target, displayName, newName, true, keepMac, androidType)}
           onClose={() => setSwitchTarget(null)} />
       )}
       {exportTarget && (
@@ -209,8 +213,8 @@ export function AndroidBackupTab({ device }: Props) {
       )}
       {importTarget !== null && (
         <ImportModal slot={importTarget} deviceId={deviceId}
-          onConfirmDevice={(name, newName, start, keepMac) => handleImportDevice(importTarget, name, newName, start, keepMac)}
-          onConfirmLocal={(name, newName, keepMac) => handleImportLocal(importTarget, name, newName, keepMac)}
+          onConfirmDevice={(name, newName, start, keepMac, androidType) => handleImportDevice(importTarget, name, newName, start, keepMac, androidType)}
+          onConfirmLocal={(target, displayName, newName, start, keepMac, androidType) => handleImportLocal(importTarget, target, displayName, newName, start, keepMac, androidType)}
           onClose={() => setImportTarget(null)} />
       )}
       {listOpen && (

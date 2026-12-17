@@ -3,11 +3,14 @@ package v2host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // --- 主机级操作（81 mytsdk 插件机制 + 主机重启）---
@@ -49,7 +52,22 @@ func (c *Client) PluginAction(ctx context.Context, ip, action, name, yamlAddr st
 
 // RebootHost 重启主机（mytsdk 内部对 ARM 执行重启，连接会中断属预期）。
 func (c *Client) RebootHost(ctx context.Context, ip string) error {
-	return c.callOpsAPI(ctx, fmt.Sprintf("%s/reboot_host/%s", c.sdkBaseURL(ip), ip))
+	err := c.callOpsAPI(ctx, fmt.Sprintf("%s/reboot_host/%s", c.sdkBaseURL(ip), ip))
+	if err != nil && isExpectedRebootDisconnect(err) {
+		return nil
+	}
+	return err
+}
+
+func isExpectedRebootDisconnect(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "eof") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "forcibly closed") ||
+		strings.Contains(lower, "broken pipe")
 }
 
 // HostImage 主机本地镜像（2375 /images/json）。
@@ -64,12 +82,17 @@ type HostImage struct {
 }
 
 // ListHostImages 主机本地镜像列表（2375 /images/json）。
+// 当调用方 ctx 自带 deadline（如建机/镜像页 10~30s）时使用 opsHC 避免被 hc 2.5s 硬截断。
 func (c *Client) ListHostImages(ctx context.Context, ip string) ([]HostImage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d/images/json", ip, c.port), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.hc.Do(req)
+	hc := c.hc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline && c.opsHC != nil {
+		hc = c.opsHC
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -103,10 +126,23 @@ func (c *Client) DeleteHostImage(ctx context.Context, ip, tag string) error {
 	return nil
 }
 
-// PullImage 拉取镜像到主机（81 dc_api/v1/pull_image?image_addr=）。
+// PullImage 拉取镜像到主机：2375 POST /images/create?fromImage=（LG.js
+// createImage:1822-1834 同款；super_sdk SDK_pull_image 同语义）。
 // 镜像拉取分钟级——专用无上限客户端，超时由调用方 ctx 控制。
 func (c *Client) PullImage(ctx context.Context, ip, imageAddr string) error {
-	u := fmt.Sprintf("%s/dc_api/v1/pull_image/%s?image_addr=%s", c.sdkBaseURL(ip), ip, url.QueryEscape(imageAddr))
+	return c.PullImageDirect(ctx, ip, imageAddr)
+}
+
+// PullImageDirect 经 2375 拉取镜像（POST /images/create?fromImage=...，stream
+// 响应读完即拉取完成；pullHC 无超时上限，分钟级耗时由调用方 ctx 控制）。
+// onProgress 可选：每收到带 progressDetail 的 stream 行回调 (current, total)，
+// nil 保持原有行为。
+func (c *Client) PullImageDirect(ctx context.Context, ip, imageAddr string, onProgress ...func(current, total int64)) error {
+	var progress func(current, total int64)
+	if len(onProgress) > 0 {
+		progress = onProgress[0]
+	}
+	u := fmt.Sprintf("http://%s:%d/images/create?fromImage=%s", ip, c.port, url.QueryEscape(imageAddr))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
 		return err
@@ -116,25 +152,34 @@ func (c *Client) PullImage(ctx context.Context, ip, imageAddr string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	var r struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("拉取镜像失败: http %d", resp.StatusCode)
 	}
-	_ = json.Unmarshal(body, &r)
-	if r.Code != 200 && r.Code != 0 {
-		if r.Message != "" {
-			return fmt.Errorf("%s", r.Message)
+	// 流式读取进度行：任一行带 error 字段即拉取失败（Docker stream 协议）
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var line dockerProgressLine
+		if err := dec.Decode(&line); err != nil {
+			if err == io.EOF {
+				return nil // 流结束 = 拉取完成
+			}
+			return err
 		}
-		return fmt.Errorf("拉取失败: code=%d", r.Code)
+		if line.Error != "" {
+			return fmt.Errorf("%s", line.Error)
+		}
+		if progress != nil && line.ProgressDetail != nil && line.ProgressDetail.Total > 0 {
+			progress(line.ProgressDetail.Current, line.ProgressDetail.Total)
+		}
 	}
-	return nil
 }
 
-// PruneImages 清理主机悬空镜像（81 dc_api/v1/prune_images）。
+// PruneImages 清理主机悬空镜像：2375 POST /images/prune?filters=...（对齐 www
+// LG.js deleteNotUsedImage:3132-3137 的 filters 参数写法 dangling:["0"]）。
 func (c *Client) PruneImages(ctx context.Context, ip string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("%s/dc_api/v1/prune_images/%s", c.sdkBaseURL(ip), ip), nil)
+	filter := url.QueryEscape(`{"dangling":["0"]}`)
+	u := fmt.Sprintf("http://%s:%d/images/prune?filters=%s", ip, c.port, filter)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
 		return err
 	}
@@ -144,16 +189,8 @@ func (c *Client) PruneImages(ctx context.Context, ip string) error {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	var r struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	_ = json.Unmarshal(body, &r)
-	if r.Code != 200 && r.Code != 0 {
-		if r.Message != "" {
-			return fmt.Errorf("%s", r.Message)
-		}
-		return fmt.Errorf("清理失败: code=%d", r.Code)
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("清理镜像失败: http %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
@@ -173,23 +210,18 @@ func (c *Client) callOpsAPI(ctx context.Context, u string) error {
 	if err != nil {
 		return err
 	}
-	var r struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Msg     string `json:"msg"`
+	if err := requireEnvelopeOK(body, "操作"); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(body, &r); err != nil {
-		return fmt.Errorf("http %d", resp.StatusCode)
-	}
-	if r.Code != 200 && r.Code != 0 {
-		msg := r.Message
-		if msg == "" {
-			msg = r.Msg
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("code=%d", r.Code)
-		}
-		return fmt.Errorf("%s", msg)
+	return nil
+}
+
+// requireEnvelopeOK 校验 81 端口 dc_api 响应信封（code 200/0 成功，msg/message
+// 双字段兼容）。判定统一走 util.ParseEnvelope；非 JSON 明确报错（第二批修复语义：
+// 设备返回非 JSON 不再假成功），opName 用于错误文案区分调用点。
+func requireEnvelopeOK(body []byte, opName string) error {
+	if _, err := util.ParseEnvelope(body, util.EnvelopeOpts{}); err != nil {
+		return fmt.Errorf("%s响应异常: %w", opName, err)
 	}
 	return nil
 }

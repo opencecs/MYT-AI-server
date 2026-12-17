@@ -1,16 +1,16 @@
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import { emitSlotStatus } from '../../../../utils/wailsEvent'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { getDeviceId } from '../../../../utils/deviceId'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
-import { ContainerRandomizeDeviceInfoOptions } from '../../../../../bindings/github.com/moyunteng/myt/models'
+import { emitSlotStatus } from '../../../../utils/net/wailsEvent'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/services/devicesvc/screenshotservicewrapper'
+import { ContainerRandomizeDeviceInfoOptions } from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/models'
 import type { AndroidInfo } from '../../../../types/index'
-import { getErrorMessage } from '../../../../utils/error'
-import { cast } from '../../../../utils/cast'
-import { useTaskQueue } from '../../../../hooks/taskQueue/useTaskQueue'
-import Select from '../../../../components/Select'
+import { getErrorMessage } from '../../../../utils/ui/error'
+import { cast } from '../../../../utils/screencast/cast'
+import { useTaskQueue, registerTaskAbort, unregisterTaskAbort } from '../../../../hooks/taskQueue/useTaskQueue'
+import Select from '../../../../components/ui/Select'
 import { inputCls } from './modelSwitchUtils'
 
 // ============== 容器流程：异步随机设备信息（MYTOS /modifydev?cmd=2）==============
@@ -51,12 +51,20 @@ export function ContainerSection({ androids, onSwitched, onClose }: { androids: 
       deviceIps: [...new Set(androids.map(a => getDeviceId(a, deployMode)))],
       total: androids.length,
     })
+    const ac = new AbortController()
+    registerTaskAbort(taskId, ac)
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     onClose?.() // 提交即关闭：进度在任务队列面板看（与其他批量弹窗一致）
 
     let completed = 0, failed = 0
+    const failedTargets: Array<{ deviceIp: string; machineName: string; slot?: number; error: string }> = []
+    const targetProgress: Record<string, { status: 'pending' | 'running' | 'done' | 'failed'; progress: number; stage?: string; error?: string }> = {}
     try {
-      for (const a of androids) {
+      for (const [idx, a] of androids.entries()) {
+        if (ac.signal.aborted) break
+        const devId = getDeviceId(a, deployMode)
+        targetProgress[String(idx)] = { status: 'running', progress: 15, stage: 'switching' }
+        updateTask(taskId, { targetProgress: { ...targetProgress } })
         const opts = new ContainerRandomizeDeviceInfoOptions({
           isAsync: isAsync,
           isSpecifiedModel: mode === 'specified',
@@ -67,36 +75,62 @@ export function ContainerSection({ androids, onSwitched, onClose }: { androids: 
           userIP,
         })
         try {
-          const res = await SdkApiService.ContainerRandomizeDeviceInfo(getDeviceId(a, deployMode), a.name, opts)
+          const res = await SdkApiService.ContainerRandomizeDeviceInfo(devId, a.name, opts)
           if (isAsync && res?.taskId) {
-            // 轮询异步任务，最多等 90 秒
+            // 轮询异步任务，最多等 90 秒（支持取消中断）
             let done = false
             for (let i = 0; i < 45; i++) {
+              if (ac.signal.aborted) break
               await new Promise(r => setTimeout(r, 2000))
-              const st: any = await SdkApiService.ContainerQueryRandomizeTask(getDeviceId(a, deployMode), a.name, res.taskId)
+              if (ac.signal.aborted) break
+              const st: any = await SdkApiService.ContainerQueryRandomizeTask(devId, a.name, res.taskId)
               const code = st?.code
               const reason = st?.reason
               if (code === 200) { done = true; break }
               if (code === 202 && reason === 'task timeout') { done = true; break }
               if (code !== 202) { throw new Error(`Query task failed: ${JSON.stringify(st)}`) }
             }
+            if (ac.signal.aborted) break
             if (!done) throw new Error('Async task timed out')
           }
-          ScreenshotService.InvalidateSlot(getDeviceId(a, deployMode), a.indexNum).catch(() => {})
-          emitSlotStatus(`${getDeviceId(a, deployMode)}_${a.indexNum}`, 'starting')
+          if (ac.signal.aborted) break
+          ScreenshotService.InvalidateSlot(devId, a.indexNum).catch(() => {})
+          emitSlotStatus(`${devId}_${a.indexNum}`, 'starting')
           onSwitched?.(a)
           completed++
+          targetProgress[String(idx)] = { status: 'done', progress: 100, stage: 'done' }
         } catch (err) {
-          console.error('Container model switch failed', getDeviceId(a, deployMode), a.name, err)
+          if (ac.signal.aborted) break
+          console.error('Container model switch failed', devId, a.name, err)
           failed++
+          const msg = getErrorMessage(err)
+          failedTargets.push({ deviceIp: devId, machineName: a.name, slot: a.indexNum, error: msg })
+          targetProgress[String(idx)] = { status: 'failed', progress: 0, stage: 'failed', error: msg }
         }
-        const pct = Math.round((completed + failed) / androids.length * 100)
-        updateTask(taskId, { progress: pct, completed, failed, status: 'running' })
+        if (completed + failed < androids.length) {
+          const pct = Math.min(99, Math.round((completed + failed) / androids.length * 100))
+          updateTask(taskId, { progress: pct, completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, status: 'running' })
+        }
       }
-      updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now() })
+      if (ac.signal.aborted) return
+      updateTask(taskId, {
+        status: failed === 0 ? 'completed' : 'failed',
+        progress: 100,
+        completed,
+        failed,
+        failedTargets: [...failedTargets],
+        targetProgress: { ...targetProgress },
+        ...(failed > 0 ? { error: failedTargets[0]?.error || '' } : {}),
+        endTime: Date.now(),
+      })
     } catch (err) {
+      if (ac.signal.aborted) return
       updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now() })
     } finally {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, endTime: Date.now() })
+      }
+      unregisterTaskAbort(taskId)
       setRunning(false)
     }
   }

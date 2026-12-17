@@ -1,9 +1,11 @@
+// VPC 分组面板状态 hook。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcGroup, VpcNode } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import { useConfirm } from '../../../hooks/useConfirm'
+import { showToast } from '../../../components/ui/Toast'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
 
 interface UseVpcGroupSectionParams {
   selectedIP: string
@@ -11,6 +13,7 @@ interface UseVpcGroupSectionParams {
   onRefresh: () => void
 }
 
+/** VPC 分组面板状态 hook：分组/节点数据加载与增删改操作。 */
 export function useVpcGroupSection({ selectedIP, groups, onRefresh }: UseVpcGroupSectionParams) {
   const { t } = useTranslation()
   const [editAliasId, setEditAliasId] = useState<number | null>(null)

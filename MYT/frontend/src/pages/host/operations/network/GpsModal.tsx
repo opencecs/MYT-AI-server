@@ -1,15 +1,17 @@
+// GPS 定位弹窗（经纬度注入）。
+
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { AndroidInfo, CountryCode } from '../../../../types/index'
-import { getErrorMessage } from '../../../../utils/error'
-import { showToast } from '../../../../components/Toast'
-import { cast } from '../../../../utils/cast'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { getDeviceId } from '../../../../utils/deviceId'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import { useDropdownEnter } from '../../../../hooks/useModalAnimation'
-import Select from '../../../../components/Select'
+import { getErrorMessage } from '../../../../utils/ui/error'
+import { showToast } from '../../../../components/ui/Toast'
+import { cast } from '../../../../utils/screencast/cast'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import Modal from '../../../../components/ui/Modal'
+import { useDropdownEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import Select from '../../../../components/ui/Select'
 
 interface Props {
   android: AndroidInfo
@@ -95,8 +97,6 @@ function CountrySelect({ value, onChange, options }: { value: string; onChange: 
 
 // GPS 定位设置（定位 IP + 国家/地区）
 function GpsModal({ android, onClose }: Props) {
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   const { t } = useTranslation()
   const { mode } = useDeployMode()
   const deviceId = getDeviceId(android, mode)
@@ -128,35 +128,35 @@ function GpsModal({ android, onClose }: Props) {
   }
 
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef} onClick={onClose}>
-      <div className="bg-white rounded-lg shadow-xl w-[420px] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-6 py-3 border-b border-gray-100 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-gray-800">{t('host:gps.title')}</h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
-        </div>
-        <div className="px-6 py-4 space-y-3">
-          <div>
-            <label className={labelCls}>{t('host:gps.locateIp')}</label>
-            <input type="text" value={locateIp} onChange={e => setLocateIp(e.target.value)} placeholder={t('host:gps.locateIpPlaceholder')} className={inputCls} />
-          </div>
-          <div className="flex gap-3">
-            <div className="flex-1">
-              <label className={labelCls}>{t('host:gps.countryRegion')}</label>
-              <CountrySelect value={country} onChange={setCountry} options={countries} />
-            </div>
-            <div className="flex-1">
-              <label className={labelCls}>{t('host:gps.language')}</label>
-              <Select value={language} onChange={setLanguage} options={[{ value: 'zh-CN', label: t('host:gps.langZh') }, { value: 'en-US', label: 'English' }]} />
-            </div>
-          </div>
-        </div>
-        <div className="flex justify-end gap-2 px-6 py-3 border-t border-gray-100">
+    <Modal
+      onClose={onClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[420px]"
+      bodyClass="px-6 py-4 space-y-3"
+      titleClass="text-base font-semibold text-gray-800"
+      title={t('host:gps.title')}
+      footer={
+        <>
           <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.cancel')}</button>
           <button onClick={handleApply} disabled={loading || !locateIp}
             className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50">{loading ? t('host:gps.setting') : t('host:gps.apply')}</button>
+        </>
+      }
+    >
+      <div>
+        <label className={labelCls}>{t('host:gps.locateIp')}</label>
+        <input type="text" value={locateIp} onChange={e => setLocateIp(e.target.value)} placeholder={t('host:gps.locateIpPlaceholder')} className={inputCls} />
+      </div>
+      <div className="flex gap-3">
+        <div className="flex-1">
+          <label className={labelCls}>{t('host:gps.countryRegion')}</label>
+          <CountrySelect value={country} onChange={setCountry} options={countries} />
+        </div>
+        <div className="flex-1">
+          <label className={labelCls}>{t('host:gps.language')}</label>
+          <Select value={language} onChange={setLanguage} options={[{ value: 'zh-CN', label: t('host:gps.langZh') }, { value: 'en-US', label: 'English' }]} />
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }
 

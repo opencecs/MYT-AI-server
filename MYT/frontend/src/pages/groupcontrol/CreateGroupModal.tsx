@@ -1,6 +1,8 @@
+// 新建设备分组弹窗（群控/侧栏共用）。
+
 import { useState, useRef} from 'react'
 import { useTranslation } from 'react-i18next'
-import { useModalEnter } from '../../hooks/useModalAnimation'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
 
 interface Props {
   visible: boolean

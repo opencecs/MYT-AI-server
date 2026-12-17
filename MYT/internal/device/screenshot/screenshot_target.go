@@ -29,3 +29,21 @@ type ContainerTarget struct {
 // TargetFetcher 自定义抓图函数：返回图片原始字节 + Content-Type。
 // ctx 由截图服务传入（单次抓取的生命周期），实现方需自行再加超时上限。
 type TargetFetcher func(ctx context.Context, target ContainerTarget) ([]byte, string, error)
+
+// OnlineFilter 设备在线过滤：State==0（在线）的设备才参与截图轮询（2026-11 简化，
+// 用户决策——以设备在线状态为准，删除条目级失败退避；离线设备不发请求）。
+type OnlineFilter func(t ContainerTarget) bool
+
+// FilterOnline 按 OnlineFilter 过滤目标集（nil filter = 不过滤）。
+func FilterOnline(targets []ContainerTarget, keep OnlineFilter) []ContainerTarget {
+	if keep == nil {
+		return targets
+	}
+	out := targets[:0]
+	for _, t := range targets {
+		if keep(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}

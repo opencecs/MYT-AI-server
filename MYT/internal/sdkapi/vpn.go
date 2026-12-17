@@ -3,6 +3,8 @@ package sdkapi
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // VPN 客户端管理（设备端 SDK API：/mytVpn/*）
@@ -12,6 +14,9 @@ type VpnStatus struct {
 	Installed bool `json:"installed"` // 是否已安装（二进制文件存在）
 	Running   bool `json:"running"`   // 是否运行中（进程存活）
 	Enabled   bool `json:"enabled"`   // 是否已启用（状态文件标记为1）
+	// 版本号：设备端以字符串返回（如 "4"），缺失/空串按 0（无版本号）
+	Current util.FlexInt `json:"current"` // 当前安装版本
+	Latest  util.FlexInt `json:"latest"`  // 设备端已知最新版本
 }
 
 // GetVpnStatus 查询 VPN 客户端状态（GET /mytVpn/status）

@@ -1,3 +1,5 @@
+
+// types（任务队列 hooks）：模块文件。
 /** 任务状态（queued 为后端任务队列的初始排队态） */
 export type TaskStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'canceled'
 
@@ -41,7 +43,14 @@ export type TaskType =
   | 'iscsiMount'        // 无盘挂载
   | 'iscsiUmount'      // 无盘卸载
   | 'teboxInstall'     // tebox SDK 安装（SSH + install-sdk.sh）
+  | 'teboxUninstall'   // tebox SDK 卸载（SSH 三步：crontab → 进程 → 安装目录）
+  | 'teboxClean'       // tebox 全量根除（删容器/镜像/数据目录 + 杀 QEMU + prune）
+  | 'teboxSdkUpgrade'  // tebox SDK 自更新（v4 主机 /self/upgrade + /info 轮询）
   | 'superSdkInstall'  // 超级 SDK 安装（v2 主机：镜像拉取 + myt_sdk 容器 + 81 回验）
+  | 'romZipPull'      // ROM 整包直拉（PC 中转下载+上传两段式）
+  | 'romFilePull'     // ROM 逐文件拉取（后端编排：触发设备下载 + 轮询进度）
+  | 'romUpload'       // ROM 本地上传（原组件级 goroutine 上传队列化）
+  | 'firmwareFlash'   // 固件刷写（解包 → SSH 推 FIT → kernel/upgrade，多台 5 并发）
 
 /** 任务类型 → i18n key */
 export const taskTypeLabel: Record<TaskType, string> = {
@@ -79,7 +88,14 @@ export const taskTypeLabel: Record<TaskType, string> = {
   iscsiMount: 'taskQueue.type.iscsiMount',
   iscsiUmount: 'taskQueue.type.iscsiUmount',
   teboxInstall: 'taskQueue.type.teboxInstall',
+  teboxUninstall: 'taskQueue.type.teboxUninstall',
+  teboxClean: 'taskQueue.type.teboxClean',
+  teboxSdkUpgrade: 'taskQueue.type.teboxSdkUpgrade',
   superSdkInstall: 'taskQueue.type.superSdkInstall',
+  romZipPull: 'taskQueue.type.romZipPull',
+  romFilePull: 'taskQueue.type.romFilePull',
+  romUpload: 'taskQueue.type.romUpload',
+  firmwareFlash: 'taskQueue.type.firmwareFlash',
   shake: 'taskQueue.type.shake',
   importAndroid: 'taskQueue.type.importAndroid',
   exportAndroid: 'taskQueue.type.exportAndroid',
@@ -96,7 +112,20 @@ export const taskStatusLabel: Record<TaskStatus, string> = {
   canceled: 'taskQueue.status.canceled',
 }
 
-/** 设备维度进度（镜像上传/文件上传） */
+/** 单个目标（云机实例 / 文件 / 节点）的实时进度 */
+export interface TargetProgress {
+  status?: 'pending' | 'running' | 'done' | 'failed' | 'canceled'
+  progress?: number // 0-100
+  stage?: string
+  fileName?: string
+  uploaded?: number
+  totalBytes?: number
+  speed?: number // MB/s
+  message?: string
+  error?: string
+}
+
+/** 设备维度进度（镜像上传/文件上传/单机长任务） */
 export interface DeviceProgress {
   total: number
   completed: number
@@ -112,6 +141,8 @@ export interface DeviceProgress {
   speed?: number
   /** 当前上传的文件名 */
   currentFile?: string
+  /** 当前子步骤文案（后端 file:upload-progress 的 message 字段，如 APK 安装的「正在安装」） */
+  currentMessage?: string
 }
 
 /** 复制云机日志条目 */
@@ -178,9 +209,35 @@ export interface TaskQueueItem {
   importStage?: string
   importMsg?: string
 
+  // 串行任务进度标记（后端 executor 写入 Details，flattenTask 平铺到顶层）：
+  // currentIndex = 正在执行/即将执行第几台（1-based）；intervalWaiting = 正在等待开机间隔；
+  // intervalRemaining = 间隔剩余秒数（等待期间每秒递减推送）
+  currentIndex?: number
+  intervalWaiting?: boolean
+  intervalRemaining?: number
+
   // 跨设备移动：阶段进度（preparing / exporting / transferring / cleanup）
   moveStage?: string
   moveMessage?: string
+
+  // 镜像下载阶段与未知大小时的已下载 MB
+  downloadStage?: string
+  downloadedMB?: number
+
+  // 导入/导出字节级进度与速率
+  importUploaded?: number
+  importTotal?: number
+  importSpeed?: number
+  exportDownloaded?: number
+  exportTotal?: number
+  exportSpeed?: number
+
+  // 通用阶段提示文案
+  stageMessage?: string
+
+  // 精确 per-target 状态（后端 runBatch 写入 targetStates，前端编排/事件写入 targetProgress）
+  targetStates?: Record<string, string>
+  targetProgress?: Record<string, TargetProgress>
 
   // 元数据（各类型不同）
   [key: string]: unknown

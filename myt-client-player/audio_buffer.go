@@ -56,6 +56,72 @@ func (ab *audioBuffer) Write(data []byte) {
 	ab.cond.Signal()
 }
 
+// audioLowLatencyCap 返回约 220ms 对应的 16-bit PCM 字节上限（按帧字节对齐）。
+// 防止网络抖动或系统短暂卡顿后音频在 256KB（~1.45s）环形缓冲中永久滞后画面。
+func audioLowLatencyCap(sampleRate, channels int) int {
+	if sampleRate <= 0 {
+		sampleRate = 44100
+	}
+	if channels <= 0 {
+		channels = 2
+	}
+	frameBytes := channels * 2 // 16-bit PCM
+	capBytes := (sampleRate * frameBytes * 220) / 1000
+	if capBytes < 16*1024 {
+		capBytes = 16 * 1024
+	}
+	if capBytes > audioBufMaxSize {
+		capBytes = audioBufMaxSize
+	}
+	return capBytes - (capBytes % frameBytes)
+}
+
+// WriteLowLatency 写入 PCM 并将环形缓冲积压控制在 maxQueued 以内（按 frameBytes 样本帧对齐丢弃最老数据，避免声道错位爆音）。
+func (ab *audioBuffer) WriteLowLatency(data []byte, maxQueued, frameBytes int) {
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+	if ab.closed || len(data) == 0 {
+		return
+	}
+	if frameBytes <= 0 {
+		frameBytes = 4
+	}
+	limit := len(ab.ring)
+	if maxQueued > 0 && maxQueued < limit {
+		limit = maxQueued
+	}
+	// 如果单包本身超过 limit，仅保留尾部最新数据
+	if len(data) >= limit {
+		trim := len(data) - limit
+		trim -= trim % frameBytes
+		data = data[trim:]
+		ab.head = 0
+		ab.tail = 0
+		ab.count = 0
+	} else if ab.count+len(data) > limit {
+		drop := ab.count + len(data) - limit
+		if rem := drop % frameBytes; rem != 0 {
+			drop += frameBytes - rem
+		}
+		if drop >= ab.count {
+			ab.head = 0
+			ab.tail = 0
+			ab.count = 0
+		} else {
+			ab.head = (ab.head + drop) & audioBufMask
+			ab.count -= drop
+		}
+	}
+
+	n := copy(ab.ring[ab.tail:], data)
+	if n < len(data) {
+		copy(ab.ring, data[n:])
+	}
+	ab.tail = (ab.tail + len(data)) & audioBufMask
+	ab.count += len(data)
+	ab.cond.Signal()
+}
+
 func (ab *audioBuffer) Read(out []byte) (int, error) {
 	ab.mu.Lock()
 	defer ab.mu.Unlock()

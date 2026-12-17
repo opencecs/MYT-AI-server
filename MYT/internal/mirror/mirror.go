@@ -1,3 +1,5 @@
+// Package mirror 镜像源管理：镜像列表拉取、缓存、下载/上传与特质版/模拟器
+// 类型判定（IsEmulatorMirror），供容器创建与 mytos 客户端分派使用。
 package mirror
 
 import (
@@ -27,6 +29,7 @@ type Service struct {
 	tokenGetter func() (string, error)
 }
 
+// NewService 创建镜像源服务。
 func NewService() *Service {
 	return &Service{
 		apiURL:   "http://api.moyunteng.com/api.php",
@@ -45,6 +48,7 @@ func (s *Service) SetTokenGetter(fn func() (string, error)) {
 
 var mirrorClient = &http.Client{Timeout: 15 * time.Second}
 
+// FetchMirrors 拉取镜像源列表（实时）。
 func (s *Service) FetchMirrors() ([]util.MirrorItem, error) {
 	// 优先 V1 接口（壳子同款，带 type/ttype/sort——创建表单分类需要）；
 	// 未登录或 V1 失败时降级 V2 匿名接口（字段少但可用）
@@ -206,6 +210,7 @@ func (s *Service) GetCachedV3Mirrors() []util.MirrorItem {
 	return filterV3Mirrors(s.cache)
 }
 
+// GetCachedMirrors 返回缓存镜像列表。
 func (s *Service) GetCachedMirrors() []util.MirrorItem {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -219,6 +224,7 @@ func (s *Service) SetCache(items []util.MirrorItem) {
 	s.cache = items
 }
 
+// StartAutoRefresh 启动周期刷新。
 func (s *Service) StartAutoRefresh() {
 	s.mu.Lock()
 	if s.running {
@@ -270,12 +276,14 @@ func (s *Service) StartAutoRefresh() {
 	})
 }
 
+// SetOnRefresh 注入刷新回调。
 func (s *Service) SetOnRefresh(fn func([]util.MirrorItem)) {
 	s.mu.Lock()
 	s.onRefresh = fn
 	s.mu.Unlock()
 }
 
+// StopAutoRefresh 停止周期刷新。
 func (s *Service) StopAutoRefresh() {
 	s.mu.Lock()
 

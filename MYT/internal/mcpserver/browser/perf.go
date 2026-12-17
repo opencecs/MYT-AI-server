@@ -180,8 +180,11 @@ func (h *Hub) stopTrace(ctx context.Context, filePath string) (any, error) {
 		return nil, fmt.Errorf("Tracing.end 失败: %w", err)
 	}
 	// 等待 tracingComplete（事件泵关闭 traceDone）
+	h.traceMu.Lock()
+	traceDone := h.traceDone
+	h.traceMu.Unlock()
 	select {
-	case <-h.traceDone:
+	case <-traceDone:
 	case <-time.After(30 * time.Second):
 		return nil, fmt.Errorf("等待 Tracing.tracingComplete 超时")
 	}

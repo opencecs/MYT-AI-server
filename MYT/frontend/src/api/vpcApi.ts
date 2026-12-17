@@ -1,4 +1,5 @@
-import * as VpcService from '../../bindings/github.com/moyunteng/myt/vpcservicewrapper'
+import * as VpcService from '../../bindings/github.com/moyunteng/myt/services/miscsvc/vpcservicewrapper'
+import { VpcProfile as BindingVpcProfile } from '../../bindings/github.com/moyunteng/myt/internal/sdkapi/models'
 import { VpcGroup, VpcNodeRule, DomainRouteEntry, DomainRoute, VpcProfile } from '../types/index'
 
 // --- VPC 分组 ---
@@ -31,7 +32,7 @@ export async function DeleteVpc(ip: string, vpcID: number): Promise<void> {
 
 /** 编辑VPC节点（PUT /mytVpc），保存后设备端自动重生成 xray 配置并同步云机 */
 export async function UpdateVpcConfig(ip: string, vpcID: number, remarks: string, profile: VpcProfile): Promise<void> {
-  await VpcService.UpdateVpcConfig(ip, vpcID, remarks, profile)
+  await VpcService.UpdateVpcConfig(ip, vpcID, remarks, BindingVpcProfile.createFrom(profile))
 }
 
 // --- VPC 容器规则 ---
@@ -181,5 +182,5 @@ function normalizeGroup(g: Record<string, unknown>): VpcGroup {
     try { g.vpcs = JSON.parse(g.vpcs as string) } catch { g.vpcs = { list: [] } }
   }
   if (!(g.vpcs as Record<string, unknown>)?.list) g.vpcs = { list: (g.vpcs as unknown[]) || [] }
-  return g as VpcGroup
+  return g as unknown as VpcGroup
 }

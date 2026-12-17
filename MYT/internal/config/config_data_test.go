@@ -11,16 +11,16 @@ func TestDeviceListCRUD(t *testing.T) {
 	m := tempManager(t)
 
 	devices := []DeviceCache{
-		{DeviceID: "dev1", IP: "10.10.0.1", DeviceType: "R1S", DeviceName: "r1s_v3", State: 0, Order: 1},
-		{DeviceID: "dev2", IP: "10.10.0.2", DeviceType: "Q1", DeviceName: "q1_v3", State: 1, Order: 0},
+		{DeviceID: "dev1", IP: "192.0.2.1", DeviceType: "R1S", DeviceName: "r1s_v3", State: 0, Order: 1},
+		{DeviceID: "dev2", IP: "192.0.2.2", DeviceType: "Q1", DeviceName: "q1_v3", State: 1, Order: 0},
 	}
 	m.SetDeviceList(devices)
 	got := m.GetDeviceList()
 	if len(got) != 2 {
 		t.Fatalf("GetDeviceList() len = %d, want 2", len(got))
 	}
-	if got[0].IP != "10.10.0.1" {
-		t.Errorf("got[0].IP = %q, want %q", got[0].IP, "10.10.0.1")
+	if got[0].IP != "192.0.2.1" {
+		t.Errorf("got[0].IP = %q, want %q", got[0].IP, "192.0.2.1")
 	}
 
 	var found *DeviceCache
@@ -33,8 +33,8 @@ func TestDeviceListCRUD(t *testing.T) {
 	if found == nil {
 		t.Fatal("device dev2 not found in list")
 	}
-	if found.IP != "10.10.0.2" {
-		t.Errorf("dev2 IP = %q, want %q", found.IP, "10.10.0.2")
+	if found.IP != "192.0.2.2" {
+		t.Errorf("dev2 IP = %q, want %q", found.IP, "192.0.2.2")
 	}
 }
 
@@ -42,7 +42,7 @@ func TestUpdateDeviceState(t *testing.T) {
 	m := tempManager(t)
 
 	m.SetDeviceList([]DeviceCache{
-		{DeviceID: "dev1", IP: "10.10.0.1", State: 0},
+		{DeviceID: "dev1", IP: "192.0.2.1", State: 0},
 	})
 
 	m.UpdateDeviceState("dev1", 1)
@@ -132,7 +132,7 @@ func TestConcurrentAccess(t *testing.T) {
 		wg.Add(2)
 		go func(i int) {
 			defer wg.Done()
-			m.SetDeviceList([]DeviceCache{{DeviceID: "dev", IP: "10.10.0.1", Order: i}})
+			m.SetDeviceList([]DeviceCache{{DeviceID: "dev", IP: "192.0.2.1", Order: i}})
 		}(i)
 		go func() {
 			defer wg.Done()

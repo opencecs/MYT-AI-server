@@ -9,30 +9,31 @@ import { Browser } from '@wailsio/runtime'
 import { agentC as c } from './agentTheme'
 import { useMytAgent } from './useMytAgent'
 import { useAuth } from '../../hooks/useAuth'
-import AgentMessage from './AgentMessage'
-import AgentInput from './AgentInput'
-import DeviceToolsModal from './DeviceToolsModal'
-import ScreenCastPanel from './ScreenCastPanel'
-import SearchPanel from './SearchPanel'
-import SkillsPage from './SkillsPage'
-import TasksPage from './TasksPage'
-import PlatformConfigPage from './PlatformConfigPage'
-import TaskQueuePage from './TaskQueuePage'
-import { AgentDialogProvider, useAgentDialog } from './useAgentDialog'
-import { useTTS, useASR } from './useVoice'
-import { parseUserFileAttachments, FileCard, transformAttachments, createMdComponents, buildFileHref } from './agentFileRender'
+import AgentMessage from './chat/AgentMessage'
+import AgentInput from './chat/AgentInput'
+import DeviceToolsModal from './tasks/DeviceToolsModal'
+import ScreenCastPanel from './screencast/ScreenCastPanel'
+import SearchPanel from './history/SearchPanel'
+import SkillsPage from './skills/SkillsPage'
+import TasksPage from './tasks/TasksPage'
+import PlatformConfigPage from './platform/PlatformConfigPage'
+import TaskQueuePage from './tasks/TaskQueuePage'
+import { AgentDialogProvider, useAgentDialog } from './chat/useAgentDialog'
+import { useTTS, useASR } from './chat/useVoice'
+import { parseUserFileAttachments, FileCard, transformAttachments, createMdComponents, buildFileHref } from './chat/agentFileRender'
 import type { HistoryRecord } from './agentTypes'
 import { VIEWS, stateMeta } from './agentPageConstants'
 import type { View } from './agentPageConstants'
 import { useAgentPageEffects } from './agentPageEffects'
-import { ApprovalDialog, FormDialog, NotificationToasts, SubAgentPanel } from './AgentEventDialogs'
+import { ApprovalDialog, FormDialog, NotificationToasts, SubAgentPanel } from './chat/AgentEventDialogs'
 
+/** 智能体页主体：连接管理 + 对话流 + skills/tasks/platforms/monitor 子视图切换。 */
 function AgentPageInner() {
   const { t } = useTranslation()
   const { loggedIn } = useAuth()
   const agent = useMytAgent()
   const { messages, connState, sending, contextInfo, hasMoreHistory, connInfo, screencastItems, setScreencastItems, connect, reconnect, sendMessage, cancel, resetSession, recall, loadMoreHistory, refreshContext, clearHistory, searchHistory, client,
-    approvals, formRequest, subAgents, notifications, loadedSkills, respondApproval, respondForm, dismissNotification,
+    approvals, formRequest, subAgents, notifications, respondApproval, respondForm, dismissNotification,
   } = agent
   const { confirm, alert: alertFn } = useAgentDialog()
   const [view, setView] = useState<View>('chat')
@@ -310,6 +311,7 @@ function AgentPageInner() {
   )
 }
 
+/** 上下文信息行（label 左对齐、value 右对齐的单行展示）。 */
 function CtxRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between">
@@ -319,6 +321,7 @@ function CtxRow({ label, value }: { label: string; value: string }) {
   )
 }
 
+/** 智能体页入口：包一层事件对话框 Provider（审批/表单弹窗上下文）。 */
 function AgentPage() {
   return (
     <AgentDialogProvider>

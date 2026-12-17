@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { VpcGroup, VpcNodeRule } from '../../../types/index'
-import { useDomainOverview, DomainOverviewState } from '../domain/useDomainOverview'
-import { useRouteOverview, RouteOverviewState } from '../domain/useRouteOverview'
+import { useDomainOverview, DomainOverviewState } from '../domain/hooks/useDomainOverview'
+import { useRouteOverview, RouteOverviewState } from '../domain/hooks/useRouteOverview'
 
 /**
  * 域名/中转总览数据提升层：把 useDomainOverview / useRouteOverview 挂到
@@ -23,6 +23,7 @@ export interface UseDomainRouteOverviewsResult {
   refreshRoute: () => void
 }
 
+/** 域名/路由两视图共享的概览数据 hook：规则计数与容器聚合。 */
 export function useDomainRouteOverviews(
   selectedIP: string,
   groups: VpcGroup[],

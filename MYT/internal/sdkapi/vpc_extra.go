@@ -124,25 +124,73 @@ func (c *Client) EnableVpcRule(ruleID int, enable bool) error {
 	return c.parseMutationResponse(body)
 }
 
-// VpcProfile VPC 节点配置（对应设备端 ProfileItem，PUT /mytVpc 的 profile 字段）。
-// 仅编辑弹窗会用到的字段参与序列化；其余字段按需补充。修改后设备端自动重生成 xray 配置并同步云机。
+// VpcProfile VPC 节点配置（完整对齐设备端 pkg/proxylink/model.ProfileItem，PUT /mytVpc 的 profile 字段）。
+// 全字段透传以避免编辑任意节点（SOCKS/HTTP/Reality/gRPC/WireGuard/Hysteria2/SSTP/中转等）时截断扩展字段导致断网。
 type VpcProfile struct {
-	ConfigType  int    `json:"configType,omitempty"`
-	Remarks     string `json:"remarks,omitempty"`
-	Server      string `json:"server,omitempty"`
-	ServerPort  string `json:"serverPort,omitempty"`
-	Password    string `json:"password,omitempty"`
-	Method      string `json:"method,omitempty"`
-	Flow        string `json:"flow,omitempty"`
-	Network     string `json:"network,omitempty"`
-	HeaderType  string `json:"headerType,omitempty"`
-	Host        string `json:"host,omitempty"`
-	Path        string `json:"path,omitempty"`
-	Security    string `json:"security,omitempty"`
-	SNI         string `json:"sni,omitempty"`
-	ALPN        string `json:"alpn,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Insecure    *bool  `json:"insecure,omitempty"`
+	// 注意：ConfigType 不加 omitempty，避免 VMESS(0) 被省略
+	ConfigType     int    `json:"configType"`
+	SubscriptionID string `json:"subscriptionId,omitempty"`
+	Remarks        string `json:"remarks,omitempty"`
+	Server         string `json:"server,omitempty"`
+	ServerPort     string `json:"serverPort,omitempty"`
+
+	// 认证信息
+	Password string `json:"password,omitempty"`
+	Method   string `json:"method,omitempty"`
+	Flow     string `json:"flow,omitempty"`
+	Username string `json:"username,omitempty"`
+	AlterId  int    `json:"alterId,omitempty"`
+
+	// 传输层配置
+	Network      string `json:"network,omitempty"`
+	HeaderType   string `json:"headerType,omitempty"`
+	Host         string `json:"host,omitempty"`
+	Path         string `json:"path,omitempty"`
+	Seed         string `json:"seed,omitempty"`
+	QuicSecurity string `json:"quicSecurity,omitempty"`
+	QuicKey      string `json:"quicKey,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	ServiceName  string `json:"serviceName,omitempty"`
+	Authority    string `json:"authority,omitempty"`
+	XhttpMode    string `json:"xhttpMode,omitempty"`
+	XhttpExtra   string `json:"xhttpExtra,omitempty"`
+
+	// TLS 配置
+	Security      string `json:"security,omitempty"`
+	SNI           string `json:"sni,omitempty"`
+	ALPN          string `json:"alpn,omitempty"`
+	Fingerprint   string `json:"fingerprint,omitempty"`
+	Insecure      *bool  `json:"insecure,omitempty"`
+	Mldsa65Verify string `json:"mldsa65Verify,omitempty"`
+
+	// Reality 配置
+	PublicKey string `json:"publicKey,omitempty"`
+	ShortID   string `json:"shortId,omitempty"`
+	SpiderX   string `json:"spiderX,omitempty"`
+
+	// WireGuard 配置
+	SecretKey    string `json:"secretKey,omitempty"`
+	PreSharedKey string `json:"preSharedKey,omitempty"`
+	LocalAddress string `json:"localAddress,omitempty"`
+	Reserved     string `json:"reserved,omitempty"`
+	MTU          int    `json:"mtu,omitempty"`
+
+	// Hysteria2 配置
+	ObfsPassword        string `json:"obfsPassword,omitempty"`
+	PortHopping         string `json:"portHopping,omitempty"`
+	PortHoppingInterval string `json:"portHoppingInterval,omitempty"`
+	PinSHA256           string `json:"pinSHA256,omitempty"`
+	BandwidthDown       string `json:"bandwidthDown,omitempty"`
+	BandwidthUp         string `json:"bandwidthUp,omitempty"`
+
+	// Socks 配置
+	RemoteDNS bool `json:"remoteDNS,omitempty"`
+
+	// 链式代理配置
+	ViaVpcID int `json:"viaVpcId,omitempty"`
+
+	// SSTP 配置
+	CACert string `json:"caCert,omitempty"`
 }
 
 // UpdateVpcConfig 更新VPC配置（编辑节点）。remarks 为空则不下发该字段；

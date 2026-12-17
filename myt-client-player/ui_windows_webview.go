@@ -22,36 +22,38 @@ func (ui *WindowsUI) runWebViewMode(app *App) {
 		procShowWindow.Call(uintptr(ui.hParent), SW_SHOW)
 	}
 
-	// 侧边栏：保留原有 WebView2 侧边栏（含底部控制按钮）
+	// 侧边栏：优先使用原生 Win32/GDI+ 侧边栏（摘除第 2 个 WebView2，仅视频区保留 1 个），
+	// gdiplus.dll 不可用时再回退 WebView2 侧边栏。
 	if !app.NoSidebar {
-		ui.chromium = edge.NewChromium()
-		ui.chromium.DataPath = filepath.Join(os.TempDir(), "lgplayer_legacy_wv2")
-		ui.chromium.MessageCallback = func(raw string) {
-			logf("[sidebar] MessageCallback: %s\n", raw)
-			app.dispatchMessage(raw, ui)
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logf("[ui] sidebar WebView2 init failed (recovered): %v", r)
-					ui.chromium = nil
+		if ns := NewNativeSidebar(ui); ns != nil {
+			ui.nativeSide = ns
+			ui.sidebarInited = true
+		} else {
+			ui.chromium = edge.NewChromium()
+			ui.chromium.DataPath = filepath.Join(os.TempDir(), "lgplayer_legacy_wv2")
+			ui.chromium.MessageCallback = func(raw string) {
+				logf("[sidebar] MessageCallback: %s\n", raw)
+				app.dispatchMessage(raw, ui)
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						logf("[ui] sidebar WebView2 init failed (recovered): %v", r)
+						ui.chromium = nil
+					}
+				}()
+				if ui.chromium.Embed(uintptr(ui.hSidePanel)) {
+					setAllowExternalDrop(ui.chromium, false)
+					ui.chromium.Resize()
+					ui.chromium.Show()
+					html := composeSidePanelHTML()
+					if list := ctrlListJSON(app.CtrlItems); list != "[]" {
+						html = strings.Replace(html, "ctrlList:[]", "ctrlList:"+list, 1)
+					}
+					ui.chromium.NavigateToString(html)
 				}
 			}()
-			if ui.chromium.Embed(uintptr(ui.hSidePanel)) {
-				// 文件拖放穿透给宿主窗口（WM_DROPFILES）：dropzone 拖拽与视频区拖拽
-				// 同路径走 Win32 文件名 + 流式上传，无 base64 大小限制。
-				// 需 WebView2 Runtime ≥100.0.1185.39；旧运行时 no-op（JS drop 兜底）。
-				// 实现见 webview_dropext.go（依赖官方包无此方法，自带 QueryInterface）
-				setAllowExternalDrop(ui.chromium, false)
-				ui.chromium.Resize()
-				ui.chromium.Show()
-				html := composeSidePanelHTML()
-				if list := ctrlListJSON(app.CtrlItems); list != "[]" {
-					html = strings.Replace(html, "ctrlList:[]", "ctrlList:"+list, 1)
-				}
-				ui.chromium.NavigateToString(html)
-			}
-		}()
+		}
 	}
 
 	// 公网矩阵投屏：在 webChromium 之前创建 MatrixManager（回调需引用它）
@@ -64,9 +66,9 @@ func (ui *WindowsUI) runWebViewMode(app *App) {
 		app.MatrixMgr = NewMatrixManager(app.MatrixListenPort, app.MatrixPrimary, app.MatrixTargets, inject)
 	}
 
-	// SDL 区域：用 WebView2 加载 player URL（替代 D3D11/GDI 渲染）
+	// SDL 区域：用 WebView2 加载 player URL（替代 D3D11/GDI 渲染），统一 DataPath 复用进程池
 	ui.webChromium = edge.NewChromium()
-	ui.webChromium.DataPath = filepath.Join(os.TempDir(), "lgplayer_legacy_webview")
+	ui.webChromium.DataPath = filepath.Join(os.TempDir(), "lgplayer_legacy_wv2")
 	// 页面消息回调：旋转探查 + 矩阵事件（mx）+ fanout 探针（fanout）
 	ui.webChromium.MessageCallback = func(raw string) {
 		if strings.Contains(raw, "__rotate_probe") {
@@ -113,6 +115,8 @@ func (ui *WindowsUI) runWebViewMode(app *App) {
 			}
 		}()
 		if ui.webChromium.Embed(uintptr(ui.hSdlArea)) {
+			// 关闭 WebView2 外部拖放接管，让拖拽穿透到宿主窗口走 WM_DROPFILES（与侧边栏同口径）
+			setAllowExternalDrop(ui.webChromium, false)
 			ui.webChromium.Resize()
 			ui.webChromium.Show()
 			// 页面加载前 WebView2 默认白底会先闪一下白才显示远端(深色)加载动画。

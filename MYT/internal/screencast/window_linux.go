@@ -31,6 +31,7 @@ var (
 	playerInitOnce sync.Once
 )
 
+// NewProjectionWindow 创建投屏播放窗口。
 func NewProjectionWindow(cfg ProjectionConfig) (*ProjectionWindow, error) {
 	findPlayer()
 	if !playerFound {
@@ -185,6 +186,7 @@ func (w *ProjectionWindow) ControlPort() int {
 	return w.controlPort
 }
 
+// Stop 关闭投屏窗口。
 func (w *ProjectionWindow) Stop() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -203,6 +205,7 @@ func (w *ProjectionWindow) UpdateTitle(title string) {
 	log.Printf("[screencast] Linux UpdateTitle: %q（运行时改名需播放器侧支持，下次启动生效）", title)
 }
 
+// SetOnExit 注入窗口关闭回调。
 func (w *ProjectionWindow) SetOnExit(fn func(exitCode int, failed bool, cfg *ProjectionConfig)) {
 	w.mu.Lock()
 	w.onExit = fn

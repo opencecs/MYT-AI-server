@@ -5,6 +5,7 @@ package application
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/url"
 	"strconv"
@@ -71,7 +72,11 @@ type windowsWebviewWindow struct {
 	contentProtectionApplied bool
 
 	focusingChromium bool
-	onceDo           sync.Once
+	// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。
+	// lastRenderFailure 记录上一次渲染进程失败的时间，用于防止重载风暴
+	//（同一失败触发多次事件 / 短时间连环失败时，10 秒内只恢复一次）。
+	lastRenderFailure time.Time
+	onceDo            sync.Once
 
 	// Window move debouncer
 	moveDebouncer func(func())
@@ -867,6 +872,57 @@ func (w *windowsWebviewWindow) destroy() {
 
 func (w *windowsWebviewWindow) reload() {
 	w.execJS("window.location.reload();")
+}
+
+// processFailed 是 edge.Chromium.ProcessFailedCallback 的接线（主线程回调）。
+// PATCH(moyunteng): 上游只声明了回调字段未接线；此处仅处理渲染进程类失败并
+// 触发延迟重载，其余失败类型只记日志。见 recoverFromRenderProcessFailure。
+func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
+	kind, err := args.GetProcessFailedKind()
+	if err != nil {
+		log.Printf("[WebView2] ProcessFailed: failed to get failure kind: %v", err)
+		return
+	}
+	log.Printf("[WebView2] ProcessFailed: kind=%d", uint32(kind))
+
+	// 只处理渲染进程类失败（主 frame / frame-only / 无响应）；浏览器进程
+	// 退出（BROWSER_PROCESS_EXITED）时 WebView 进入 Closed 状态，控制器已
+	// 失效，Reload 无法恢复，必须重建 WebView（超出本补丁范围，不做）。
+	switch kind {
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+		edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+		edge.COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED:
+		w.recoverFromRenderProcessFailure(kind)
+	default:
+		// 其余类型（browser/utility/GPU/PPAPI 等）仅记录，维持上游行为。
+	}
+}
+
+// recoverFromRenderProcessFailure 在渲染进程失败后延迟重载页面。
+// 防御：限制窗口已销毁、控制器未就绪两类直接返回；延迟 500ms 给系统重建渲
+// 染进程；同 10 秒窗口内只允许一次重载，避免重载风暴。回调本身在主线程触发
+// （COM 事件），重载沿用的也是主线程路径。
+func (w *windowsWebviewWindow) recoverFromRenderProcessFailure(kind edge.COREWEBVIEW2_PROCESS_FAILED_KIND) {
+	if w.parent.isDestroyed() || w.chromium == nil || !w.chromium.IsReady() {
+		return
+	}
+	// 防重载风暴：10 秒内的重复失败事件只处理一次。
+	if !w.lastRenderFailure.IsZero() && time.Since(w.lastRenderFailure) < 10*time.Second {
+		return
+	}
+	w.lastRenderFailure = time.Now()
+
+	log.Printf("[WebView2] render process failure (kind=%d), reloading in 500ms", uint32(kind))
+	time.AfterFunc(500*time.Millisecond, func() {
+		// 延迟回调运行在 timer goroutine，必须切回 Windows UI/STA 主线程再调 ICoreWebView2.Reload COM 方法
+		InvokeAsync(func() {
+			if w.parent.isDestroyed() || w.chromium == nil || !w.chromium.IsReady() {
+				return
+			}
+			log.Printf("[WebView2] reloading after render process failure (kind=%d)", uint32(kind))
+			w.chromium.Reload()
+		})
+	})
 }
 
 func (w *windowsWebviewWindow) forceReload() {
@@ -2426,6 +2482,12 @@ func (w *windowsWebviewWindow) setupChromium() {
 	chromium.NavigationStartingCallback = w.navigationStarting
 	chromium.NavigationCompletedCallback = w.navigationCompleted
 	chromium.AcceleratorKeyCallback = w.processKeyBinding
+	// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。
+	// 上游 alpha2.122 定义了 edge.Chromium.ProcessFailedCallback 并已注册
+	// AddProcessFailed 监听，但从未在窗口层接线；最小化期间渲染进程被系统回
+	// 收/崩溃后 WebView2 自动新建渲染进程并显示错误页，宿主无任何恢复逻辑，
+	// 用户看到白屏。此处接线 + 恢复逻辑见 recoverFromRenderProcessFailure。
+	chromium.ProcessFailedCallback = w.processFailed
 
 	chromium.Embed(w.hwnd)
 

@@ -12,14 +12,15 @@ import (
 //   - 音频：TCP 全局端口（默认 9904），TEBOX-AUDIO/1 握手
 //   - 控制：TCP+UDP 全局端口（默认 9905），UDP 无握手，事件自带 id/seq
 //
-// 关键语义（见 v4host/backend.go 的实测依据）：实例的 cast_port/control_port 是
-// **宿主机 loopback 内部端口**，外部播放器不能直连；一律连后端所属的全局端口并在
-// 握手行里带实例 id，由服务端按 id 路由。
+// 关键语义：实例的 cast_port/control_port 是**宿主机 loopback 内部端口**，外部
+// 播放器不能直连；一律连 host 侧映射端口（云机实例 host_ports 下发，非云机固定
+// 9901/9905）并在握手行里带实例 id，由服务端按 id 路由。
 //
 // 本文件只负责拼装 go_legacy 的 tebox 启动参数并复用现有进程管理拉起，
 // 不触碰 RTSP/矩阵路径的任何逻辑。
 
-// tebox 协议默认端口（默认后端；其他后端按 gRPC 端口偏移，见 v4host.CastPortsForBackend）
+// tebox 协议默认端口（非云机实例的固定连接端口；云机实例用 host_ports，
+// 见 v4host.CastPortsByInstance）
 const (
 	TeboxDefaultCastPort  = 9901
 	TeboxDefaultCtrlPort  = 9905
@@ -46,11 +47,23 @@ type TeboxCastRequest struct {
 	Host       string
 	Backend    string
 	InstanceID string
-	// 三个端口由调用方按后端推导（v4host.CastPortsForBackend）；0 = 用默认值
+	// 三个端口由调用方按实例 host_ports 解析（v4hostsvc.InstanceCastPorts，非云机
+	// 回落默认值）；0 = 用默认值
 	CastPort  int
 	CtrlPort  int
 	AudioPort int
 	Title     string
+	// WinW/WinH 窗口初始尺寸（可选透传，0 = 播放器用默认 464x780 + tebox 一次性
+	// fit 按流比例自适应）。tebox 请求里没有分辨率字段：v4host Instance/info 均无
+	// 实例分辨率元数据（实测契约 720x1600 仅见于截图路径注释），调用方有可靠来源
+	// （如前端/上层透传）时可填，按「视频区宽 412 + sideW 52 / 高 = 412×(H/W) +
+	// navH 48 + chrome 28」折算后传入，播放器侧窗口一开即接近目标比例。
+	WinW int
+	WinH int
+	// WinX/WinY 窗口初始位置（可选透传）：哨兵 WinPosUnset = 未设（播放器居中），
+	// 与 ProjectionConfig.WindowLayout 同语义。0 是合法位置，必须用哨兵判断。
+	WinX int
+	WinY int
 }
 
 // TeboxRef tebox 投屏的 SlotRef（key = "tebox:<host>/<backend>/<id>_0"）。
@@ -81,7 +94,11 @@ func (s *Service) StartTeboxCast(req TeboxCastRequest) error {
 	}
 
 	cfg := ProjectionConfig{
-		Title: title,
+		SessionKind: SessionKindTebox,
+		Title:       title,
+		// tebox 是 QEMU 模拟器实例（无镜像概念，无「特质版真机镜像」问题），
+		// darwin/windows 均按全局硬解开关走 GPU 硬解（用户已确认 darwin 也要硬解）。
+		GpuAccel: s.configMgr.GetGpuAccel(),
 		TeboxParams: TeboxParams{
 			CastMode:      "tebox",
 			CastHost:      req.Host,
@@ -90,6 +107,21 @@ func (s *Service) StartTeboxCast(req TeboxCastRequest) error {
 			CastCtrlPort:  ctrlPort,
 			CastAudioPort: req.AudioPort,
 		},
+	}
+	// 窗口初始尺寸：调用方透传（可选）。分辨率不在 tebox 协议握手行、v4host 也无
+	// 实例分辨率元数据，主程序不猜测硬编码；0 时播放器走默认尺寸 + tebox 一次性
+	// fit 按流比例自适应（darwin/windows 一致）。
+	if req.WinW > 0 && req.WinH > 0 {
+		cfg.WinW = req.WinW
+		cfg.WinH = req.WinH
+	}
+	// 窗口位置：哨兵语义透传（WinPosUnset = 居中；0 是合法位置必须保留）。
+	// 零值 TeboxCastRequest 的 WinX/WinY=0 会被误传成 -winx 0 -winy 0（左上角），
+	// 调用方未显式设置时归一化为哨兵（WinPosUnset），与 window_*_args.go 的
+	// `WinX != WinPosUnset` 透传条件对齐。
+	cfg.WinX, cfg.WinY = req.WinX, req.WinY
+	if req.WinX == 0 && req.WinY == 0 {
+		cfg.WinX, cfg.WinY = WinPosUnset, WinPosUnset
 	}
 	ref := TeboxRef(req.Host, req.Backend, req.InstanceID)
 	// StartProjectionWithConfig 内部已做「key 已存在则跳过」的去重（并记日志）

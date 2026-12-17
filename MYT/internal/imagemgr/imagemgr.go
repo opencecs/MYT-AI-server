@@ -6,27 +6,30 @@ package imagemgr
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 // SavedImage 表示一个已保存到本地的镜像（也用于伴生 .meta.json 文件的序列化）
 type SavedImage struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	TType2   string `json:"ttype2"`
-	OsVer    string `json:"os_ver"`
-	SysVer   string `json:"sys_ver"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	TType2    string `json:"ttype2"`
+	OsVer     string `json:"os_ver"`
+	SysVer    string `json:"sys_ver"`
 	SysVerDes string `json:"sys_ver_des"`
-	UDesc    string `json:"udesc"`
-	SavedAt  string `json:"saved_at"`
+	UDesc     string `json:"udesc"`
+	SavedAt   string `json:"saved_at"`
 }
 
 // Service 管理本地镜像，以文件系统为真实来源
 type Service struct {
+	mu        sync.RWMutex
 	imagesDir string
 }
 
@@ -37,9 +40,25 @@ func NewService(rootDir string) *Service {
 	}
 }
 
-// ImagesDir 返回镜像文件存储目录
+// ImagesDir 返回镜像文件存储目录（动态读：每次调用取当前值，无路径缓存问题）
 func (s *Service) ImagesDir() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.imagesDir
+}
+
+// SetImagesDir 切换镜像存储目录。MkdirAll 成功后才更新内存值。
+// 并发语义：下载 goroutine 在启动时已快照 imagesDir（见 image_service.go DownloadMirror），
+// 切换时不中断活跃下载——旧任务继续写旧路径直到完成/取消，新任务走新路径。
+// 注：不迁移旧镜像文件（方案 A），列表/清理只作用于当前目录。
+func (s *Service) SetImagesDir(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建镜像存储目录 %q 失败: %w", dir, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.imagesDir = dir
+	return nil
 }
 
 // Load 确保镜像目录存在

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // playerKind 区分投屏播放器类型
@@ -43,13 +44,15 @@ func SetDataDir(dir string) { dataDir = dir }
 
 // ProjectionWindow 投屏窗口（macOS 平台，调用 go_legacy 或 player 进程）
 type ProjectionWindow struct {
-	config ProjectionConfig
-	onExit func(exitCode int, failed bool, cfg *ProjectionConfig)
-	cmd    *exec.Cmd
-	done   chan struct{}
-	mu     sync.Mutex
+	config    ProjectionConfig
+	onExit    func(exitCode int, failed bool, cfg *ProjectionConfig)
+	cmd       *exec.Cmd
+	startedAt time.Time // Start 成功时刻，用于区分「秒退异常」与「用户正常关窗」
+	exitOnce  sync.Once // 退出通知幂等：Stop 乐观通知 + cmd.Wait 异步通知只发一次
+	mu        sync.Mutex
 }
 
+// NewProjectionWindow 创建投屏播放窗口。
 func NewProjectionWindow(cfg ProjectionConfig) (*ProjectionWindow, error) {
 	findPlayer()
 	if playerInfo == playerNone {
@@ -58,7 +61,6 @@ func NewProjectionWindow(cfg ProjectionConfig) (*ProjectionWindow, error) {
 
 	w := &ProjectionWindow{
 		config: cfg,
-		done:   make(chan struct{}),
 	}
 	go w.run()
 	return w, nil
@@ -66,7 +68,7 @@ func NewProjectionWindow(cfg ProjectionConfig) (*ProjectionWindow, error) {
 
 func (w *ProjectionWindow) run() {
 	if playerInfo == playerNone {
-		w.notifyExit(true)
+		w.notifyExit(-1, true)
 		return
 	}
 
@@ -93,84 +95,26 @@ func (w *ProjectionWindow) run() {
 
 	if err := w.cmd.Start(); err != nil {
 		log.Printf("[screencast] 播放器启动失败: %v", err)
-		w.notifyExit(true)
+		w.notifyExit(-1, true)
 		return
 	}
+	w.mu.Lock()
+	w.startedAt = time.Now()
+	w.mu.Unlock()
 
 	go func() {
-		w.cmd.Wait()
-		log.Printf("[screencast] 播放器已退出")
-		w.notifyExit(true)
+		err := w.cmd.Wait()
+		elapsed := time.Since(w.startedAt)
+		exitCode := -1
+		if w.cmd.ProcessState != nil {
+			exitCode = w.cmd.ProcessState.ExitCode()
+		}
+		// 秒退 + 非主动换屏（ExitCodeRotate=42）才算异常，避免用户手动关窗被误判触发自动重启
+		failed := elapsed < 5*time.Second && exitCode != ExitCodeRotate
+		log.Printf("[screencast] 播放器退出: elapsed=%v exitCode=%d err=%v failed=%v",
+			elapsed.Round(time.Millisecond), exitCode, err, failed)
+		w.notifyExit(exitCode, failed)
 	}()
-}
-
-// buildGoLegacyArgs 构建 go_legacy 的命令行参数
-func (w *ProjectionWindow) buildGoLegacyArgs() []string {
-	args := []string{
-		"-ip", w.config.DeviceIP,
-		"-vport", fmt.Sprintf("%d", w.config.VideoPort),
-		"-cport", fmt.Sprintf("%d", w.config.ControlPort),
-		"-rtsp_tcp",
-		"-playarg", "imagelevel#1#platform#1#heartbeat#5",
-	}
-	// 容器安装上下文：侧边栏上传 APK 安装走 SDK /android/exec（与客户端 UploadToCloud 同路径）
-	if w.config.ContainerName != "" {
-		args = append(args, "-container", w.config.ContainerName)
-	}
-	if w.config.SdkHost != "" {
-		args = append(args, "-sdkhost", w.config.SdkHost)
-	}
-	if w.config.SdkPassword != "" {
-		args = append(args, "-sdkpwd", w.config.SdkPassword)
-	}
-	// V2 部署模式：主机无 8000 SDK，安装命令改走 81 /and_api/v1/shell（播放器 sdkExec 分支）
-	if w.config.V2Mode {
-		args = append(args, "-v2mode")
-	}
-	if w.config.ApiPort > 0 {
-		args = append(args, "-apiport", fmt.Sprintf("%d", w.config.ApiPort))
-	}
-	if w.config.Title != "" {
-		args = append(args, "-title", w.config.Title)
-	}
-	if w.config.CtrlList != "" {
-		args = append(args, "-list", w.config.CtrlList)
-	}
-	if w.config.AllCtrlList != "" {
-		args = append(args, "-alllist", w.config.AllCtrlList)
-	}
-	if w.config.SelfAddr != "" {
-		args = append(args, "-self", w.config.SelfAddr)
-	}
-	if w.config.Controlled {
-		args = append(args, "-controlled")
-	}
-	if w.config.PrimaryAddr != "" {
-		args = append(args, "-primary", w.config.PrimaryAddr)
-	}
-	if w.config.Scale > 0 {
-		args = append(args, "-scale", fmt.Sprintf("%.2f", w.config.Scale))
-	}
-	if w.config.Landscape {
-		args = append(args, "-landscape")
-	}
-	return args
-}
-
-// buildLegacyArgs 构建 player 的命令行参数
-func (w *ProjectionWindow) buildLegacyArgs() []string {
-	args := []string{
-		"-ip", w.config.DeviceIP,
-		"-vport", fmt.Sprintf("%d", w.config.VideoPort),
-		"-cport", fmt.Sprintf("%d", w.config.ControlPort),
-	}
-	if w.config.ApiPort > 0 {
-		args = append(args, "-apiport", fmt.Sprintf("%d", w.config.ApiPort))
-	}
-	if w.config.Title != "" {
-		args = append(args, "-term", w.config.Title)
-	}
-	return args
 }
 
 // PID macOS 侧未跟踪播放器进程句柄，恒返 0。
@@ -179,11 +123,21 @@ func (w *ProjectionWindow) PID() int { return 0 }
 // ControlPort macOS 侧未接入播放器控制接口，恒返 0。
 func (w *ProjectionWindow) ControlPort() int { return 0 }
 
+// Stop 关闭投屏窗口。
 func (w *ProjectionWindow) Stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.cmd != nil && w.cmd.Process != nil {
-		w.cmd.Process.Kill()
+	cmd := w.cmd
+	started := !w.startedAt.IsZero()
+	w.mu.Unlock()
+	// 乐观收状态：主进程被 Kill 前先同步触发退出收尾（正常主动关闭，
+	// failed=false 不触发自动重启），前端立刻收到 screencast:exited，
+	// 不必等「cmd.Wait → notifyExit」这条异步链（事件注入主线程慢时
+	// 状态迟迟不收）。真正的退出码由 cmd.Wait 的 goroutine 记日志用。
+	if started {
+		w.notifyExit(0, false)
+	}
+	if cmd != nil && cmd.Process != nil {
+		cmd.Process.Kill()
 	}
 }
 
@@ -216,6 +170,7 @@ func (w *ProjectionWindow) UpdateTitle(title string) {
 	w.mu.Unlock()
 }
 
+// SetOnExit 注入窗口关闭回调。
 func (w *ProjectionWindow) SetOnExit(fn func(exitCode int, failed bool, cfg *ProjectionConfig)) {
 	w.mu.Lock()
 	w.onExit = fn
@@ -241,19 +196,18 @@ func (w *ProjectionWindow) BringToFront() {
 	}
 }
 
-func (w *ProjectionWindow) notifyExit(failed bool) {
-	select {
-	case <-w.done:
-		return
-	default:
-	}
-	w.mu.Lock()
-	fn := w.onExit
-	close(w.done)
-	w.mu.Unlock()
-	if fn != nil {
-		fn(-1, failed, &w.config)
-	}
+// notifyExit 退出通知（幂等）：主动 Stop 的乐观通知与 cmd.Wait 的异步通知
+// 两路竞争，sync.Once 保证 onExit 回调只执行一次——前端只收到一次
+// screencast:exited，且语义由先到者决定（主动 Stop = 正常关闭）。
+func (w *ProjectionWindow) notifyExit(exitCode int, failed bool) {
+	w.exitOnce.Do(func() {
+		w.mu.Lock()
+		fn := w.onExit
+		w.mu.Unlock()
+		if fn != nil {
+			fn(exitCode, failed, &w.config)
+		}
+	})
 }
 
 // ArrangePlayerWindows 通过 UDP 通知所有 go_legacy 进程自己移动窗口到网格位置。

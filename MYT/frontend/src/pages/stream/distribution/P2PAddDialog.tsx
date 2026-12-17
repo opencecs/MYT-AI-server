@@ -2,8 +2,8 @@
 // 确认即完整链路：modifydev cmd=4 type=camera → StartP2P → 写入分发记录（pending，稍后自动校验）。
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../../components/Toast'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { showToast } from '../../../components/ui/Toast'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 import { androidDisplayName } from '../androidName'
 import type { DeviceState } from '../../../types/index'
 import type { useStreamManager } from '../useStreamManager'
@@ -18,6 +18,7 @@ interface Props {
   onClose: () => void
 }
 
+/** P2P 流添加弹窗：对端地址/凭据表单。 */
 export default function P2PAddDialog({ mgr, devices, onClose }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()

@@ -312,7 +312,20 @@
     "thinkingProcess": "Thinking process"
   },
   "dialog": {
-    "gotIt": "Got it"
+    "gotIt": "Got it",
+    "approvalTitle": "Tool Approval Request",
+    "tool": "Tool",
+    "args": "Arguments",
+    "reject": "Reject",
+    "approve": "Approve",
+    "selectOption": "-- Select --",
+    "submit": "Submit",
+    "notification": "Notification",
+    "subAgent": "Sub-agent",
+    "running": "Running"
+  },
+  "form": {
+    "title": "Please fill in the form"
   },
   "toast": {
     "asrFailed": "Voice recognition failed: {{error}}",

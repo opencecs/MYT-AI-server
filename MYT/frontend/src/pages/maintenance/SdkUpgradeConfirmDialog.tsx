@@ -1,7 +1,9 @@
+// SDK 升级确认弹窗。
+
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { useModalEnter } from '../../hooks/useModalAnimation'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
 
 interface Props {
   deviceIp: string

@@ -1,16 +1,18 @@
-import { useState, useEffect, useCallback, memo } from 'react'
+import { useState, useEffect, useCallback, useRef, memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import { RefreshCw, Download, Trash2, Eraser, Loader2 } from 'lucide-react'
-import * as V2Service from '../../../bindings/github.com/moyunteng/myt/v2servicewrapper'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/mirrorservicewrapper'
+import { RefreshCw, Download, Trash2, Eraser, Loader2, AlertCircle } from 'lucide-react'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import * as V2Service from '../../../bindings/github.com/moyunteng/myt/services/v2hostsvc/v2servicewrapper'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/mirrorservicewrapper'
 import type { DeviceState } from '../../types/index'
-import { getDeviceId } from '../../utils/deviceId'
-import DeviceSidebar from '../../components/DeviceSidebar'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import { showToast } from '../../components/Toast'
+import { getDeviceId } from '../../utils/device/deviceId'
+import DeviceSidebar from '../../components/sidebar/DeviceSidebar'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { showToast } from '../../components/ui/Toast'
 import { isEmulatorMirror } from './constants'
+import { useActiveTab } from '../../hooks/ui/useNavigation'
 import type { MirrorItem } from '../../../bindings/github.com/moyunteng/myt/internal/util/models'
 
 // V2 镜像管理页（v2 模式「镜像」tab）：按主机管理镜像。
@@ -22,25 +24,35 @@ interface HostImage { id: string; repoTags: string[]; size: number; created: num
 
 type Tab = 'source' | 'host'
 
+/** 字节数转 GB/MB 可读文本（V2 镜像列表容量展示）。 */
 function formatSize(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`
   return `${mb} MB`
 }
 
+/** 镜像管理页（V2 主机版）：v2 通道的镜像源与主机镜像列表。 */
 function V2MirrorManagement() {
   const { t } = useTranslation()
+  const activeTab = useActiveTab()
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const [devices, setDevices] = useState<DeviceState[]>([])
   const [selectedIP, setSelectedIP] = useState('')
   const [tab, setTab] = useState<Tab>('source')
   const [sources, setSources] = useState<V2SourceImage[]>([])
   const [hostImages, setHostImages] = useState<HostImage[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null) // 列表拉取失败信息（非空时列表区显示错误态+重试）
   const [busy, setBusy] = useState<string | null>(null) // 正在操作的对象标识
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
-  const [confirmPrune, setConfirmPrune] = useState(false)
+  // 删除/清理悬空二次确认（useConfirm 收编，原两个 confirm state 合并）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askDelete = (tag: string) => ask(t('mirror:v2.deleteTitle'), t('mirror:v2.deleteConfirm', { tag }), () => doDelete(tag), t('mirror:v2.delete'))
+  const askPrune = () => ask(t('mirror:v2.pruneTitle'), t('mirror:v2.pruneConfirm'), () => doPrune(), t('mirror:v2.prune'))
 
-  // 主机列表（在线/离线，同维护页口径）；选中默认取第一台
-  useEffect(() => {
+  // 主机列表（在线/离线，同维护页口径）；选中默认取第一台。
+  // M2 失活门控：keep-alive 失活时丢弃 devicelist:updated（订阅保留，处理短路）——
+  // 本页失活后列表推送不再触发 setState；列表陈旧由「切入沿补拉」自愈（见下）。
+  const loadDevices = useCallback(() => {
     DiscoverService.GetDeviceList().then(list => {
       const visible = (list as DeviceState[]).filter(d => d.state === 0 || d.state === 1)
       setDevices(visible)
@@ -49,12 +61,25 @@ function V2MirrorManagement() {
         return visible.length > 0 ? getDeviceId(visible[0], 'v2') : ''
       })
     }).catch(() => {})
+  }, [])
+  useEffect(() => {
+    loadDevices()
     const off = Events.On('devicelist:updated', (ev: unknown) => {
+      if (activeTabRef.current !== 'mirror') return
       const arr = (((ev as { data?: unknown })?.data ?? ev) as DeviceState[]) || []
       if (Array.isArray(arr)) setDevices(arr.filter(d => d.state === 0 || d.state === 1))
     })
     return () => { off() }
-  }, [])
+  }, [loadDevices])
+
+  // 切入沿补拉（keep-alive 失活期间列表陈旧自愈，参照 useVpcData 同款模式）
+  const prevActiveTabRef = useRef(activeTab)
+  useEffect(() => {
+    if (activeTab === prevActiveTabRef.current) return
+    prevActiveTabRef.current = activeTab
+    if (activeTab !== 'mirror') return
+    loadDevices()
+  }, [activeTab, loadDevices])
 
   const selectedDevice = devices.find(d => getDeviceId(d, 'v2') === selectedIP)
   const deviceId = selectedDevice?.device_id ?? ''
@@ -65,6 +90,7 @@ function V2MirrorManagement() {
   // 过滤掉模拟器镜像（拉到主机是给容器用的）
   const loadSource = useCallback(async (id: string) => {
     setLoading(true)
+    setLoadError(null)
     try {
       const all = (await MirrorService.FetchMirrors() ?? []) as MirrorItem[]
       setSources(all.filter(m => !isEmulatorMirror(m)).map(m => ({
@@ -72,23 +98,24 @@ function V2MirrorManagement() {
       })))
     } catch (e: unknown) {
       setSources([])
-      showToast(String(e).replace(/^Error:\s*/, ''), 'error')
+      setLoadError(String(e).replace(/^Error:\s*/, ''))
     } finally { setLoading(false) }
   }, [])
 
   const loadHost = useCallback(async (id: string) => {
     setLoading(true)
+    setLoadError(null)
     try {
       const list = (await V2Service.GetV2HostImages(id) ?? []) as HostImage[]
       setHostImages(list.map(im => ({
         id: im.id ?? '', repoTags: im.repoTags ?? [], size: Math.round((im.size ?? 0) / (1024 * 1024)),
         created: im.created ?? 0, containers: im.containers ?? 0,
       })))
-    } catch { setHostImages([]) } finally { setLoading(false) }
+    } catch (e: unknown) { setLoadError(String(e).replace(/^Error:\s*/, '')) } finally { setLoading(false) }
   }, [])
 
   useEffect(() => {
-    setSources([]); setHostImages([])
+    setSources([]); setHostImages([]); setLoadError(null)
     if (!deviceId) return
     if (tab === 'source') loadSource(deviceId)
     else loadHost(deviceId)
@@ -108,10 +135,8 @@ function V2MirrorManagement() {
     } finally { setBusy(null) }
   }
 
-  const doDelete = async () => {
-    if (!deviceId || !deleteTarget) return
-    const tag = deleteTarget
-    setDeleteTarget(null)
+  const doDelete = async (tag: string) => {
+    if (!deviceId) return
     setBusy(`del:${tag}`)
     try {
       await V2Service.DeleteV2HostImage(deviceId, tag)
@@ -122,9 +147,8 @@ function V2MirrorManagement() {
     } finally { setBusy(null) }
   }
 
-  const prune = async () => {
+  const doPrune = async () => {
     if (!deviceId) return
-    setConfirmPrune(false)
     setBusy('prune')
     try {
       await V2Service.PruneV2Images(deviceId)
@@ -137,7 +161,7 @@ function V2MirrorManagement() {
 
   return (
     <div className="flex h-full">
-      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} hideSearch />
+      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} hideSearch activeTab="mirror" />
       <div className="flex-1 flex flex-col overflow-hidden">
         {!selectedDevice ? (
           <div className="flex-1 flex items-center justify-center text-sm text-gray-400">{t('mirror:v2.selectHost')}</div>
@@ -156,7 +180,7 @@ function V2MirrorManagement() {
             <div className="px-5 py-2 flex items-center gap-2">
               {tab === 'host' && (
                 <button className="text-xs text-gray-500 hover:text-red-600 flex items-center gap-1 border border-gray-200 rounded px-2 py-1 hover:border-red-200"
-                  disabled={!!busy} onClick={() => setConfirmPrune(true)}>
+                  disabled={!!busy} onClick={askPrune}>
                   <Eraser size={12} />{t('mirror:v2.prune')}
                 </button>
               )}
@@ -166,38 +190,32 @@ function V2MirrorManagement() {
             </div>
             <div className="flex-1 overflow-y-auto px-5 pb-5">
               {loading ? (
-                <div className="flex items-center gap-2 text-sm text-gray-400 py-8"><Loader2 size={14} className="animate-spin" />{t('common:loading')}</div>
+                <div className="flex items-center gap-2 text-sm text-gray-400 py-8"><Loader2 size={14} className="animate-spin" />{t('common:status.loading')}</div>
+              ) : loadError ? (
+                <LoadError message={loadError} onRetry={reload} />
               ) : tab === 'source' ? (
                 <SourceList sources={sources} busy={busy} onPull={pull} />
               ) : (
-                <HostList images={hostImages} busy={busy} onDelete={setDeleteTarget} />
+                <HostList images={hostImages} busy={busy} onDelete={askDelete} />
               )}
             </div>
           </>
         )}
       </div>
-      {deleteTarget && (
+      {confirmAction && (
         <ConfirmDialog
-          title={t('mirror:v2.deleteTitle')}
-          message={t('mirror:v2.deleteConfirm', { tag: deleteTarget })}
-          confirmLabel={t('mirror:v2.delete')}
-          onConfirm={doDelete}
-          onCancel={() => setDeleteTarget(null)}
-        />
-      )}
-      {confirmPrune && (
-        <ConfirmDialog
-          title={t('mirror:v2.pruneTitle')}
-          message={t('mirror:v2.pruneConfirm')}
-          confirmLabel={t('mirror:v2.prune')}
-          onConfirm={prune}
-          onCancel={() => setConfirmPrune(false)}
+          title={confirmAction.title}
+          message={confirmAction.message}
+          confirmLabel={confirmAction.confirmLabel}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)}
         />
       )}
     </div>
   )
 }
 
+/** 镜像源列表区（注册表地址与状态展示）。 */
 function SourceList({ sources, busy, onPull }: { sources: V2SourceImage[]; busy: string | null; onPull: (img: V2SourceImage) => void }) {
   const { t } = useTranslation()
   if (sources.length === 0) return <div className="text-sm text-gray-400 py-8">{t('mirror:v2.emptySource')}</div>
@@ -220,6 +238,7 @@ function SourceList({ sources, busy, onPull }: { sources: V2SourceImage[]; busy:
   )
 }
 
+/** 主机镜像列表区（每台主机的镜像占用与删除入口）。 */
 function HostList({ images, busy, onDelete }: { images: HostImage[]; busy: string | null; onDelete: (tag: string) => void }) {
   const { t } = useTranslation()
   if (images.length === 0) return <div className="text-sm text-gray-400 py-8">{t('mirror:v2.emptyHost')}</div>
@@ -248,3 +267,21 @@ function HostList({ images, busy, onDelete }: { images: HostImage[]; busy: strin
 }
 
 export default memo(V2MirrorManagement)
+
+/** 列表加载失败错误态：错误信息 + 重试按钮（拉取失败不再伪装成「空列表」）。
+ *  文案复用现有 key（common:status.failed / button.refresh），不新增语言包条目。 */
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div className="flex flex-col items-center justify-center py-8 gap-2 text-gray-400">
+      <div className="flex items-center gap-1.5 text-sm text-red-500">
+        <AlertCircle size={16} />
+        <span>{t('common:status.failed')}</span>
+      </div>
+      <span className="text-[11px] text-gray-400 max-w-[480px] truncate" title={message}>{message}</span>
+      <button onClick={onRetry} className="text-xs text-blue-600 hover:text-blue-700 flex items-center gap-1 border border-blue-100 rounded px-2 py-1 hover:bg-blue-50">
+        <RefreshCw size={12} />{t('button.refresh')}
+      </button>
+    </div>
+  )
+}

@@ -1,15 +1,17 @@
 // PC 摄像头 Tab：推流列表 + 启停/删除 + 实时预览（1s 抓帧）。
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
-import { useDeployMode } from '../../../hooks/useDeployMode'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import { isMac } from '../../../utils/auth/platform'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
 import type { DeviceState } from '../../../types/index'
 import type { useStreamManager } from '../useStreamManager'
 import type { CameraStream } from '../streamTypes'
 import CameraAddDialog from './CameraAddDialog'
 import { androidDisplayName } from '../androidName'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 
 type Mgr = ReturnType<typeof useStreamManager>
 
@@ -18,6 +20,7 @@ interface Props {
   devices: DeviceState[]
 }
 
+/** 流媒体页摄像头 Tab：摄像头列表 + 取流/停止操作。 */
 export default function CameraStreamTab({ mgr, devices }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
@@ -32,8 +35,15 @@ export default function CameraStreamTab({ mgr, devices }: Props) {
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewId, setPreviewId] = useState('')
   const [addOpen, setAddOpen] = useState(false)
-  const [pendingRemove, setPendingRemove] = useState<CameraStream | null>(null)
+  // 删除二次确认（useConfirm 收编；原 pendingRemove 携带流对象 → ask 闭包捕获）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askRemove = (item: CameraStream) => ask(t('stream:camera.deleteTitle'), t('stream:camera.deleteConfirm'), () => handleRemove(item))
   const previewTimer = useRef<number | null>(null)
+  // mgr ref 镜像：startPreviewTimer 的 interval 回调长生命周期（1s tick），直接闭包捕获
+  // mgr 会读到调用时刻的 cameraStreams 旧数组（该条目 status 仍是 'stopped'）→ 首个 tick
+  // 走 else 分支 clearInterval → 实时预览只刷一帧即自毁。经 ref 读最新 mgr。
+  const mgrRef = useRef(mgr)
+  mgrRef.current = mgr
 
   useEffect(() => {
     mgr.listCameras().then((res: any) => {
@@ -55,13 +65,14 @@ export default function CameraStreamTab({ mgr, devices }: Props) {
   const startPreviewTimer = (item: CameraStream) => {
     if (previewTimer.current) clearInterval(previewTimer.current)
     previewTimer.current = window.setInterval(() => {
-      const cur = mgr.cameraStreams.find(s => s.id === item.id)
+      const cur = mgrRef.current.cameraStreams.find(s => s.id === item.id)
       if (cur && cur.status === 'running') fetchPreview(cur, true)
       else { if (previewTimer.current) clearInterval(previewTimer.current) }
     }, 1000)
   }
 
   const handleStart = async (item: CameraStream) => {
+    if (isMac) { showToast(t('stream:camera.startBlocked'), 'error'); return }
     mgr.setCameraStreams(prev => prev.map(s => s.id === item.id ? { ...s, loading: true } : s))
     try {
       const args = ['--camera', item.controlHost || item.deviceIp, String(item.devicePort || 30105),
@@ -106,9 +117,14 @@ export default function CameraStreamTab({ mgr, devices }: Props) {
   return (
     <div className="flex h-full gap-3">
       <div className="flex-1 flex flex-col gap-3 min-w-0">
+        {isMac && (
+          <div className="px-3 py-2 text-xs rounded-lg bg-amber-50 text-amber-600 border border-amber-200">
+            {t('stream:camera.macUnsupported')}
+          </div>
+        )}
         <div className="flex gap-2 items-center justify-between">
           <span className="text-xs text-gray-400">{t('stream:camera.available', { list: camList.join(', ') || t('stream:camera.noCamera') })}</span>
-          <button onClick={() => setAddOpen(true)}
+          <button onClick={() => { if (isMac) { showToast(t('stream:camera.startBlocked'), 'error'); return } setAddOpen(true) }}
             className="px-3 py-1.5 text-xs bg-green-500 text-white rounded-lg hover:bg-green-600">
             + {t('stream:camera.add')}
           </button>
@@ -149,7 +165,7 @@ export default function CameraStreamTab({ mgr, devices }: Props) {
                         <button onClick={() => handleStop(item)} disabled={item.loading}
                           className="px-2 py-1 text-[10px] bg-amber-500 text-white rounded hover:bg-amber-600 disabled:opacity-40">{t('stream:camera.stop')}</button>
                       )}
-                      <button onClick={() => setPendingRemove(item)}
+                      <button onClick={() => askRemove(item)}
                         className="px-2 py-1 text-[10px] bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
                     </div>
                   </td>
@@ -189,12 +205,10 @@ export default function CameraStreamTab({ mgr, devices }: Props) {
           }}
           onClose={() => setAddOpen(false)} />
       )}
-      {pendingRemove && (
-        <ConfirmDialog
-          title={t('stream:camera.deleteTitle')}
-          message={t('stream:camera.deleteConfirm')}
-          onConfirm={() => { const item = pendingRemove; setPendingRemove(null); handleRemove(item) }}
-          onCancel={() => setPendingRemove(null)} />
+      {confirmAction && (
+        <ConfirmDialog title={confirmAction.title} message={confirmAction.message}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)} />
       )}
     </div>
   )

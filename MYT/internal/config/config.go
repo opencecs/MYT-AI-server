@@ -22,11 +22,12 @@ type Manager struct {
 	deviceListV2     []DeviceCache // config/device_list_v2.json
 	deviceListV4     []DeviceCache // config/device_list_v4.json
 	// 待添加列表同样按部署模式隔离（与正式列表对称），避免 v2 扫描看到 local 上次的扫描结果
-	pendingDevicesLocal  []DeviceCache            // config/pending_devices_local.json
-	pendingDevicesPublic []DeviceCache            // config/pending_devices_public.json
-	pendingDevicesV2     []DeviceCache            // config/pending_devices_v2.json
-	pendingDevicesV4     []DeviceCache            // config/pending_devices_v4.json
-	deviceNotes          map[string]string        // config/device_notes.json
+	pendingDevicesLocal  []DeviceCache     // config/pending_devices_local.json
+	pendingDevicesPublic []DeviceCache     // config/pending_devices_public.json
+	pendingDevicesV2     []DeviceCache     // config/pending_devices_v2.json
+	pendingDevicesV4     []DeviceCache     // config/pending_devices_v4.json
+	deviceNotes          map[string]string // config/device_notes.json（客户端本地备注，展示最高优先）
+	sdkDeviceRemarks     map[string]string // config/sdk_device_remarks.json（设备 SDK 备注缓存，次优先展示）
 	// 容器列表同样按部署模式隔离：local/public/v2/v4 各自独立存储
 	// （容器 key 前缀随模式变化：local="IP_indexNum"，public="device_id_indexNum"，
 	// 混存会让切模式后的截图/投屏 key 不匹配，且清空某一模式会污染另一模式）
@@ -35,13 +36,12 @@ type Manager struct {
 	androidListV2     []AndroidInfo            // config/android_list_v2.json
 	androidListV4     []AndroidInfo            // config/android_list_v4.json
 	androidNotes      map[string]string        // config/android_notes.json
-	slotExpiry           map[string][]SlotExpiry  // config/slot_expiry.json
-	deviceDetails        map[string]*DeviceDetail // config/device_details.json
-	deviceGroups         []DeviceGroup            // config/device_groups.json
-	slotTags             map[string][]string      // config/slot_tags.json（键 "deviceID#indexNum"）
-	// 容器最近一次 WS 补丁时间（仅内存，不落档）：MergeAndroidList 用它防 REST 查询
-	// 整体替换覆盖期间到达的 WS 补丁（见 android_list.go）。
-	androidLastPatchAt map[string]time.Time
+	slotExpiry        map[string][]SlotExpiry  // config/slot_expiry.json
+	deviceDetails     map[string]*DeviceDetail // config/device_details.json
+	deviceGroups      []DeviceGroup            // config/device_groups.json
+	slotTags          map[string][]string      // config/slot_tags.json（键 "deviceID#indexNum"）
+	// 容器合并算法的内存元数据（WS 补丁时间、空结果防抖、警告去抖），不落档。
+	androidState androidListState
 
 	// 脏标记：atomic 无锁读写，flush 期间不阻塞服务
 	deviceListLocalDirty      atomic.Bool
@@ -53,6 +53,7 @@ type Manager struct {
 	pendingDevicesV2Dirty     atomic.Bool
 	pendingDevicesV4Dirty     atomic.Bool
 	deviceNotesDirty          atomic.Bool
+	sdkDeviceRemarksDirty     atomic.Bool
 	androidListLocalDirty     atomic.Bool
 	androidListPublicDirty    atomic.Bool
 	androidListV2Dirty        atomic.Bool
@@ -74,28 +75,41 @@ type Manager struct {
 }
 
 type AppConfig struct {
-	Token              string            `json:"token,omitempty"`
-	DeviceCache        []DeviceCache     `json:"device_cache,omitempty"` // 旧字段，仅用于迁移
-	AuthUsername       string            `json:"auth_username,omitempty"`
-	AuthPassword       string            `json:"auth_password,omitempty"`
-	DataStoragePath    string            `json:"data_storage_path,omitempty"`
-	ImageStoragePath   string            `json:"image_storage_path,omitempty"`
-	AutoStart          bool              `json:"auto_start"`
-	CloseBehavior      string            `json:"close_behavior,omitempty"`
-	LogLevel           string            `json:"log_level,omitempty"`
-	DevicePasswords    map[string]string `json:"device_passwords,omitempty"`
-	AutoCheckUpdate    bool              `json:"auto_check_update"`
-	AutoDownloadUpdate bool              `json:"auto_download_update"`
-	AutoUpgradeSDK     bool              `json:"auto_upgrade_sdk"`
-	NoSidebar          bool              `json:"no_sidebar"`
-	GpuAccel           bool              `json:"gpu_accel"`  // 投屏 GPU 硬件加速解码（默认 false，关闭后走 CPU 软解）
-	SingleCastScale    float64           `json:"single_cast_scale,omitempty"` // 单台投屏窗口大小（相对原生布局的倍率，0=默认 1.0）
-	MCPEnabled         bool              `json:"mcpEnabled"` // MCP 调试服务开关（默认 true，仅开发构建生效；见 NewManager 默认值说明）
-	MCPToken           string            `json:"mcpToken"`   // MCP server 鉴权 token（首次启用时自动生成并持久化）
-	MCPHost            string            `json:"mcpHost"`    // MCP server 监听地址（空 = 默认 127.0.0.1；可填 0.0.0.0 或内网 IP 供局域网访问）
+	Token                 string            `json:"token,omitempty"`
+	DeviceCache           []DeviceCache     `json:"device_cache,omitempty"` // 旧字段，仅用于迁移
+	AuthUsername          string            `json:"auth_username,omitempty"`
+	AuthPassword          string            `json:"auth_password,omitempty"`
+	DataStoragePath       string            `json:"data_storage_path,omitempty"`
+	ImageStoragePath      string            `json:"image_storage_path,omitempty"`
+	AutoStart             bool              `json:"auto_start"`
+	CloseBehavior         string            `json:"close_behavior,omitempty"`
+	LogLevel              string            `json:"log_level,omitempty"`
+	DevicePasswords       map[string]string `json:"device_passwords,omitempty"`
+	AutoCheckUpdate       bool              `json:"auto_check_update"`
+	AutoDownloadUpdate    bool              `json:"auto_download_update"`
+	AutoUpgradeSDK        bool              `json:"auto_upgrade_sdk"`
+	NoSidebar             bool              `json:"no_sidebar"`
+	GpuAccel              bool              `json:"gpu_accel"`                         // 投屏 GPU 硬件加速解码（默认 false，关闭后走 CPU 软解）
+	SingleCastScale       float64           `json:"single_cast_scale,omitempty"`       // 单台投屏窗口大小（相对原生布局的倍率，0=默认 1.0）
+	ScreenshotLevel       int               `json:"screenshot_level,omitempty"` // 截图清晰度（9082 level：1低/2中/3原始，0=默认 1）
+	ScreenshotIntervalSec int               `json:"screenshot_interval_sec"`    // 截图时间（后台轮询间隔秒数：1/2/3=间隔轮询，0=关闭；默认 2，不用 omitempty 以持久保存显式关闭 0）
+	// ScreenshotRealtimeOff 已废弃（旧版 bool 开关），仅用于读旧 config.json 迁移、不再落盘：
+	// true=旧「实时开启」（旧实现固定 1 秒轮询）→ sec=1，false=关闭 → sec=0。见 migrateScreenshotInterval。
+	ScreenshotRealtimeOff   bool   `json:"screenshot_realtime_off,omitempty"`
+	StartAndroidIntervalSec int    `json:"start_android_interval_sec,omitempty"` // 批量开机/重启串行间隔秒数（0=不排队，上限 120）
+	RefreshBootID           bool   `json:"refresh_boot_id"`                      // 开机/重启时是否带头通知设备端刷新 Boot ID（默认 false 关闭）
+	BatchUploadLocalDir     string `json:"batch_upload_local_dir,omitempty"`     // 批量上传本地目录记忆（空 = 默认 <root>/data/upload）
+	MCPEnabled              bool   `json:"mcpEnabled"`                           // MCP 调试服务开关（默认 true，仅开发构建生效；见 NewManager 默认值说明）
+	MCPToken                string `json:"mcpToken"`                             // MCP server 鉴权 token（首次启用时自动生成并持久化）
+	MCPHost                 string `json:"mcpHost"`                              // MCP server 监听地址（空 = 默认 127.0.0.1；可填 0.0.0.0 或内网 IP 供局域网访问）
 	// 部署模式："local"（默认，局域网直连设备）/ "public"（走线上服务转发）
 	// / "v2"（直连云机主机 Docker）/ "v4"（本地 V4，发现与连接逻辑待定）
 	DeployMode string `json:"deploy_mode,omitempty"`
+	// tebox-release 发布站基地址（含协议，不含 /api/v1 路径；NewManager 内存默认
+	// http://release.opencecs.com，config.json 无该字段时不覆盖默认值。用户在设置页
+	// 显式清空并保存后为 ""，重启加载仍为空 = 未配置，tebox 基座安装/更新链路报
+	// 配置缺失错误——无内置兜底，见 internal/maintenance/teboxsdk_release.go）
+	TeboxReleaseURL string `json:"tebox_release_url,omitempty"`
 }
 
 type DeviceCache struct {
@@ -111,10 +125,22 @@ type DeviceCache struct {
 	MemUsed    int64  `json:"mem_used,omitempty"`
 	MemTotal   int64  `json:"mem_total,omitempty"`
 	BindStatus int    `json:"bind_status,omitempty"` // 0=未绑定, 1=已绑定(当前账号), 2=被其他账号绑定
+	// HostType 主机付费属性（UDP 回复前缀）：lgcloud=免费版, lgcloudpro=专业版；
+	// v2 模式镜像分类（免费/专业版镜像）与配额校验依据
+	HostType string `json:"host_type,omitempty"`
 	// SuperSdkReady 超级 SDK（81 myt_sdk 容器）就绪状态，仅 v2 模式维护：
 	// true=81 可达；false=未就绪。不用 omitempty——bool 零值 false 被抹掉后
 	// 前端拿 undefined，会与「未知」混淆，导致未就绪提示静默不显示。
 	SuperSdkReady bool `json:"super_sdk_ready"`
+	// SdkUnreachable SDK/WS 不可达警示（local 模式，2026-12）：true=设备主机
+	// 活着（dial 通）但 HTTP 复核连续失败（8000 通但 HTTP 挂 / 复核期间再次
+	// 断开）。写离线（State=1）时本字段对用户无增量，故只在复核成功（在线）
+	// 时清 false；「设备在线 + SdkUnreachable」组合即前端行内感叹号的来源。
+	// v2 模式不写本字段，前端用 super_sdk_ready 判定。
+	SdkUnreachable bool `json:"sdk_unreachable"`
+	// GatewayOffline 仅 public 模式内存态标记（不落盘）：网关 /v1/devices 明确返回 online=false，
+	// 供 eventws.Sync 跳过无效 WS 拨号（避免对明确离线的历史设备反复打点网关）。
+	GatewayOffline bool `json:"-"`
 }
 
 // PortBinding Docker 端口映射条目（与 sdkapi.PortBinding 一致）
@@ -142,9 +168,42 @@ type AndroidInfo struct {
 	// Tags 容器标签（设备端权威数据，随 /android 快照与 container/stats 周期推送下发）。
 	// 旧本地坑位标签（slot_tags.json）已停止消费，标签唯一来源是设备端此字段。
 	Tags []string `json:"tags,omitempty"`
+	// AndroidType 实例形态（设备端 GET /android 下发）：V2 镜像容器非空，
+	// V1 容器/模拟器为空；旧固件缺失时零值，一律按 V1 处理。
+	AndroidType string `json:"androidType,omitempty"`
+	// CPUQuota / DiskQuotaMB 实例资源配额（V4 专属：WS snapshot 与 REST 列表下发，
+	// 修改配置弹窗预填用）。V3/其他模式恒为 0。
+	CPUQuota    int32 `json:"cpuQuota,omitempty"`
+	DiskQuotaMB int32 `json:"diskQuotaMB,omitempty"`
+	// --- V4 实例详情（「容器详情」弹窗真实数据源；V3/其他模式恒为零值）---
+	// AdbPort 容器内侧 adb 端口（QEMU 实例固定 5555 口径）
+	AdbPort int32 `json:"adbPort,omitempty"`
+	// HostPorts 宿主侧映射端口（云机实例才有：adb/grpc/cast/audio/control）。
+	// 非云机实例 nil；播放器/adb 直连端口以此为准。
+	HostPorts *V4HostPorts `json:"hostPorts,omitempty"`
+	// PID QEMU 进程号（未运行时 0）
+	PID int32 `json:"pid,omitempty"`
+	// DiskUsageMB 磁盘镜像实际占用（MB）——与 DiskUsage（字节，stats 通道）并存
+	DiskUsageMB int32 `json:"diskUsageMB,omitempty"`
+	// Variant 镜像变体名（与 Image 冗余，Image 已填 variant；预留排查用）
+	Variant string `json:"variant,omitempty"`
+	// SystemImage / VendorImage / InitramfsImage 三件套绝对路径（旧 SDK 为空）
+	SystemImage    string `json:"systemImage,omitempty"`
+	VendorImage    string `json:"vendorImage,omitempty"`
+	InitramfsImage string `json:"initramfsImage,omitempty"`
 	// Profile 设备档案（V4 专属：WS snapshot / configure 后下发，经纬度/运营商/手机号/root 等）。
 	// V3 恒为 nil；弹窗预填与展示都读此字段。
 	Profile *AndroidProfile `json:"profile,omitempty"`
+}
+
+// V4HostPorts V4 实例的宿主侧映射端口（v4host.HostPorts 的 config 侧别名——
+// config 是依赖叶子包，不能 import v4host，反向由 v4host/v4ws 转换时逐字段拷贝）。
+type V4HostPorts struct {
+	Adb     int `json:"adb"`
+	Grpc    int `json:"grpc"`
+	Cast    int `json:"cast"`
+	Audio   int `json:"audio"`
+	Control int `json:"control"`
 }
 
 // AndroidProfile 云机设备档案（V4 tobox_player 的 DeviceProfile）。
@@ -169,22 +228,27 @@ type SlotExpiry struct {
 	State      int    `json:"state"` // 0=正常, 1=即将到期, 2=已过期
 }
 
+// NewManager 创建配置管理器（rootDir 为程序数据根目录）。
 func NewManager(rootDir string) *Manager {
 	return &Manager{
 		root: rootDir,
 		// MCPEnabled 默认 true：旧 config.json 缺失该字段时 json.Unmarshal 不覆盖内存默认值，
 		// 因此「无字段」自然落在 true（开发构建默认开启 MCP 调试）；用户显式关闭后落盘 false 并保持。
-		config:        &AppConfig{AutoCheckUpdate: true, MCPEnabled: true},
-		deviceNotes:   make(map[string]string),
+		// TeboxReleaseURL 默认 http://release.opencecs.com：同理，缺字段自动落默认，
+		// 用户显式清空后落盘 "" 并保持（下次加载 Unmarshal 覆盖默认 → 仍为空 = 未配置）。
+		config:        &AppConfig{AutoCheckUpdate: true, ScreenshotIntervalSec: DefaultScreenshotIntervalSec, MCPEnabled: true, TeboxReleaseURL: "http://release.opencecs.com"},
+		deviceNotes:      make(map[string]string),
+		sdkDeviceRemarks: make(map[string]string),
 		androidNotes:  make(map[string]string),
 		slotExpiry:    make(map[string][]SlotExpiry),
-		deviceDetails:      make(map[string]*DeviceDetail),
-		slotTags:           make(map[string][]string),
-		androidLastPatchAt: make(map[string]time.Time),
-		flushStopCh:        make(chan struct{}),
+		deviceDetails: make(map[string]*DeviceDetail),
+		slotTags:      make(map[string][]string),
+		androidState:  newAndroidListState(),
+		flushStopCh:   make(chan struct{}),
 	}
 }
 
+// InitDirs 初始化全部数据子目录。
 func (m *Manager) InitDirs() error {
 	dirs := []string{
 		filepath.Join(m.root, "config"),
@@ -205,17 +269,30 @@ func (m *Manager) InitDirs() error {
 	return nil
 }
 
-func (m *Manager) ConfigDir() string    { return filepath.Join(m.root, "config") }
-func (m *Manager) DataDir() string      { return filepath.Join(m.root, "data") }
-func (m *Manager) CacheDir() string     { return filepath.Join(m.root, "cache") }
-func (m *Manager) LogsDir() string      { return filepath.Join(m.root, "logs") }
-func (m *Manager) RootDir() string      { return m.root }
+// ConfigDir 返回配置目录。
+func (m *Manager) ConfigDir() string { return filepath.Join(m.root, "config") }
+
+// DataDir 返回数据目录。
+func (m *Manager) DataDir() string { return filepath.Join(m.root, "data") }
+
+// CacheDir 返回缓存目录。
+func (m *Manager) CacheDir() string { return filepath.Join(m.root, "cache") }
+
+// LogsDir 返回日志目录。
+func (m *Manager) LogsDir() string { return filepath.Join(m.root, "logs") }
+
+// RootDir 返回程序数据根目录。
+func (m *Manager) RootDir() string { return m.root }
+
+// UpdateSDKDir 返回 SDK 更新包目录。
 func (m *Manager) UpdateSDKDir() string { return filepath.Join(m.root, "data", "updateSDK") }
 
+// CloudMachineBackupDir 返回云机备份目录（跟随数据存储路径设置；未配置时为程序根目录）。
 func (m *Manager) CloudMachineBackupDir() string {
-	return filepath.Join(m.root, "data", "cloudMachineBackup")
+	return filepath.Join(m.GetDataStoragePath(), "data", "cloudMachineBackup")
 }
 
+// UploadDir 返回上传目录。
 func (m *Manager) UploadDir() string { return filepath.Join(m.root, "data", "upload") }
 
 // StartFlushLoop 启动异步落档 goroutine（每5秒检查脏标记）
@@ -237,6 +314,7 @@ func (m *Manager) StartFlushLoop() {
 	}()
 }
 
+// StopFlushLoop 停止落档循环并 flush 一次。
 func (m *Manager) StopFlushLoop() {
 	close(m.flushStopCh)
 	m.flushWg.Wait()
@@ -252,6 +330,7 @@ func (m *Manager) flushDirty() {
 	needPendingV2 := m.pendingDevicesV2Dirty.Load()
 	needPendingV4 := m.pendingDevicesV4Dirty.Load()
 	needDeviceNotes := m.deviceNotesDirty.Load()
+	needSDKDeviceRemarks := m.sdkDeviceRemarksDirty.Load()
 	needAndroidLocal := m.androidListLocalDirty.Load()
 	needAndroidPublic := m.androidListPublicDirty.Load()
 	needAndroidV2 := m.androidListV2Dirty.Load()
@@ -262,7 +341,7 @@ func (m *Manager) flushDirty() {
 	needDeviceGroups := m.deviceGroupsDirty.Load()
 	needSlotTags := m.slotTagsDirty.Load()
 
-	if !needDeviceListLocal && !needDeviceListPublic && !needDeviceListV2 && !needDeviceListV4 && !needPendingLocal && !needPendingPublic && !needPendingV2 && !needPendingV4 && !needDeviceNotes && !needAndroidLocal && !needAndroidPublic && !needAndroidV2 && !needAndroidV4 && !needAndroidNotes && !needSlotExpiry && !needDeviceDetails && !needDeviceGroups && !needSlotTags {
+	if !needDeviceListLocal && !needDeviceListPublic && !needDeviceListV2 && !needDeviceListV4 && !needPendingLocal && !needPendingPublic && !needPendingV2 && !needPendingV4 && !needDeviceNotes && !needSDKDeviceRemarks && !needAndroidLocal && !needAndroidPublic && !needAndroidV2 && !needAndroidV4 && !needAndroidNotes && !needSlotExpiry && !needDeviceDetails && !needDeviceGroups && !needSlotTags {
 		return
 	}
 
@@ -295,6 +374,9 @@ func (m *Manager) flushDirty() {
 	}
 	if needDeviceNotes {
 		snapshot["deviceNotes"] = m.getDeviceNotesLocked()
+	}
+	if needSDKDeviceRemarks {
+		snapshot["sdkDeviceRemarks"] = m.getSDKDeviceRemarksLocked()
 	}
 	if needAndroidLocal {
 		snapshot["androidListLocal"] = m.getAndroidListLocalLocked()
@@ -341,6 +423,7 @@ func (m *Manager) flushDirty() {
 		{"pendingDevicesV2", m.pendingDevicesV2Path(), &m.pendingDevicesV2Dirty},
 		{"pendingDevicesV4", m.pendingDevicesV4Path(), &m.pendingDevicesV4Dirty},
 		{"deviceNotes", m.deviceNotesPath(), &m.deviceNotesDirty},
+		{"sdkDeviceRemarks", m.sdkDeviceRemarksPath(), &m.sdkDeviceRemarksDirty},
 		{"androidListLocal", m.androidListLocalPath(), &m.androidListLocalDirty},
 		{"androidListPublic", m.androidListPublicPath(), &m.androidListPublicDirty},
 		{"androidListV2", m.androidListV2Path(), &m.androidListV2Dirty},
@@ -407,7 +490,8 @@ func (m *Manager) hasNonEmptyOnDisk(path string) bool {
 }
 
 func (m *Manager) writeJSON(path string, v interface{}) error {
-	data, err := json.MarshalIndent(v, "", "  ")
+	// 使用紧凑 JSON 写盘：省去缩进格式化开销与 40%+ 磁盘写入量（配置缓存文件不需要人工编辑缩进）
+	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
@@ -439,12 +523,30 @@ func (m *Manager) Load() error {
 		return err
 	}
 
+	// 检查原始 JSON 是否显式包含 screenshot_interval_sec 字段（用于区分旧配置缺失与显式保存 0）
+	var rawFields map[string]json.RawMessage
+	hasIntervalSec := false
+	if err := json.Unmarshal(data, &rawFields); err == nil {
+		_, hasIntervalSec = rawFields["screenshot_interval_sec"]
+	}
+
 	// 旧格式迁移：device_cache 在 config.json 内（迁移到 local 列表）
 	if len(m.config.DeviceCache) > 0 {
 		m.deviceListLocal = migrateDeviceCache(m.config.DeviceCache)
 		m.deviceListLocalDirty.Store(true)
 		m.config.DeviceCache = nil
 		_ = m.writeConfigLocked()
+	}
+
+	// 截图时间迁移：旧版 screenshot_realtime_off(bool) → screenshot_interval_sec(int)。
+	m.migrateScreenshotInterval(hasIntervalSec)
+
+	// TeboxReleaseURL 空值迁移：设置页的发布站地址输入框已移除（方案 A：UI 删除、
+	// Go 消费链保留）。历史版本允许把该字段显式清空落盘 ""（Unmarshal 会覆盖内存
+	// 默认值）；若不迁移，tebox 基座安装与 ROM 发布站 tab 会永久报「未配置」且
+	// 用户已无 UI 可自救，故把空串重置回默认发布站。
+	if m.config.TeboxReleaseURL == "" {
+		m.config.TeboxReleaseURL = "http://release.opencecs.com"
 	}
 
 	return nil
@@ -456,6 +558,8 @@ func (m *Manager) Save() error {
 	defer m.mu.Unlock()
 	return m.writeConfigLocked()
 }
+
+// GetConfig 返回 AppConfig 快照。
 func (m *Manager) GetConfig() AppConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -519,6 +623,12 @@ func (m *Manager) LoadAll() error {
 	dNotes := make(map[string]string)
 	if err := m.readJSON(m.deviceNotesPath(), &dNotes); err == nil {
 		m.deviceNotes = dNotes
+	}
+
+	// sdk_device_remarks.json
+	sdkRemarks := make(map[string]string)
+	if err := m.readJSON(m.sdkDeviceRemarksPath(), &sdkRemarks); err == nil {
+		m.sdkDeviceRemarks = sdkRemarks
 	}
 
 	// 容器列表按模式隔离加载：android_list_local.json / android_list_public.json / ...

@@ -4,7 +4,10 @@ package main
 
 // d3d11_frame_test.go — NV12→BGRA 转换小型样本单测（BT.601 limited-range）。
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestNV12ToBGRAColors(t *testing.T) {
 	// 2x2 NV12：Y 4 字节 + UV 2 字节（一行 UV，2 像素共享 1 组 → 实际 1 组交错 UV）
@@ -53,5 +56,36 @@ func TestNV12ToBGRAClamp(t *testing.T) {
 	r, g, b := bgra[2], bgra[1], bgra[0]
 	if r != 74 || g != 255 || b != 20 {
 		t.Fatalf("clamp 异常: BGRA(%d,%d,%d), want (20,255,74)", b, g, r)
+	}
+}
+
+func TestProbeWindowAdaptiveSampling(t *testing.T) {
+	r := &D3D11Renderer{}
+	base := time.Now()
+	r.probeFullUntil.Store(base.Add(probeFullWindowDuration).UnixNano())
+
+	// 窗口期内应逐帧触发探针
+	for i := 0; i < 10; i++ {
+		if !r.shouldRunProbe(base.Add(time.Duration(i*33) * time.Millisecond)) {
+			t.Fatalf("窗口期内第 %d 帧应运行探针", i)
+		}
+	}
+
+	// 超过窗口期后，每 probeSteadySampleStep 帧仅抽检 1 次（第 1、16、31... 帧）
+	steady := base.Add(probeFullWindowDuration + time.Second)
+	hits := 0
+	for i := 0; i < probeSteadySampleStep*2; i++ {
+		if r.shouldRunProbe(steady) {
+			hits++
+		}
+	}
+	if hits != 2 {
+		t.Fatalf("稳态 %d 帧应抽检 2 次，实际 %d 次", probeSteadySampleStep*2, hits)
+	}
+
+	// 连续坏帧期间无论是否超窗口期，都必须逐帧探针
+	r.badStreakCb.Store(1)
+	if !r.shouldRunProbe(steady) {
+		t.Fatalf("连续坏帧计数 > 0 时应逐帧探针")
 	}
 }

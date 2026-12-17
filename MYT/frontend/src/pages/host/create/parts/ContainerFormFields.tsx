@@ -1,7 +1,10 @@
+// 容器表单字段组（网络/VPC/自定义分辨率/开关项）。
+
 import { useTranslation } from 'react-i18next'
 import { inputCls, labelCls, SANDBOX_OPTIONS } from '../lib/CreateInstanceConstants'
+import { bridgeRangePlaceholderEx, bridgeRangeTitle } from '../lib/bridgeIp'
 import type { PrivateNic, VpcGroup, FlatVpcOption } from '../lib/networkTypes'
-import Select from '../../../../components/Select'
+import Select from '../../../../components/ui/Select'
 
 type F = {
   // 网卡
@@ -75,7 +78,7 @@ export function NetworkSection({ form }: { form: F }) {
             <div className={toggleCls + (form.enableBridge ? ' bg-blue-500' : ' bg-gray-200')} onClick={() => { form.setEnableBridge(!form.enableBridge); if (form.enableBridge) form.setError('') }}>
               <div className={toggleDotCls + (form.enableBridge ? ' translate-x-4' : '')} />
             </div>
-            <input type="text" value={form.enableBridge ? form.macVlanIp : ''} onChange={e => form.setMacVlanIp(e.target.value)} placeholder={form.enableBridge && form.bridgeRange ? `${form.bridgeRange.start} ~ ${form.bridgeRange.end}` : t('host:create.bridgeDisabled')} disabled={!form.enableBridge} className={`flex-1 ${inputCls} ${!form.enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
+            <input type="text" value={form.enableBridge ? form.macVlanIp : ''} onChange={e => form.setMacVlanIp(e.target.value)} title={bridgeRangeTitle(form.bridgeRange, form.macVlanGw)} placeholder={bridgeRangePlaceholderEx(form.enableBridge, form.bridgeRange, t('host:create.bridgeDisabled'), t('host:create.bridgeRangeUnavailable'))} disabled={!form.enableBridge} className={`flex-1 ${inputCls} ${!form.enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
           </div>
         </div>
       ) : (

@@ -38,7 +38,7 @@ func (c *Client) ListPrivateNics() ([]PrivateNic, error) {
 func (c *Client) CreatePrivateNic(customName, cidr string) error {
 	body, err := c.postJSON("/mytBridge", map[string]string{
 		"customName": customName,
-		"cidr":      cidr,
+		"cidr":       cidr,
 	})
 	if err != nil {
 		return err

@@ -25,6 +25,7 @@
 package v4ws
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,6 +87,8 @@ type conn struct {
 	seq       seqTracker
 	done      chan struct{}
 	closeOnce sync.Once
+	runCtx    context.Context
+	runCancel context.CancelFunc
 	// fatal 协议不兼容等不可恢复错误：置位后 run 循环退出，不再重连
 	fatal atomic.Bool
 	// snapshotSeen 本轮连接是否收到过 snapshot（退避重置判据），每轮 connectOnce 重置

@@ -20,18 +20,13 @@ func (ui *WindowsUI) tryRefitOnSourceChange() bool {
 	if ui.fillScreen() {
 		return false
 	}
-	// 定尺寸投屏（Controlled 且主程序传 -winw）：窗口尺寸由主程序网格定夺，
-	// winw 已含 sideW+navBar+边框，sdlArea 比例=视频比例无黑边，不需 fit 改尺寸。
-	// fit 会改窗口尺寸与排版冲突（窗口比格子小→白边/变大变不回）。
-	// 公网 WebURL 模式跳过：视频在 WebView2 页面内 object-fit:contain 自适应。
-	// tebox 模式：仅允许一次初始 fit（源尺寸首次就绪时按流比例定窗口，消除默认
-	// 窗口比例黑边），由 teboxInitialFitDone 收口。此兜底覆盖首帧竞态——首帧消息
-	// 先于 SetSourceSize 到达时首帧 fit 空跑，由下一拍泵补齐。初始 fit 完成后
-	// 恒跳过（用户拖动不回弹），画面由 letterbox 受限填满自适应。
-	if ui.app.CastMode == CastModeTebox && ui.teboxInitialFitDone {
+	// 单台窗口（tebox 与主程序单台定尺寸）：仅允许首帧一次性初始 fit（兜底首帧先于 SetSourceSize
+	// 到达的竞态），完成后由 initialFitDone 收口恒跳过，避免用户拖拽回弹。
+	if ui.usesOneShotInitialFit() && ui.initialFitDone {
 		return false
 	}
-	if ui.app.Controlled && *flagWinW > 0 {
+	// 批量网格定尺寸窗口（传了具体 -winx）：由网格定夺尺寸，跳过 fit。
+	if ui.app.Controlled && ui.isBatchGridWindow() {
 		return false
 	}
 	// 矩阵投屏每个窗口也各自 fit 到自己内容比例（主程序只读比例定尺寸），故不跳过。
@@ -73,15 +68,12 @@ func (ui *WindowsUI) tryRefitOnAspectMismatch() bool {
 	if ui.fillScreen() {
 		return false
 	}
-	// 批量投屏（Controlled 且主程序传了 -winw 定尺寸）：窗口尺寸由主程序网格定夺，
-	// 比例不匹配是正常的（窗口竖屏比例 vs 视频横屏）。不调 fit，避免每 16ms 反复检测
-	// 不匹配→调 fit 空转→可能触发重绘闪烁。视频去黑边由 D3D11/WebView2 页面内处理。
-	// tebox 模式跳过：这是「拖动弹回」的主凶——用户拖出失配比例后 16ms 内被 fit
-	// 拽回；画面由 letterbox 受限填满自适应，无需窗口层面补偿。
-	if ui.app.CastMode == CastModeTebox {
+	// 单台（一次性初始 fit）与批量网格窗口均跳过 16ms 持续比例纠偏：
+	// 用户手动拖拽已由 WM_SIZING handleSizing 等比锁定，不再靠定时 fit 拽回导致弹回。
+	if ui.usesOneShotInitialFit() {
 		return false
 	}
-	if ui.app.Controlled && *flagWinW > 0 {
+	if ui.app.Controlled && ui.isBatchGridWindow() {
 		return false
 	}
 	scaler := ui.activeScaler()
@@ -132,10 +124,10 @@ func (ui *WindowsUI) handleTimer(wParam uintptr) {
 		// 若本次改了窗口尺寸，跳过本拍 Present，等下一拍布局落定后再 Present（防绿闪）。
 		if !(ui.tryRefitOnSourceChange() || ui.tryRefitOnAspectMismatch()) {
 			if d3d := ui.app.D3D11Ren.Load(); d3d != nil {
-				d3d.Present()
+				ui.presentD3D11(d3d)
 			}
 			if ren := ui.app.Renderer.Load(); ren != nil {
-				ren.RenderFrame()
+				ui.renderGDI(ren)
 			}
 		}
 		ui.repositionOverlay()

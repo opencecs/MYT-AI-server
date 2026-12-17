@@ -191,6 +191,7 @@ func (s *Scanner) Scan(ctx context.Context, commitValid func() bool) ([]Result, 
 			// V2/V3 名候选通过降级探测 = 装了 tebox 的 V3 盒子，版本原样保留（v2/v3）；
 			// V4 版本标识未定，UDP 回复带的版本同样原样保留
 			Version: udpDev.Version,
+			HostType: udpDev.HostType,
 			State:   0, // /health 通过 = 在线
 			Order:   0,
 		}

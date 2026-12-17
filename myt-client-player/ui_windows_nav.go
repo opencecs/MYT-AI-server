@@ -68,6 +68,9 @@ func (ui *WindowsUI) navWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	switch uint32(msg) {
 	case WM_ERASEBKGND:
 		return 1
+	case WM_DROPFILES:
+		ui.handleDropFiles(wParam)
+		return 0
 	case WM_PAINT:
 		var ps struct {
 			Hdc       uintptr

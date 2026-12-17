@@ -3,7 +3,6 @@
 package main
 
 import (
-	"time"
 	"unsafe"
 )
 
@@ -15,8 +14,26 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		ui.repositionOverlay()
 		return 1
 	case WM_EXITSIZEMOVE:
-		// 拖动/移动结束：执行完整 resize，让 swapchain 尺寸与窗口匹配（拖动中是轻量更新）
+		// 拖动/移动结束：执行完整 resize，让 swapchain 尺寸与窗口匹配（拖动中是轻量更新），
+		// 并同步最新收起态基准客户区尺寸，避免后续操作读到过期 baseWinW/H。
 		ui.layoutChildren()
+		var cc struct{ Left, Top, Right, Bottom int32 }
+		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cc)))
+		cw := cc.Right - cc.Left
+		ch := cc.Bottom - cc.Top
+		if ui.panelExpanded {
+			delta := ui.panelDelta
+			if delta <= 0 {
+				delta = ui.sideExpandedW - ui.sideCollapsedW
+			}
+			cw -= delta
+		}
+		if cw > 0 {
+			ui.baseWinW = cw
+		}
+		if ch > 0 {
+			ui.baseWinH = ch
+		}
 		ui.repositionOverlay()
 		return 0
 	case WM_GETMINMAXINFO:
@@ -54,9 +71,24 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		ui.layoutChildren()
 		fallthrough
 	case WM_MOVE:
+		if ui.nativeSide != nil {
+			ui.nativeSide.CloseOverlays()
+		}
 		ui.repositionOverlay()
 		ui.repositionToast()
 		return 0
+	case WM_ACTIVATE:
+		if wParam&0xFFFF == 0 {
+			if ui.nativeSide != nil {
+				ui.nativeSide.CloseOverlays()
+			}
+			if ui.app.Keymap != nil {
+				ui.app.Keymap.releaseAllPublic()
+			}
+			if ui.kmAimLocked {
+				ui.applyAimLockCursor(false)
+			}
+		}
 	case WM_NCHITTEST:
 		// 窗口样式不变（仍带 WS_THICKFRAME 创建），主程序排版为无缝贴合会临时去掉
 		// WS_THICKFRAME。去掉后系统不再返回边缘缩放 hit-test，这里接管：仅当
@@ -86,17 +118,33 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		ui.handleTimer(wParam)
 		return 0
 	case WM_PARENTNOTIFY:
-		if wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN {
+		ev := uint32(wParam & 0xFFFF)
+		if ev == WM_LBUTTONDOWN || ev == WM_RBUTTONDOWN || ev == WM_MBUTTONDOWN {
+			// 点击落在原生侧边栏内时由侧边栏自己管理焦点（允许 EDIT 获焦或按键捕获），不强行夺回
+			if ui.nativeSide != nil && ui.hSidePanel != 0 {
+				var sr struct{ Left, Top, Right, Bottom int32 }
+				procGetWindowRect.Call(uintptr(ui.hSidePanel), uintptr(unsafe.Pointer(&sr)))
+				pt := struct{ X, Y int32 }{int32(int16(lParam & 0xFFFF)), int32(int16((lParam >> 16) & 0xFFFF))}
+				procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+				if pt.X >= sr.Left && pt.X < sr.Right && pt.Y >= sr.Top && pt.Y < sr.Bottom {
+					return 0
+				}
+			}
 			if ui.hSdlArea != 0 {
 				procSetFocus.Call(uintptr(ui.hSdlArea))
 			}
 		}
 		return 0
-	case WM_KEYDOWN, WM_KEYUP:
+	case WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP:
 		focusH, _, _ := procGetFocus.Call()
-		// 键盘路由:焦点在视频区/主窗口时进键位引擎(F9 全局开关必须可用);
+		// 键盘路由:焦点在视频区/主窗口时进键位引擎(F9 全局开关与 Alt 自由视角必须可用);
 		// 焦点在 WebView2 侧栏时不拦(输入框打字优先,此时开关走侧栏按钮)。
 		if focusH == uintptr(ui.hSdlArea) || focusH == hwnd || focusH == 0 {
+			// Alt+F4 / Alt+Tab 放行给系统默认处理
+			vk := int(wParam & 0xFFFF)
+			if (uint32(msg) == WM_SYSKEYDOWN || uint32(msg) == WM_SYSKEYUP) && (vk == 0x73 || vk == 0x09) {
+				break
+			}
 			ui.handleWin32Keyboard(uint32(msg), wParam, lParam)
 			return 0
 		}
@@ -123,34 +171,17 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			ui.tryFitPublicWindow()
 		}
 		return 0
-	case WM_APP_TEBOX_REFIT:
-		// tebox 方向自适应翻转（竖↔横，tebox_orientation.go）：重置一次性初始
-		// fit 标记，泵下一拍 tryRefitOnSourceChange 按新源尺寸/方向 refit。
-		// 全屏/最大化时窗口尺寸不能动，跳过（画面由 letterbox 自适应）。
-		if !ui.fillScreen() {
-			ui.teboxInitialFitDone = false
-		}
-		return 0
 	case WM_APP_RENDER:
 		// 新帧就绪：立即 Present，不等 WM_TIMER 16ms tick（帧到即渲染，消除抖动）。
 		// WM_TIMER 仍作为兜底（万一 PostMessage 丢失或重连场景）。
 		if d3d := ui.app.D3D11Ren.Load(); d3d != nil {
-			d3d.Present()
-			// 首帧 Present 后延迟隐藏 overlay：首帧可能是 D3D11VA 过渡期 UV=0 黑帧（shader 用 prevTex 显示黑），
-			// 立即隐藏 overlay 会露出黑帧。延迟 500ms 让过渡期过去（硬件就绪出有效画面）再隐藏，
-			// 期间 overlay 遮住黑帧，用户看到“加载中”。有帧就渲染不丢帧，只是 overlay 延迟隐藏。
-			if ui.hOverlay != 0 && ui.app.firstFramePresented.CompareAndSwap(false, true) {
-				go func() {
-					time.Sleep(500 * time.Millisecond)
-					procPostMessageW.Call(uintptr(ui.hParent), WM_APP_HIDE_OVERLAY, 0, 0)
-				}()
-			}
+			ui.presentD3D11(d3d)
 		}
 		return 0
 	case WM_APP_HIDE_OVERLAY:
-		// 首帧后延迟 500ms 隐藏 overlay（遮住过渡期黑帧，出有效画面后再隐藏）
-		if ui.hOverlay != 0 {
-			procShowWindow.Call(uintptr(ui.hOverlay), 0)
+		// 首帧后延迟 500ms 隐藏 overlay（带连接代际校验，防闪断时误隐重连提示）
+		if ui.app.overlay.CommitDelayedHide(uint64(wParam)) {
+			ui.showOverlay("")
 		}
 		// 首帧稳定后收敛键位覆盖层运行态显隐：源尺寸就绪，kmPctToClient 可用；
 		// 未编辑但 F9+按键提醒开着时把运行态键帽标记显示出来（启动收敛唯一入口）。
@@ -172,11 +203,14 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		// F9 切换键盘映射:toast 提示 + 侧边栏状态同步
 		ui.onKeymapToggled(wParam == 1)
 		return 0
+	case WM_APP_KM_AIMLOCK:
+		ui.applyAimLockCursor(wParam == 1)
+		return 0
+	case WM_APP_KM_REPAINT:
+		ui.repaintKeymapOverlay()
+		return 0
 	case WM_APP_OVERLAY:
-		ui.mu.Lock()
-		text := ui.overlayText
-		ui.mu.Unlock()
-		ui.showOverlay(text)
+		ui.showOverlay(ui.app.overlay.CurrentText())
 		return 0
 	case WM_APP_CLARITY_TOAST:
 		// 清晰度切换成功反馈：码率档位无视觉信号（分辨率不变），toast 是唯一可感知确认
@@ -186,6 +220,9 @@ func (ui *WindowsUI) wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		// 首帧上屏后初始化侧边栏（或超时兜底触发）。同步执行：WebView2 必须在
 		// 创建它的 STA 线程初始化；Embed 自带消息泵，期间主窗口消息仍被派发。
 		ui.doSidebarInit()
+		return 0
+	case WM_APP_SIDE_ASYNC:
+		ui.drainSideAsync()
 		return 0
 	case WM_APP_FIRST_FRAME:
 		ui.handleFirstFrame()

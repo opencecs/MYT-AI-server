@@ -34,9 +34,9 @@ func (p *PkgData) WrapInt(val int) {
 }
 
 // WrapData 包装数据
+// C++实现: len<=0时不写任何数据
 func (p *PkgData) WrapData(data []byte) {
-	if data == nil {
-		writeInt(p.buf, 0)
+	if data == nil || len(data) == 0 {
 		return
 	}
 	writeInt(p.buf, len(data))
@@ -77,6 +77,13 @@ func (p *PkgData) UnwrapInt() (int, error) {
 // UnwrapData 解包数据
 // C++实现: 每次调用都先检查Magic头，再从offset读取长度和数据
 func (p *PkgData) UnwrapData() ([]byte, error) {
+	// 与C++对齐：offset已到末尾时返回nil（空数据），不报错
+	// C++: if(m_offset >= m_size){ len=0; return NULL; }
+	// 注意：C++先检查offset再检查Magic，Go端保持相同顺序
+	if p.offset >= p.buf.Len() {
+		return nil, nil
+	}
+
 	// 检查Magic（与C++ UnWrapData一致）
 	if p.buf.Len() < 4 {
 		return nil, fmt.Errorf("no enough data for magic")

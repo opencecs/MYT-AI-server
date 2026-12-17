@@ -46,7 +46,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", typ)
-	w.Header().Set("Cache-Control", "private, immutable, max-age=31536000")
+	// 短周期私有缓存（30s）：既让前端 useStableImageSrc 预解码复用与虚拟滚动上下回滚秒出图，
+	// 又彻底杜绝旧版 immutable + 1 年 max-age 导致一次性 ?v= URL 无限堆积触发 WebView2 OOM。
+	w.Header().Set("Cache-Control", "private, max-age=30")
 	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, item.Version))
 	_, _ = w.Write(img)
 }

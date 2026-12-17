@@ -4,10 +4,14 @@
   "phoneModel": {
     "exportModel": "导出机型", "importModel": "导入机型",
     "exportTitle": "导出机型", "importTitle": "导入机型",
-    "suffixPlaceholder": "备份后缀名",
+    "suffixPlaceholder": "备份文件名后缀（如：_test）",
     "exportSuccess": "导出成功", "importSuccess": "导入成功",
     "empty": "暂无备份机型", "noContainer": "该设备暂无云机",
-    "backupList": "备份列表", "delete": "删除", "deleteSuccess": "删除成功"
+    "backupList": "备份列表", "delete": "删除", "deleteSuccess": "删除成功",
+    "download": "下载", "downloadTitle": "下载机型备份",
+    "downloadHint": "备份将下载到本地 PC（机型备份目录），不删除设备上的备份。",
+    "downloadDone": "下载完成，已保存到：{{path}}",
+    "openDirFailed": "打开机型备份目录失败"
   },
   "android": {
     "deviceMode": "设备", "localMode": "本地",

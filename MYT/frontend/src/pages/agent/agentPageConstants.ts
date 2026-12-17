@@ -1,3 +1,5 @@
+// 智能体页视图与状态常量。
+
 import { gsap } from 'gsap'
 import { useGSAP } from '@gsap/react'
 import { MessageSquare, Sparkles, Clock, Radio, Activity } from 'lucide-react'

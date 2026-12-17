@@ -2,10 +2,13 @@
 
 package main
 
-// keymap_overlay_windows.go — 键位映射编辑覆盖层会话控制(进入/退出、添加、绑定、删除)。
-// 绘制与鼠标交互在 keymap_overlay_paint.go。
+// keymap_overlay_windows.go — 键位映射编辑覆盖层会话控制(进入/退出、添加、绑定、删除、FPS 锁鼠光标)。
+// GDI+ 半透明绘制与鼠标交互在 keymap_overlay_paint.go。
 
-import "strconv"
+import (
+	"strconv"
+	"unsafe"
+)
 
 // kmOverlayProcCB 覆盖层窗口过程回调(包一层变量避免闭包逃逸)。
 var kmOverlayProcCB uintptr
@@ -13,21 +16,15 @@ var kmOverlayProcCB uintptr
 const (
 	// WM_APP_KM_TOGGLE F9 切换后经 PostMessage 转 UI 线程弹 toast
 	WM_APP_KM_TOGGLE = WM_USER + 17
-	// IDC_CROSS 十字光标(放置/拖动语义)
+	// IDC_CROSS 十字光标(放置语义)
 	IDC_CROSS = 32515
-	// kmTransColor 色键透明色 RGB(1,0,0)
-	kmTransColor = 0x00000001
 
-	kmMarkerR    = 16 // 标记可视半径(客户端像素)
-	kmHitR       = 24 // 命中判定半径
-	kmSwipeEndR  = 9  // 滑动终点手柄半径
-	kmHintH      = 30 // 顶部提示条高度
-	kmHandleR    = 7  // dpad 环缩放手柄半径
-	kmDelHitR    = 12 // × 删除钮命中半径
+	kmMarkerR   = 18 // 标记基础可视半径(客户端像素)
+	kmHitR      = 26 // 命中判定半径
+	kmSwipeEndR = 14 // 滑动终点手柄命中半径
+	kmHandleR   = 9  // 摇杆/技能环缩放手柄半径
+	kmDelHitR   = 13 // × 删除钮命中半径
 )
-
-// WindowsUI 键位编辑会话字段(定义于 ui_windows.go struct)。
-// 本文件实现其全部行为。
 
 // keymapOvlWndProc 覆盖层窗口过程。
 func (ui *WindowsUI) keymapOvlWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
@@ -35,26 +32,36 @@ func (ui *WindowsUI) keymapOvlWndProc(hwnd, msg, wParam, lParam uintptr) uintptr
 	case WM_ERASEBKGND:
 		return 1
 	case WM_PAINT:
-		ui.paintKeymapOverlay(hwnd)
+		// UpdateLayeredWindow 模式下不走 GDI BeginPaint，仅校验避免重复 WM_PAINT
+		procValidateRect.Call(hwnd, 0)
 		return 0
 	case WM_SETCURSOR:
-		// 十字光标是编辑语义(放置/拖动标记);运行态穿透点击,光标交给下层(箭头)。
 		ui.mu.Lock()
 		editing := ui.kmEditing
+		hovKind := ui.kmHoverKind
 		ui.mu.Unlock()
-		if editing {
-			hCursor, _, _ := procLoadCursorW.Call(0, IDC_CROSS)
+		if !editing {
+			hCursor, _, _ := procLoadCursorW.Call(0, IDC_ARROW)
 			procSetCursor.Call(hCursor)
 			return 1
 		}
-		hCursor, _, _ := procLoadCursorW.Call(0, IDC_ARROW)
+		var curID uintptr = IDC_CROSS
+		switch hovKind {
+		case kmHitMain, kmHitSwipeEnd:
+			curID = IDC_SIZEALL
+		case kmHitResize:
+			curID = IDC_SIZENWSE
+		case kmHitDelete:
+			curID = 32649 // IDC_HAND
+		}
+		hCursor, _, _ := procLoadCursorW.Call(0, curID)
 		procSetCursor.Call(hCursor)
 		return 1
 	case WM_LBUTTONDOWN:
 		ui.kmOnLButtonDown(int32(int16(lParam&0xFFFF)), int32(int16((lParam>>16)&0xFFFF)))
 		return 0
 	case WM_MOUSEMOVE:
-		ui.kmOnMouseMove(int32(int16(lParam&0xFFFF)), int32(int16((lParam>>16)&0xFFFF)))
+		ui.kmOnMouseMove(int32(int16(lParam&0xFFFF)), int32(int16((lParam>>16)&0xFFFF)), (wParam&0x0001) != 0)
 		return 0
 	case WM_LBUTTONUP:
 		procReleaseCapture.Call()
@@ -67,17 +74,53 @@ func (ui *WindowsUI) keymapOvlWndProc(hwnd, msg, wParam, lParam uintptr) uintptr
 	case WM_RBUTTONUP:
 		ui.kmOnRButton(int32(int16(lParam&0xFFFF)), int32(int16((lParam>>16)&0xFFFF)))
 		return 0
-	// 注:WM_MOUSEWHEEL 永远到不了本窗口(overlay 是 NOACTIVATE 无焦点,
-	// 滚轮消息只发焦点窗口)——标记缩放的滚轮在主窗口 handleMouseWheel 拦截转发。
 	}
 	ret, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 	return ret
+}
+
+// applyAimLockCursor UI 线程控制 FPS 准星锁鼠：ClipCursor + 居中 + 隐藏光标 + HUD 提示。
+func (ui *WindowsUI) applyAimLockCursor(locked bool) {
+	if locked && ui.hSdlArea != 0 {
+		var rc struct{ Left, Top, Right, Bottom int32 }
+		procGetClientRect.Call(uintptr(ui.hSdlArea), uintptr(unsafe.Pointer(&rc)))
+		tl := struct{ X, Y int32 }{rc.Left, rc.Top}
+		br := struct{ X, Y int32 }{rc.Right, rc.Bottom}
+		procClientToScreen.Call(uintptr(ui.hSdlArea), uintptr(unsafe.Pointer(&tl)))
+		procClientToScreen.Call(uintptr(ui.hSdlArea), uintptr(unsafe.Pointer(&br)))
+		if br.X-tl.X > 16 && br.Y-tl.Y > 16 {
+			clip := struct{ Left, Top, Right, Bottom int32 }{tl.X + 4, tl.Y + 4, br.X - 4, br.Y - 4}
+			procClipCursor.Call(uintptr(unsafe.Pointer(&clip)))
+			cx := (tl.X + br.X) / 2
+			cy := (tl.Y + br.Y) / 2
+			procSetCursorPos.Call(uintptr(cx), uintptr(cy))
+		}
+		if !ui.kmCursorHidden {
+			procShowCursor.Call(0)
+			ui.kmCursorHidden = true
+		}
+		ui.kmAimLocked = true
+		procSetFocus.Call(uintptr(ui.hSdlArea))
+		ui.syncKeymapOverlayVis()
+		return
+	}
+
+	ui.kmAimLocked = false
+	procClipCursor.Call(0)
+	if ui.kmCursorHidden {
+		procShowCursor.Call(1)
+		ui.kmCursorHidden = false
+	}
+	ui.syncKeymapOverlayVis()
 }
 
 // ─── 编辑会话控制(经 dispatchMessage 类型断言调用) ──────────────────────────
 
 // KeymapSetEditing 进入/退出编辑模式(覆盖层显隐 + 工作副本生命周期)。
 func (ui *WindowsUI) KeymapSetEditing(on bool) {
+	if on && ui.app.Keymap != nil && ui.app.Keymap.AimLocked() {
+		ui.app.Keymap.SetAimLock(false)
+	}
 	ui.mu.Lock()
 	if on {
 		if ui.kmWork == nil {
@@ -89,30 +132,39 @@ func (ui *WindowsUI) KeymapSetEditing(on bool) {
 		}
 		ui.kmCaptureID = ""
 		ui.kmCaptureSlot = -1
+		ui.kmDragIdx = -1
+		ui.kmDragB = false
+		ui.kmDragResize = false
+		ui.kmHoverIdx = -1
+		ui.kmHoverKind = kmHitNone
 		ui.kmEditing = true
 		ui.mu.Unlock()
-		ui.installKmWheelHook() // 焦点在 WebView2 时滚轮到不了主窗口,低级钩子兜底
+		ui.installKmWheelHook()
 		ui.showKeymapOverlay()
 	} else {
 		work := ui.kmWork
 		ui.kmWork = nil
 		ui.kmEditing = false
 		ui.kmSelID = ""
-		ui.kmCaptureID = "" // 残留捕获态会在退出后吞掉游戏按键(P0)
+		ui.kmCaptureID = ""
 		ui.kmCaptureSlot = -1
+		ui.kmDragIdx = -1
+		ui.kmDragB = false
+		ui.kmDragResize = false
+		ui.kmHoverIdx = -1
+		ui.kmHoverKind = kmHitNone
 		ui.mu.Unlock()
 		ui.removeKmWheelHook()
 		if work != nil {
 			ui.app.Keymap.saveProfile(work)
 		}
-		// 退出编辑后按运行态提醒开关决定显隐(编辑态隐藏逻辑不再无条件盖掉运行态)。
 		ui.syncKeymapOverlayVis()
 	}
 	ui.EvalKeymapUI()
 	ui.syncStateToPanel()
 }
 
-// KeymapAddEntry 添加一条映射(放在画面中心,随后用户拖动调整)。
+// KeymapAddEntry 添加一条映射（按游戏常用位智能错开摆放，随后拖动微调）。
 func (ui *WindowsUI) KeymapAddEntry(typ string) {
 	ui.mu.Lock()
 	work := ui.kmWork
@@ -120,39 +172,95 @@ func (ui *WindowsUI) KeymapAddEntry(typ string) {
 		ui.mu.Unlock()
 		return
 	}
-	en := KeymapEntry{ID: newKeymapID(), Type: typ}
+	// 轻量错位，避免连点添加时全部叠死在同一坐标
+	stagger := float64((len(work.Entries) % 5) * 320)
+	en := KeymapEntry{ID: newKeymapID(), Type: typ, Scale: 1.0}
+	enterCapture := true
 	switch typ {
 	case kmTypeDpad:
 		en.Keys = []string{"KeyW", "KeyA", "KeyS", "KeyD"}
-		en.R = 700
-		en.X, en.Y = 5000, 5000
+		en.R = 1150
+		en.X, en.Y = 1650, 7550
+		enterCapture = false
+	case kmTypeAim:
+		en.Keys = []string{"Backquote"}
+		en.Sens = 1.0
+		en.X, en.Y = 6200, 4400
+		enterCapture = false
+	case kmTypeFire:
+		en.X, en.Y = 8450, 7350
+		enterCapture = false
+	case kmTypeSkill:
+		en.Keys = []string{""}
+		en.R = 1150
+		en.SkillMode = "aim"
+		en.CancelX, en.CancelY = 8950, 1650
+		en.X, en.Y = 7400+stagger/2, 7600-stagger/2
 	case kmTypeSwipe:
 		en.Keys = []string{""}
-		en.X, en.Y = 4200, 5000
-		en.X2, en.Y2 = 5800, 5000
+		en.X, en.Y = 4200, 5000+stagger/2
+		en.X2, en.Y2 = 5800, 5000+stagger/2
 	case kmTypeAndroid:
 		en.Keys = []string{""}
 		en.Android = "back"
-		en.X, en.Y = 5000, 5000
+		en.X, en.Y = 4600+stagger, 4600+stagger/2
 	default:
 		en.Type = kmTypeTap
 		en.Keys = []string{""}
-		en.X, en.Y = 5000, 5000
+		en.TapMode = "hold"
+		en.X, en.Y = 4600+stagger, 4600+stagger/2
+	}
+	clampPct(&en.X)
+	clampPct(&en.Y)
+	work.Entries = append(work.Entries, en)
+	ui.kmSelID = en.ID
+	if enterCapture {
+		ui.kmCaptureID = en.ID
+		ui.kmCaptureSlot = -1
+	} else {
+		ui.kmCaptureID = ""
+		ui.kmCaptureSlot = -1
+	}
+	ui.mu.Unlock()
+	if enterCapture && ui.hSdlArea != 0 {
+		procSetFocus.Call(uintptr(ui.hSdlArea))
+	}
+	ui.repaintKeymapOverlay()
+	ui.EvalKeymapUI()
+}
+
+// KeymapAddTapAt 编辑态点击画面空白处：原地放置新点击键并立即等待按键绑定（雷电/MuMu 同款直觉）。
+func (ui *WindowsUI) KeymapAddTapAt(pctX, pctY float64) {
+	ui.mu.Lock()
+	work := ui.kmWork
+	if work == nil || !ui.kmEditing {
+		ui.mu.Unlock()
+		return
+	}
+	clampPct(&pctX)
+	clampPct(&pctY)
+	en := KeymapEntry{
+		ID:      newKeymapID(),
+		Type:    kmTypeTap,
+		Keys:    []string{""},
+		X:       pctX,
+		Y:       pctY,
+		TapMode: "hold",
+		Scale:   1.0,
 	}
 	work.Entries = append(work.Entries, en)
 	ui.kmSelID = en.ID
-	// 新增即进入改键捕获:点完类型块 → 直接按任意键完成首个绑定(雷电同款节奏)
 	ui.kmCaptureID = en.ID
 	ui.kmCaptureSlot = -1
 	ui.mu.Unlock()
+	if ui.hSdlArea != 0 {
+		procSetFocus.Call(uintptr(ui.hSdlArea))
+	}
 	ui.repaintKeymapOverlay()
 	ui.EvalKeymapUI()
 }
 
 // KeymapBindCode 把捕获到的按键绑到选中条目。
-// dpad:slot>=0 指定槽位(0上/1左/2下/3右),slot<0 填首个空槽(满则覆盖"右");
-// 其余类型忽略 slot。同一键在其它槽位的旧绑定会被清除(一键一方向)。
-// 绑定完成即退出改键捕获(下次按键不再被吃)。
 func (ui *WindowsUI) KeymapBindCode(code string, slot int) {
 	if code == "" {
 		return
@@ -169,6 +277,12 @@ func (ui *WindowsUI) KeymapBindCode(code string, slot int) {
 		return
 	}
 	en := &work.Entries[idx]
+	if en.Type == kmTypeFire {
+		ui.kmCaptureID = ""
+		ui.kmCaptureSlot = -1
+		ui.mu.Unlock()
+		return
+	}
 	if en.Type == kmTypeDpad {
 		pos := slot
 		if pos < 0 || pos > 3 {
@@ -189,7 +303,7 @@ func (ui *WindowsUI) KeymapBindCode(code string, slot int) {
 		for len(en.Keys) < 4 {
 			en.Keys = append(en.Keys, "")
 		}
-		for i := range en.Keys { // 一键一槽:清掉其它槽的同键绑定
+		for i := range en.Keys {
 			if en.Keys[i] == code {
 				en.Keys[i] = ""
 			}
@@ -202,7 +316,6 @@ func (ui *WindowsUI) KeymapBindCode(code string, slot int) {
 			en.Keys[0] = code
 		}
 	}
-	// 绑定完成退出改键捕获
 	ui.kmCaptureID = ""
 	ui.kmCaptureSlot = -1
 	ui.mu.Unlock()
@@ -210,9 +323,7 @@ func (ui *WindowsUI) KeymapBindCode(code string, slot int) {
 	ui.EvalKeymapUI()
 }
 
-// KeymapSetProp 修改选中条目属性(tapMode / android 动作 / dpad 半径 / 按键大小)。
-// 画面即时重绘(键帽/环跟随滑杆);侧栏推送走 TIMER_KM_EVAL 防抖——拖动中
-// input 高频提交,直接 EvalKeymapUI 会重建滑杆 DOM 打断拖动。
+// KeymapSetProp 修改选中条目属性(tapMode / android / r / size / sens / skillmode)。
 func (ui *WindowsUI) KeymapSetProp(id, prop, val string) {
 	ui.mu.Lock()
 	work := ui.kmWork
@@ -226,6 +337,11 @@ func (ui *WindowsUI) KeymapSetProp(id, prop, val string) {
 					en.TapMode = val
 					ok = true
 				}
+			case "skillmode":
+				if val == "aim" || val == "instant" {
+					en.SkillMode = val
+					ok = true
+				}
 			case "android":
 				for _, a := range kmAndroidKeys {
 					if a == val {
@@ -234,13 +350,18 @@ func (ui *WindowsUI) KeymapSetProp(id, prop, val string) {
 					}
 				}
 			case "r":
-				if fv, err := strconv.ParseFloat(val, 64); err == nil && fv >= 20 && fv <= 250 {
-					en.R = fv * 10 // 滑杆值 20~250 → 万分比 200~2500
+				if fv, err := strconv.ParseFloat(val, 64); err == nil && fv >= 30 && fv <= 300 {
+					en.R = fv * 10 // 滑杆值 30~300 → 万分比 300~3000
+					ok = true
+				}
+			case "sens":
+				if fv, err := strconv.ParseFloat(val, 64); err == nil && fv >= 20 && fv <= 300 {
+					en.Sens = fv / 100.0 // 滑杆值 20~300 → 0.2~3.0
 					ok = true
 				}
 			case "size":
 				if fv, err := strconv.ParseFloat(val, 64); err == nil && fv >= 60 && fv <= 300 {
-					en.Scale = fv / 100 // 滑杆值 60~300(百分比) → 0.6~3.0,与滚轮同域
+					en.Scale = fv / 100
 					ok = true
 				}
 			}
@@ -248,9 +369,17 @@ func (ui *WindowsUI) KeymapSetProp(id, prop, val string) {
 	}
 	ui.mu.Unlock()
 	if ok {
-		ui.repaintKeymapOverlay() // 画面键帽/环立即跟随滑杆变化
+		ui.repaintKeymapOverlay()
 		procSetTimer.Call(uintptr(ui.hParent), TIMER_KM_EVAL, 120, 0)
 	}
+}
+
+// KeymapSetOpacity 侧边栏调整运行态按键提醒不透明度(20~100)。
+func (ui *WindowsUI) KeymapSetOpacity(pct int) {
+	if ui.app.Keymap != nil {
+		ui.app.Keymap.setOpacity(pct)
+	}
+	ui.repaintKeymapOverlay()
 }
 
 // KeymapDeleteEntry 删除选中条目。
@@ -268,6 +397,12 @@ func (ui *WindowsUI) KeymapDeleteEntry(id string) {
 	if ui.kmSelID == id {
 		ui.kmSelID = ""
 	}
+	if ui.kmCaptureID == id {
+		ui.kmCaptureID = ""
+		ui.kmCaptureSlot = -1
+	}
+	ui.kmHoverIdx = -1
+	ui.kmHoverKind = kmHitNone
 	ui.mu.Unlock()
 	ui.repaintKeymapOverlay()
 	ui.EvalKeymapUI()
@@ -279,8 +414,13 @@ func (ui *WindowsUI) KeymapCancelEdit() {
 	ui.kmWork = nil
 	ui.kmEditing = false
 	ui.kmSelID = ""
-	ui.kmCaptureID = "" // 残留捕获态会在退出后吞掉游戏按键(P0)
+	ui.kmCaptureID = ""
 	ui.kmCaptureSlot = -1
+	ui.kmDragIdx = -1
+	ui.kmDragB = false
+	ui.kmDragResize = false
+	ui.kmHoverIdx = -1
+	ui.kmHoverKind = kmHitNone
 	ui.mu.Unlock()
 	ui.removeKmWheelHook()
 	ui.syncKeymapOverlayVis()
@@ -311,7 +451,6 @@ func (ui *WindowsUI) KeymapExported(path string) {
 }
 
 // KeymapWorkRenamed 预设重命名同步到编辑中的工作副本。
-// renamePreset 只改磁盘文件;不同步的话「完成并保存」会用旧名覆盖回去。
 func (ui *WindowsUI) KeymapWorkRenamed(id, name string) {
 	ui.mu.Lock()
 	if ui.kmWork != nil && ui.kmWork.ID == id {
@@ -320,9 +459,7 @@ func (ui *WindowsUI) KeymapWorkRenamed(id, name string) {
 	ui.mu.Unlock()
 }
 
-// KeymapPresetDeleted 预设删除后清理指向它的编辑会话:
-// 工作副本持有被删预设的 ID,留着会在「完成」时把文件重新写活。
-// dispatch 层调用,随后统一 EvalKeymapUI 刷新面板。
+// KeymapPresetDeleted 预设删除后清理指向它的编辑会话。
 func (ui *WindowsUI) KeymapPresetDeleted(id string) {
 	ui.mu.Lock()
 	hit := ui.kmWork != nil && ui.kmWork.ID == id
@@ -330,8 +467,11 @@ func (ui *WindowsUI) KeymapPresetDeleted(id string) {
 		ui.kmWork = nil
 		ui.kmEditing = false
 		ui.kmSelID = ""
-		ui.kmCaptureID = "" // 残留捕获态会在退出后吞掉游戏按键(P0)
+		ui.kmCaptureID = ""
 		ui.kmCaptureSlot = -1
+		ui.kmDragIdx = -1
+		ui.kmDragB = false
+		ui.kmDragResize = false
 	}
 	ui.mu.Unlock()
 	if hit {

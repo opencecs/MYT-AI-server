@@ -1,19 +1,24 @@
+// 缓存清理面板内容。
+
 import { useState, useEffect } from 'react'
-import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/maintenanceservicewrapper'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/services/maintsvc/maintenanceservicewrapper'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
 import { useTranslation } from 'react-i18next'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
 
 interface CacheItem { key: string; label: string; sizeMB: number }
 
+/** 缓存清理面板内容：展示设备缓存占用并执行清理（MaintenanceModal 内嵌页）。 */
 export function CacheContent({ deviceIP, androidName, onClose }: { deviceIP: string; androidName: string; onClose?: () => void }) {
   const { t } = useTranslation()
   const { addTask, openPanel } = useTaskQueue()
   const [items, setItems] = useState<CacheItem[]>([])
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
-  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void | Promise<void> } | null>(null)
+  // 清理缓存二次确认（useConfirm 收编）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const fetch = async () => {
     setLoading(true)
@@ -39,8 +44,7 @@ export function CacheContent({ deviceIP, androidName, onClose }: { deviceIP: str
   const handleClean = () => {
     const categories = items.filter(i => checked[i.key] && i.sizeMB > 0).map(i => i.key)
     if (categories.length === 0) { showToast(t('maintenance:cache.selectItems')); return }
-    setConfirmAction({ title: t('maintenance:cache.cleanTitle'), message: t('maintenance:cache.cleanMsg', { name: androidName, count: categories.length }), onConfirm: async () => {
-      setConfirmAction(null)
+    ask(t('maintenance:cache.cleanTitle'), t('maintenance:cache.cleanMsg', { name: androidName, count: categories.length }), async () => {
       const taskId = await addTask({
         type: 'cleanCache',
         targets: [{ deviceIp: deviceIP, name: androidName, categories }],
@@ -52,7 +56,7 @@ export function CacheContent({ deviceIP, androidName, onClose }: { deviceIP: str
         openPanel(taskId)
         onClose?.()
       }
-    }})
+    }, t('maintenance:cache.confirmClean'))
   }
 
   return (
@@ -92,7 +96,7 @@ export function CacheContent({ deviceIP, androidName, onClose }: { deviceIP: str
           </button>
         </div>
       </div>
-      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('maintenance:cache.confirmClean')} onConfirm={confirmAction.onConfirm} onCancel={() => setConfirmAction(null)} />}
+      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={confirmAction.confirmLabel} onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }} onCancel={() => setConfirmAction(null)} />}
     </div>
   )
 }

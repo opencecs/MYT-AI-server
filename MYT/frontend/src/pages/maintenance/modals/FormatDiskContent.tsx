@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle } from 'lucide-react'
-import { showToast } from '../../../components/Toast'
+import { showToast } from '../../../components/ui/Toast'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
-import { makeArithmeticChallenge } from '../../../utils/arithmeticChallenge'
-import type { ConfirmChallenge } from '../../../components/ConfirmDialog'
+import { makeArithmeticChallenge } from '../../../utils/auth/arithmeticChallenge'
+import type { ConfirmChallenge } from '../../../components/ui/ConfirmDialog'
 
 /**
  * 格式化磁盘（设备级清盘）——单层确认弹窗：

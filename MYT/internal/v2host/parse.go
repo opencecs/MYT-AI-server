@@ -1,6 +1,7 @@
 package v2host
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 
@@ -11,8 +12,16 @@ import (
 // 云机创建时必带 idx label（坑位号），V2 Web 的解析器不过滤，
 // 但 myt_sdk 混进云机列表会成为无法操作的脏卡片，这里按 idx 严格过滤。
 func IsCloudPhone(c ContainerInfo) bool {
-	if c.Labels != nil && strings.TrimSpace(c.Labels["idx"]) != "" {
-		return true
+	if c.Labels != nil {
+		// 显式排除插件/系统附属/工具容器（对齐 LG.js:2192）
+		if strings.TrimSpace(c.Labels["myt_plugin_id"]) != "" ||
+			strings.TrimSpace(c.Labels["myt_plugin_name"]) != "" ||
+			strings.TrimSpace(c.Labels["myt-client-tool"]) != "" {
+			return false
+		}
+		if strings.TrimSpace(c.Labels["idx"]) != "" {
+			return true
+		}
 	}
 	// 兜底：81 dc_api/v1/create 建的容器可能不带 idx label（与 V2 Web 手工建容器的
 	// label 体系不同），但命名约定一致——{主机序列号}_{坑位}_{序号}-{端口}，
@@ -43,17 +52,20 @@ func nameSuffixSlot(name string) int {
 // 映射口径与 V2 Web 端 analysisDeviceList 一致：
 //   - 名称取 Names[0]（去掉前导 "/"）
 //   - 状态取 Docker State（running/exited/...，与坑位表 a.status === 'running' 口径一致）
-//   - 坑位号优先取容器 label "idx"，否则取名称末段 "_<数字>"，取不到为 0
-//   - IP 填主机 IP（容器对外通信都经主机端口映射）
+//   - 坑位号优先取容器 label "idx"，其次取 3 段命名中段（{sn}_{slot}_{seq}[-{port}]），再退回末段 "_<数字>"，取不到为 0
+//   - IP 填主机 IP；若容器挂在 macvlan（myt）等网络，同时填充 NetworkName / ContainerIP
 func ToAndroidInfo(c ContainerInfo, hostDeviceID string, hostIP string) config.AndroidInfo {
+	netName, containerIP := extractNetwork(c)
 	a := config.AndroidInfo{
-		ID:       c.ID,
-		Name:     containerName(c),
-		Status:   c.State,
-		Image:    c.Image,
-		IndexNum: slotIndex(c),
-		DeviceID: hostDeviceID,
-		IP:       hostIP,
+		ID:          c.ID,
+		Name:        containerName(c),
+		Status:      c.State,
+		Image:       c.Image,
+		IndexNum:    slotIndex(c),
+		DeviceID:    hostDeviceID,
+		IP:          hostIP,
+		NetworkName: netName,
+		ContainerIP: containerIP,
 	}
 	if len(c.Ports) > 0 {
 		a.PortBindings = make(map[string][]config.PortBinding, len(c.Ports))
@@ -71,6 +83,56 @@ func ToAndroidInfo(c ContainerInfo, hostDeviceID string, hostIP string) config.A
 	return a
 }
 
+// extractNetwork 从 Docker NetworkSettings.Networks 提取网络名与容器 IP。
+// 优先选名称含 "myt"（macvlan 直连网络）且有 IP 的条目；其次选任意有 IP 的条目；
+// 均无 IP 时退回首个网络名（仍优先 "myt"），按网络名字典序保证确定性。
+func extractNetwork(c ContainerInfo) (networkName string, containerIP string) {
+	if c.NetworkSettings == nil || len(c.NetworkSettings.Networks) == 0 {
+		return "", ""
+	}
+	names := make([]string, 0, len(c.NetworkSettings.Networks))
+	for k := range c.NetworkSettings.Networks {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	var fallbackName, fallbackIP string
+	var emptyMytName, emptyFirstName string
+	for _, name := range names {
+		ep := c.NetworkSettings.Networks[name]
+		ip := strings.TrimSpace(ep.IPAddress)
+		if ip == "" && ep.IPAMConfig != nil {
+			// macvlan 容器关机时 Docker 清空 IPAddress，静态 IP 保留在 IPAMConfig.IPv4Address（LG.js:2261）
+			ip = strings.TrimSpace(ep.IPAMConfig.IPv4Address)
+		}
+		lower := strings.ToLower(name)
+		// 精确识别 macvlan（"myt" 或 "macvlan*"），不把私有网卡 "myt_bridge_*" 误判为 macvlan
+		isMyt := (lower == "myt" || strings.HasPrefix(lower, "macvlan")) && !strings.HasPrefix(lower, "myt_bridge")
+		if ip != "" {
+			if isMyt {
+				return name, ip
+			}
+			if fallbackName == "" {
+				fallbackName, fallbackIP = name, ip
+			}
+		} else {
+			if isMyt && emptyMytName == "" {
+				emptyMytName = name
+			}
+			if emptyFirstName == "" {
+				emptyFirstName = name
+			}
+		}
+	}
+	if fallbackName != "" {
+		return fallbackName, fallbackIP
+	}
+	if emptyMytName != "" {
+		return emptyMytName, ""
+	}
+	return emptyFirstName, ""
+}
+
 // containerName 容器名：Names[0] 去掉前导 "/"（Docker 命名惯例）
 func containerName(c ContainerInfo) string {
 	if len(c.Names) == 0 {
@@ -79,7 +141,8 @@ func containerName(c ContainerInfo) string {
 	return strings.TrimPrefix(c.Names[0], "/")
 }
 
-// slotIndex 坑位号：label "idx" 优先，其次名称末段 "_<数字>"（如 myt_3 → 3），均无则 0
+// slotIndex 坑位号：label "idx" 优先；其次 3 段及以上命名的中段（如 {sn}_4_2-30001 / {sn}_4_1 → 4）；
+// 再退回名称末段 "_<数字>"（如 myt_3 → 3），均无则 0。
 func slotIndex(c ContainerInfo) int {
 	if c.Labels != nil {
 		if v, ok := c.Labels["idx"]; ok {
@@ -89,6 +152,9 @@ func slotIndex(c ContainerInfo) int {
 		}
 	}
 	name := containerName(c)
+	if n := nameSuffixSlot(name); n > 0 {
+		return n
+	}
 	if i := strings.LastIndex(name, "_"); i >= 0 && i+1 < len(name) {
 		if n, err := strconv.Atoi(name[i+1:]); err == nil {
 			return n

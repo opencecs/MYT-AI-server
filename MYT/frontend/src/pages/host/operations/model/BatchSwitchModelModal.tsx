@@ -1,7 +1,9 @@
+// 批量切换机型弹窗壳（双方向分派）。
+
 import { useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X, Info } from 'lucide-react'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
 import type { AndroidInfo, MirrorItem } from '../../../../types/index'
 import { isContainerImage } from './modelSwitchUtils'
 import { ContainerSection } from './BatchSwitchModelContainer'
@@ -15,6 +17,7 @@ interface Props {
   onSwitched?: (android: AndroidInfo) => void
 }
 
+/** 批量切换机型弹窗（容器→模拟器）：选目标机型逐台切换（任务队列化）。 */
 function BatchSwitchModelModal({ selectedAndroids, mirrors, onClose, onSwitched }: Props) {
   const rootRef = useRef<HTMLDivElement>(null)
   useModalEnter(rootRef)

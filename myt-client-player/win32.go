@@ -107,6 +107,11 @@ var (
 	procCreateRoundRectRgn         = gdi32.NewProc("CreateRoundRectRgn")
 	procSelectClipRgn              = gdi32.NewProc("SelectClipRgn")
 	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
+	procUpdateLayeredWindow        = user32.NewProc("UpdateLayeredWindow")
+	procClipCursor                 = user32.NewProc("ClipCursor")
+	procShowCursor                 = user32.NewProc("ShowCursor")
+	procSetCursorPos               = user32.NewProc("SetCursorPos")
+	procGetCursorPos               = user32.NewProc("GetCursorPos")
 	procClientToScreen             = user32.NewProc("ClientToScreen")
 	procSetBkMode                  = gdi32.NewProc("SetBkMode")
 	procSetTextColor               = gdi32.NewProc("SetTextColor")
@@ -133,11 +138,12 @@ var (
 	procSetCapture         = user32.NewProc("SetCapture")
 	procReleaseCapture     = user32.NewProc("ReleaseCapture")
 
-	// Drag-and-drop
-	procDragAcceptFiles = shell32.NewProc("DragAcceptFiles")
-	procDragQueryFileW  = shell32.NewProc("DragQueryFileW")
-	procDragFinish      = shell32.NewProc("DragFinish")
-	procShellExecuteW   = shell32.NewProc("ShellExecuteW")
+	// Drag-and-drop & UIPI message filter
+	procDragAcceptFiles             = shell32.NewProc("DragAcceptFiles")
+	procDragQueryFileW              = shell32.NewProc("DragQueryFileW")
+	procDragFinish                  = shell32.NewProc("DragFinish")
+	procShellExecuteW               = shell32.NewProc("ShellExecuteW")
+	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
 
 	// 低级鼠标钩子(键位编辑态滚轮转发用)
 	procSetWindowsHookExW   = user32.NewProc("SetWindowsHookExW")
@@ -322,13 +328,25 @@ const (
 	WM_APP_UPLOAD_SIDEBAR  = WM_USER + 19 // 上传状态/进度同步侧边栏（uploadJS，高频覆盖合并）
 	WM_APP_CLARITY_TOAST   = WM_USER + 20 // 清晰度切换成功 toast（wParam=档位）
 	WM_APP_SIDEBAR_INIT    = WM_USER + 21 // 首帧上屏后初始化侧边栏 WebView2（见 ui_windows_sidebar.go）
-	WM_APP_TEBOX_REFIT     = WM_USER + 22 // tebox 方向翻转（竖↔横）后重置一次性初始 fit（tebox_orientation.go）
+	WM_APP_SIDE_ASYNC      = WM_USER + 22 // 后台 goroutine → UI 线程原生侧边栏异步回调队列
+	WM_APP_KM_AIMLOCK      = WM_USER + 23 // FPS 准星锁鼠切换（wParam=1 锁定, 0 解锁）
+	WM_APP_KM_REPAINT      = WM_USER + 24 // 运行态键位高亮变化 → UI 线程刷新覆盖层
 	// 注:WM_USER+17 已被 keymap_overlay_windows.go 的 WM_APP_KM_TOGGLE 占用
 	// (+16 曾与本常量撞号,恰好后者未被引用才未炸)——新增消息从这里顺延,勿复用。
 	// （旧的 WM_USER+5 = WM_APP_UPLOAD_PROGRESS 已随 progressReader 一起移除）
 
-	// Drag-and-drop
-	WM_DROPFILES = 0x0233
+	// Extra mouse buttons & cursors (FPS/MOBA keymap)
+	WM_XBUTTONDOWN = 0x020B
+	WM_XBUTTONUP   = 0x020C
+	WM_SYSKEYDOWN  = 0x0104
+	WM_SYSKEYUP    = 0x0105
+	IDC_SIZEALL    = 32646
+	IDC_SIZENWSE   = 32642
+
+	// Drag-and-drop & UIPI
+	WM_DROPFILES      = 0x0233
+	WM_COPYGLOBALDATA = 0x0049
+	MSGFLT_ALLOW      = 1
 
 	// Layered window
 	WS_EX_LAYERED    = 0x00080000
@@ -338,6 +356,9 @@ const (
 	WS_EX_TRANSPARENT = 0x00000020 // 点击穿透(LWA_COLORKEY 只做视觉透明,不穿透点击)
 	LWA_ALPHA        = 0x02
 	LWA_COLORKEY     = 0x01
+	ULW_ALPHA        = 0x02
+	AC_SRC_OVER      = 0x00
+	AC_SRC_ALPHA     = 0x01
 	NULL_BRUSH       = 5 // GetStockObject: 空刷(仅描边)
 
 	// GWL_EXSTYLE 必须是 -20 的**符号扩展**形态（^uintptr(19) = 0xFFFFFFFFFFFFFFF4）。

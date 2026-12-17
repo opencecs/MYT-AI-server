@@ -1,16 +1,19 @@
+// 安卓备份弹窗群（备份选择/恢复确认 + 数据 hooks）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { AndroidInfo } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
-import { getErrorMessage } from '../../../utils/error'
-import { cast } from '../../../utils/cast'
-import { formatSize } from '../../../utils/format'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { getErrorMessage } from '../../../utils/ui/error'
+import { cast } from '../../../utils/screencast/cast'
+import { formatSize } from '../../../utils/ui/format'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
-import { File, Inbox, X, HardDrive, Cloud, RefreshCw, Download, Archive } from 'lucide-react'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import { AndroidImportModal } from '../../../components/backup/AndroidImportModal'
+import { File, Inbox, X, HardDrive, Cloud, RefreshCw, Download, Archive, AlertCircle } from 'lucide-react'
 
 interface DeviceBackup { name: string; size: string; mtimestamp: number }
 interface LocalBackup { name: string; size: number }
@@ -33,49 +36,56 @@ function ModeToggle({ tabMode, onChange }: { tabMode: 'device' | 'local'; onChan
   )
 }
 
-function SearchBox({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const { t } = useTranslation()
-  return (
-    <div className="relative">
-      <svg className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <input type="text" value={value} onChange={e => onChange(e.target.value)} placeholder={t('backup:android.searchPlaceholder')}
-        className="w-full text-xs pl-7 pr-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:border-blue-400 placeholder:text-gray-300" />
-    </div>
-  )
-}
-
-function BackupRow({ name, size, selected, onSelect }: { name: string; size: string; selected: boolean; onSelect: () => void }) {
-  return (
-    <button onClick={onSelect}
-      className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition-all border-2 ${selected ? 'border-blue-400 bg-blue-50' : 'border-transparent hover:bg-gray-50'}`}>
-      <File size={16} className={selected ? 'text-blue-500' : 'text-gray-300'} />
-      <span className={`text-sm truncate flex-1 ${selected ? 'text-blue-700' : 'text-gray-700'}`}>{name}</span>
-      <span className="text-xs text-gray-400 shrink-0">{size}</span>
-    </button>
-  )
-}
-
+/** 空列表占位提示。 */
 function EmptyState() {
   const { t } = useTranslation()
   return <div className="flex flex-col items-center justify-center py-8 text-gray-300 gap-2"><Inbox size={28} /><span className="text-xs">{t('backup:android.empty')}</span></div>
 }
 
-function useDeviceBackups(deviceId: string) {
-  const [backups, setBackups] = useState<DeviceBackup[]>([])
-  const load = async () => {
-    try { setBackups(cast<DeviceBackup[]>(await SdkApiService.ListBackups(deviceId) || [])) } catch {}
-  }
-  useEffect(() => { load() }, [deviceId])
-  return { backups, load }
+/** 备份列表加载失败错误态（区别于「空列表」；文案复用现有 key，不新增语言包条目）。 */
+function LoadErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div className="flex flex-col items-center justify-center py-8 gap-2">
+      <div className="flex items-center gap-1.5 text-sm text-red-500">
+        <AlertCircle size={16} /><span>{t('common:status.failed')}</span>
+      </div>
+      <span className="text-[11px] text-gray-400 max-w-[360px] truncate" title={message}>{message}</span>
+      <button onClick={onRetry} className="text-xs text-blue-600 hover:text-blue-700 flex items-center gap-1 border border-blue-100 rounded px-2 py-1 hover:bg-blue-50">
+        <RefreshCw size={12} />{t('button.refresh')}
+      </button>
+    </div>
+  )
 }
 
+/** 设备端备份列表加载 hook（按当前设备拉取云机备份）。error 非空表示拉取失败（不再伪装空列表）。 */
+function useDeviceBackups(deviceId: string) {
+  const [backups, setBackups] = useState<DeviceBackup[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const load = async () => {
+    setError(null)
+    try { setBackups(cast<DeviceBackup[]>(await SdkApiService.ListBackups(deviceId) || [])) } catch (e) {
+      setBackups([])
+      setError(String(e).replace(/^Error:\s*/, ''))
+    }
+  }
+  useEffect(() => { load() }, [deviceId])
+  return { backups, error, load }
+}
+
+/** 本机备份目录扫描 hook（列出已下载到本地的备份文件）。error 非空表示扫描失败。 */
 function useLocalBackups() {
   const [backups, setBackups] = useState<LocalBackup[]>([])
+  const [error, setError] = useState<string | null>(null)
   const load = async () => {
-    try { setBackups(cast<LocalBackup[]>(await SdkApiService.ListLocalBackupMachines() || [])) } catch {}
+    setError(null)
+    try { setBackups(cast<LocalBackup[]>(await SdkApiService.ListLocalBackupMachines() || [])) } catch (e) {
+      setBackups([])
+      setError(String(e).replace(/^Error:\s*/, ''))
+    }
   }
   useEffect(() => { load() }, [])
-  return { backups, load }
+  return { backups, error, load }
 }
 
 const fmtBackupSize = (b: DeviceBackup | LocalBackup) => formatSize(typeof b.size === 'string' ? parseInt(b.size) || 0 : b.size)
@@ -120,131 +130,53 @@ export function ExportConfirmModal({ android, onConfirm, onClose }: {
   )
 }
 
-// --- 导入弹窗（内部有设备/本地切换 + 搜索 + 参数） ---
+// --- 导入弹窗（复用统一 AndroidImportModal：支持设备备份 + 本地文件自选上传 + 常驻导入类型选择） ---
 export function ImportModal({ slot, deviceId, onConfirmDevice, onConfirmLocal, onClose }: {
   slot: number; deviceId: string
-  onConfirmDevice: (name: string, newName: string, start: boolean, keepMac: boolean) => void
-  onConfirmLocal: (name: string, newName: string, keepMac: boolean) => void
+  onConfirmDevice: (name: string, newName: string, start: boolean, keepMac: boolean, androidType: string) => void
+  onConfirmLocal: (target: string, displayName: string, newName: string, start: boolean, keepMac: boolean, androidType: string) => void
   onClose: () => void
 }) {
-  const { t } = useTranslation()
-  const [tabMode, setTabMode] = useState<'device' | 'local'>('device')
-  const { backups: deviceBackups, load: loadDevice } = useDeviceBackups(deviceId)
-  const { backups: localBackups, load: loadLocal } = useLocalBackups()
-  const [selected, setSelected] = useState('')
-  const [search, setSearch] = useState('')
-  const [newName, setNewName] = useState('')
-  const [start, setStart] = useState(true)
-  const [keepMac, setKeepMac] = useState(false)
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
-
-  const backups = tabMode === 'device' ? deviceBackups : localBackups
-  const kw = search.trim().toLowerCase()
-  const filtered = kw ? backups.filter(b => b.name.toLowerCase().includes(kw)) : backups
-
-  const switchMode = (m: 'device' | 'local') => { setTabMode(m); setSelected('') }
-
   return (
-    <div className="fixed inset-0 bg-black/30 backdrop-blur-sm flex items-center justify-center z-50 modal-overlay" ref={rootRef} onClick={onClose}>
-      <div className="bg-white rounded-2xl shadow-xl w-[420px] max-h-[80vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
-          <h2 className="text-base font-semibold text-gray-800">{t('backup:android.importTitle', { n: slot })}</h2>
-          <button onClick={onClose} className="text-gray-300 hover:text-gray-500 transition-colors"><X size={18} /></button>
-        </div>
-        <div className="px-4 pt-3 pb-2"><ModeToggle tabMode={tabMode} onChange={switchMode} /></div>
-        <div className="px-4 pb-2"><SearchBox value={search} onChange={setSearch} /></div>
-        <div className="flex-1 overflow-y-auto px-4 pb-2 space-y-1.5 min-h-[120px]">
-          {filtered.length === 0 ? <EmptyState /> : filtered.map(b => (
-            <BackupRow key={b.name} name={b.name} size={fmtBackupSize(b)} selected={selected === b.name} onSelect={() => setSelected(b.name)} />
-          ))}
-        </div>
-        {selected && (
-          <div className="px-4 py-3 border-t border-gray-100 bg-gray-50/50 space-y-2.5">
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">{t('backup:android.newName')}</label>
-              <input type="text" value={newName} onChange={e => setNewName(e.target.value)} placeholder={t('backup:android.newNamePlaceholder')}
-                className="w-full text-xs px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg focus:outline-none focus:border-blue-400" />
-            </div>
-            {tabMode === 'device' && (
-              <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
-                <input type="checkbox" checked={start} onChange={e => setStart(e.target.checked)} className="w-3.5 h-3.5 rounded accent-blue-500" />
-                {t('backup:android.startAfterImport')}
-              </label>
-            )}
-            <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
-              <input type="checkbox" checked={keepMac} onChange={e => setKeepMac(e.target.checked)} className="w-3.5 h-3.5 rounded accent-blue-500" />
-              {t('backup:android.keepMac')}
-            </label>
-          </div>
-        )}
-        <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-50">
-          <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 bg-gray-50 rounded-full hover:bg-gray-100 transition-colors">{t('button.cancel')}</button>
-          <button onClick={() => { if (!selected) return; tabMode === 'device' ? onConfirmDevice(selected, newName.trim(), start, keepMac) : onConfirmLocal(selected, newName.trim(), keepMac) }}
-            disabled={!selected} className="px-4 py-2 text-sm text-white bg-blue-500 rounded-full hover:bg-blue-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">{t('backup:android.import')}</button>
-        </div>
-      </div>
-    </div>
+    <AndroidImportModal
+      deviceId={deviceId}
+      slot={slot}
+      mode="import"
+      defaultSource="device"
+      onConfirm={p => {
+        if (p.source === 'device') {
+          onConfirmDevice(p.target, p.newName, p.start, p.keepMac, p.androidType)
+        } else {
+          onConfirmLocal(p.target, p.displayName, p.newName, p.start, p.keepMac, p.androidType)
+        }
+      }}
+      onClose={onClose}
+    />
   )
 }
 
-// --- 切换备份弹窗（内部有设备/本地切换 + 搜索 + 参数，start=true 固定） ---
+// --- 切换备份弹窗（复用统一 AndroidImportModal，start=true 固定） ---
 export function SwitchBackupModal({ slot, deviceId, onConfirmDevice, onConfirmLocal, onClose }: {
   slot: number; deviceId: string
-  onConfirmDevice: (name: string, newName: string, keepMac: boolean) => void
-  onConfirmLocal: (name: string, newName: string, keepMac: boolean) => void
+  onConfirmDevice: (name: string, newName: string, keepMac: boolean, androidType: string) => void
+  onConfirmLocal: (target: string, displayName: string, newName: string, keepMac: boolean, androidType: string) => void
   onClose: () => void
 }) {
-  const { t } = useTranslation()
-  const [tabMode, setTabMode] = useState<'device' | 'local'>('device')
-  const { backups: deviceBackups } = useDeviceBackups(deviceId)
-  const { backups: localBackups } = useLocalBackups()
-  const [selected, setSelected] = useState('')
-  const [search, setSearch] = useState('')
-  const [newName, setNewName] = useState('')
-  const [keepMac, setKeepMac] = useState(false)
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
-
-  const backups = tabMode === 'device' ? deviceBackups : localBackups
-  const kw = search.trim().toLowerCase()
-  const filtered = kw ? backups.filter(b => b.name.toLowerCase().includes(kw)) : backups
-  const switchMode = (m: 'device' | 'local') => { setTabMode(m); setSelected('') }
-
   return (
-    <div className="fixed inset-0 bg-black/30 backdrop-blur-sm flex items-center justify-center z-50 modal-overlay" ref={rootRef} onClick={onClose}>
-      <div className="bg-white rounded-2xl shadow-xl w-[420px] max-h-[80vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
-          <h2 className="text-base font-semibold text-gray-800">{t('backup:android.switchBackupTitle', { n: slot })}</h2>
-          <button onClick={onClose} className="text-gray-300 hover:text-gray-500 transition-colors"><X size={18} /></button>
-        </div>
-        <div className="px-4 pt-3 pb-2"><ModeToggle tabMode={tabMode} onChange={switchMode} /></div>
-        <div className="px-4 pb-2"><SearchBox value={search} onChange={setSearch} /></div>
-        <div className="flex-1 overflow-y-auto px-4 pb-2 space-y-1.5 min-h-[120px]">
-          {filtered.length === 0 ? <EmptyState /> : filtered.map(b => (
-            <BackupRow key={b.name} name={b.name} size={fmtBackupSize(b)} selected={selected === b.name} onSelect={() => setSelected(b.name)} />
-          ))}
-        </div>
-        {selected && (
-          <div className="px-4 py-3 border-t border-gray-100 bg-gray-50/50 space-y-2.5">
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">{t('backup:android.newName')}</label>
-              <input type="text" value={newName} onChange={e => setNewName(e.target.value)} placeholder={t('backup:android.newNamePlaceholder')}
-                className="w-full text-xs px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg focus:outline-none focus:border-blue-400" />
-            </div>
-            <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
-              <input type="checkbox" checked={keepMac} onChange={e => setKeepMac(e.target.checked)} className="w-3.5 h-3.5 rounded accent-blue-500" />
-              {t('backup:android.keepMac')}
-            </label>
-          </div>
-        )}
-        <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-50">
-          <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 bg-gray-50 rounded-full hover:bg-gray-100 transition-colors">{t('button.cancel')}</button>
-          <button onClick={() => { if (!selected) return; tabMode === 'device' ? onConfirmDevice(selected, newName.trim(), keepMac) : onConfirmLocal(selected, newName.trim(), keepMac) }}
-            disabled={!selected} className="px-4 py-2 text-sm text-white bg-blue-500 rounded-full hover:bg-blue-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">{t('backup:android.switchBackup')}</button>
-        </div>
-      </div>
-    </div>
+    <AndroidImportModal
+      deviceId={deviceId}
+      slot={slot}
+      mode="switch"
+      defaultSource="device"
+      onConfirm={p => {
+        if (p.source === 'device') {
+          onConfirmDevice(p.target, p.newName, p.keepMac, p.androidType)
+        } else {
+          onConfirmLocal(p.target, p.displayName, p.newName, p.keepMac, p.androidType)
+        }
+      }}
+      onClose={onClose}
+    />
   )
 }
 
@@ -252,8 +184,8 @@ export function SwitchBackupModal({ slot, deviceId, onConfirmDevice, onConfirmLo
 export function BackupListModal({ deviceId, onClose }: { deviceId: string; onClose: () => void }) {
   const { t } = useTranslation()
   const [tabMode, setTabMode] = useState<'device' | 'local'>('device')
-  const { backups: deviceBackups, load: loadDevice } = useDeviceBackups(deviceId)
-  const { backups: localBackups, load: loadLocal } = useLocalBackups()
+  const { backups: deviceBackups, error: deviceErr, load: loadDevice } = useDeviceBackups(deviceId)
+  const { backups: localBackups, error: localErr, load: loadLocal } = useLocalBackups()
   const [downloadTarget, setDownloadTarget] = useState<DeviceBackup | null>(null)
   const [downloading, setDownloading] = useState('')
   // 删除二次确认目标（备份文件名）：删除不可恢复，与项目删除类操作惯例一致
@@ -291,7 +223,7 @@ export function BackupListModal({ deviceId, onClose }: { deviceId: string; onClo
         <div className="px-4 pt-3 pb-2"><ModeToggle tabMode={tabMode} onChange={setTabMode} /></div>
         <div className="flex-1 overflow-y-auto p-4 space-y-1.5">
           {tabMode === 'device' ? (
-            deviceBackups.length === 0 ? <EmptyState /> : deviceBackups.map(b => (
+            deviceErr ? <LoadErrorState message={deviceErr} onRetry={loadDevice} /> : deviceBackups.length === 0 ? <EmptyState /> : deviceBackups.map(b => (
               <div key={b.name} className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-gray-50 transition-colors group">
                 <File size={16} className="text-gray-300 shrink-0" />
                 <div className="min-w-0 flex-1">
@@ -311,7 +243,7 @@ export function BackupListModal({ deviceId, onClose }: { deviceId: string; onClo
               </div>
             ))
           ) : (
-            localBackups.length === 0 ? <EmptyState /> : localBackups.map(b => (
+            localErr ? <LoadErrorState message={localErr} onRetry={loadLocal} /> : localBackups.length === 0 ? <EmptyState /> : localBackups.map(b => (
               <div key={b.name} className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-gray-50 transition-colors">
                 <File size={16} className="text-gray-300 shrink-0" />
                 <span className="text-sm text-gray-700 truncate flex-1">{b.name}</span>

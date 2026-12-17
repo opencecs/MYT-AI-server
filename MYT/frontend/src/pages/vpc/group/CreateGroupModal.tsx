@@ -3,8 +3,8 @@ import { useTranslation } from 'react-i18next'
 import VpcModal from '../shared/VpcModal'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcGroup } from '../../../types/index'
-import TooltipCell from '../../../components/TooltipCell'
-import { showToast } from '../../../components/Toast'
+import TooltipCell from '../../../components/device/TooltipCell'
+import { showToast } from '../../../components/ui/Toast'
 
 /** 支持的代理协议列表 */
 const PROTOCOLS = [
@@ -77,26 +77,54 @@ export default function CreateGroupModal({ selectedIP, groups, onClose, onRefres
       addresses = createAddresses.split(/[，,]/).map(a => a.trim()).filter(Boolean)
       if (!addresses.length) { showToast(t('vpc:toast.enterValidAddress'), 'error'); return }
 
-      // socks/http 格式转换
+      // socks/http 格式转换（同时支持 `/` 分隔与冒号写法，URI 前缀写法原样透传）
       if (createProtocol === '5' || createProtocol === '6') {
         const prefix = createProtocol === '5' ? 'socks' : 'http'
         const uriPrefix = `${prefix}://`
-        // 先校验：非 URI 格式的地址必须包含 IP/端口
+        // 非冒号格式的单条地址 → { ip, port, user, pass, remarks }；不匹配返回 null
+        const parseAddr = (addr: string) => {
+          if (addr.includes('/')) {
+            // `/` 格式：ip/端口/用户/密码/别名
+            const parts = addr.split('/').filter(Boolean)
+            if (!parts[0] || !parts[1]) return null
+            return {
+              ip: parts[0], port: parts[1],
+              user: parts[2] || '', pass: parts[3] || '',
+              remarks: parts[4] || `${prefix}_${Math.random().toString(36).slice(2, 8)}`,
+            }
+          }
+          // 冒号格式（与 S5ProxyModal 同款）：
+          // ip:port、user:pass@ip:port、ip:port:user:pass（账号密码本身不得含冒号）
+          const m = addr.match(/^(?:([^:@]+):([^:@]+)@)?([^:@]+):(\d+)$/)
+          if (m) {
+            return {
+              ip: m[3], port: m[4], user: m[1] || '', pass: m[2] || '',
+              remarks: `${prefix}_${Math.random().toString(36).slice(2, 8)}`,
+            }
+          }
+          const p = addr.match(/^([^:@]+):(\d+):([^:@]+):([^:@]+)$/)
+          if (p) {
+            return {
+              ip: p[1], port: p[2], user: p[3], pass: p[4],
+              remarks: `${prefix}_${Math.random().toString(36).slice(2, 8)}`,
+            }
+          }
+          return null
+        }
+        // 先校验：非 URI 格式的地址必须能解析出 IP/端口
         for (const addr of addresses) {
           if (addr.toLowerCase().startsWith(uriPrefix)) continue
-          const parts = addr.split('/').filter(Boolean)
-          if (!parts[0] || !parts[1]) {
+          if (!parseAddr(addr)) {
             showToast(t('vpc:toast.addressFormatError', { address: addr }), 'error')
             return
           }
         }
         addresses = addresses.map(addr => {
           if (addr.toLowerCase().startsWith(uriPrefix)) return addr
-          const parts = addr.split('/').filter(Boolean)
-          const ip = parts[0], port = parts[1]
-          const user = parts[2] || '', pass = parts[3] || ''
-          const remarks = parts[4] || `${prefix}_${Math.random().toString(36).slice(2, 8)}`
-          return user && pass ? `${prefix}://${user}:${pass}@${ip}:${port}#${remarks}` : `${prefix}://${ip}:${port}#${remarks}`
+          const parsed = parseAddr(addr)!
+          return parsed.user && parsed.pass
+            ? `${prefix}://${parsed.user}:${parsed.pass}@${parsed.ip}:${parsed.port}#${parsed.remarks}`
+            : `${prefix}://${parsed.ip}:${parsed.port}#${parsed.remarks}`
         })
       } else {
         // 自动补协议前缀

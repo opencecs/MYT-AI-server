@@ -1,3 +1,5 @@
+// Package agent 设备端旧 Hermes Agent 的卸载与状态查询（经 SSH）。
+// 智能体对话已迁移远程 MYT Agent 网关，本包仅保留清理能力。
 package agent
 
 // 设备端路径
@@ -82,4 +84,19 @@ func failProgress(progress *InstallProgress, msg string, cb ProgressCallback) {
 	if cb != nil {
 		cb(*progress)
 	}
+}
+
+// NewFailedProgress 构造整体失败的进度占位（步骤数与 uninstall 一致，
+// 失败点未知时步骤全部标 failed）。供卸载协程在 Uninstall 提前失败
+// （连 SSH 都没成）时推前端终态用。
+func NewFailedProgress(action, errMsg string) InstallProgress {
+	p := makeProgress(action, uninstallSteps)
+	for i := range p.Steps {
+		p.Steps[i].Status = StepFailed
+	}
+	p.Done = true
+	p.Success = false
+	p.Error = errMsg
+	p.Current = p.Total
+	return p
 }

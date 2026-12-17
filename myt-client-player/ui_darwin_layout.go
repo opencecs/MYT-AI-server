@@ -89,6 +89,16 @@ func (ui *DarwinUI) doTogglePanel(expand bool) {
 }
 
 func (ui *DarwinUI) fitWindowToVideo() {
+	// tebox 单台窗口一次性语义（对齐 windows ui_windows_fit.go c3ee5e6）：初始 fit
+	// 已做过则恒跳过（用户拖动不回弹；重连后 firstFrameSent 重置触发的 fit 同样挡住）。
+	if ui.app.CastMode == CastModeTebox && ui.teboxInitialFitDone {
+		return
+	}
+	// 定尺寸投屏（主程序传 -winw/-winh）：窗口绝对尺寸由主程序定夺，tebox 不再 fit
+	//（对齐 windows fitWindowToVideo 的 flagWinW 跳过分支）。
+	if ui.app.CastMode == CastModeTebox && *flagWinW > 0 && *flagWinH > 0 {
+		return
+	}
 	scaler := ui.app.activeScaler()
 	if scaler == nil {
 		return
@@ -96,6 +106,12 @@ func (ui *DarwinUI) fitWindowToVideo() {
 	srcW, srcH := scaler.SourceSize()
 	if srcW <= 0 || srcH <= 0 {
 		return
+	}
+	// 源尺寸有效、fit 确定执行：tebox 在此收口一次性语义。必须放在源校验之后：
+	// 首帧消息先于 SetSourceSize 到达时 fit 会空跑，此时不能置标记（否则初始 fit
+	// 永不执行，由 renderLoop 每帧重试补齐）。
+	if ui.app.CastMode == CastModeTebox {
+		ui.teboxInitialFitDone = true
 	}
 
 	effW, effH := srcW, srcH
@@ -126,7 +142,7 @@ func (ui *DarwinUI) onFirstFrame() {
 		}
 	}()
 	ui.fitWindowToVideo()
-	cHideConnOverlay()
+	ui.applyConnOverlay()
 }
 
 func (ui *DarwinUI) onScreenshot() {

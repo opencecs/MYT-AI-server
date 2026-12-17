@@ -20,6 +20,10 @@ import (
 
 // ClearAllCache 清理所有业务缓存，恢复到新安装状态
 func (m *Manager) ClearAllCache() error {
+	// 加锁前取配置值：GetImageStoragePath/CloudMachineBackupDir 内部会加 m.mu，
+	// 不可重入，持锁调用会自死锁（2026-12 review fix 回归）。
+	imageDir := m.GetImageStoragePath()
+	backupDir := m.CloudMachineBackupDir()
 	m.mu.Lock()
 	// 持锁期间收集需要清理的路径和重置内存状态
 	paths := []string{
@@ -37,7 +41,13 @@ func (m *Manager) ClearAllCache() error {
 		m.slotTagsPath(),
 		m.credentialsPath(),
 	}
-	imageDir := filepath.Join(m.root, "data", "images")
+	// 镜像目录跟随配置的存储路径（2026-12 review fix）：镜像管理器此时尚未装配
+	// （启动早期/重置流程），且 setup 里 SetImagesDir 的优先级兜底正与这里的
+	// GetImageStoragePath 相同，故直接按配置取值（未配置 = 程序根目录默认值）。
+	// 注意：旧目录（历史遗留）不再清理——方案 A 语义：切路径不迁移、旧文件留在原处。
+	if imageDir == "" {
+		imageDir = filepath.Join(m.root, "data", "images")
+	}
 	mirrorCache := filepath.Join(m.root, "data", "mirror_cache.json")
 	cacheDir := filepath.Join(m.root, "cache")
 	logDir := filepath.Join(m.root, "logs")
@@ -84,6 +94,7 @@ func (m *Manager) ClearAllCache() error {
 	}
 	os.RemoveAll(imageDir)
 	os.Remove(mirrorCache)
+	os.RemoveAll(backupDir)
 	os.RemoveAll(cacheDir)
 	if entries, err := os.ReadDir(logDir); err == nil {
 		for _, e := range entries {
@@ -130,8 +141,10 @@ func enableAutoStart() error {
 		script := `tell application "System Events" to make login item at end with properties {path:"` + safePath + `", hidden:false}`
 		return exec.Command("osascript", "-e", script).Run()
 	case "windows":
-		return exec.Command("reg", "add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-			"/v", "MYT", "/d", exe, "/f").Run()
+		cmd := exec.Command("reg", "add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
+			"/v", "MYT", "/d", exe, "/f")
+		util.HideCmdWindow(cmd)
+		return cmd.Run()
 	}
 	return nil
 }
@@ -146,8 +159,10 @@ func disableAutoStart() error {
 		}
 		return nil
 	case "windows":
-		return exec.Command("reg", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-			"/v", "MYT", "/f").Run()
+		cmd := exec.Command("reg", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
+			"/v", "MYT", "/f")
+		util.HideCmdWindow(cmd)
+		return cmd.Run()
 	}
 	return nil
 }

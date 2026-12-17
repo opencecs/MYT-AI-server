@@ -5,60 +5,60 @@ package main
 // GDI Renderer 和 D3D11Renderer 各自维护缓存（lbGeo/lbStale），
 // 但核心计算逻辑完全相同，提取到此处消除冗余。
 
-// letterboxFillTolerance 受限填满的比例相对偏差阈值（10%）。
-//
-// 窗口比例与视频有效比例的偏差 ≤ 该阈值时，轻微拉伸填满（不出黑边，变形
-// 幅度与旧 fill 行为一致，肉眼难察觉）；偏差更大时走标准 letterbox 居中黑边。
-// 覆盖典型场景：单台竖屏壳子 480:798（≈0.6015）装 720:1280（0.5625）流，
-// 偏差 ~6.9%，原本贴得很好的画面不再出现 ~15px 左右黑边。
-const letterboxFillTolerance = 0.10
+// letterboxSnapPx 允许消除整数截断残余黑边的像素阈值（每侧 ≤2px）。
+// 与 C 侧 d3d11render.cpp / metalrender.m 保持一致：彻底取消历史 10% 拉伸容差
+// （c3ee5e6c 导致 720x1280 在 480x798 窗内被非等比拉宽 ~6.9%，双线性采样发虚），
+// 仅吸收等比缩放时的 1~2px 舍入误差，窗口黑边由窗口层贴合比例负责。
+const letterboxSnapPx = 2
 
-// decideThresholdFill 受限填满判定（纯几何、无状态）。
-// rotated=true 且源横屏（srcW>=srcH）时，有效尺寸宽高互换。
-// 源尺寸未知（≤0）不填满，保持 letterbox 待源元数据就绪后重算。
-// 返回 winW==drawW && winH==drawH 的填满判定（供调用方决定是否走 fill 语义）。
+// dispRotated 该帧是否按 90° 旋转显示（与 C 侧 D3D11 三态 RotMode 同语义，
+// 各渲染器帧守卫/letterbox/鼠标映射共用此判定）：
+//   - portrait=true（mode 2，tebox 竖帧转正模式）：竖帧（宽<高）旋转显示，
+//     横帧直通——C 侧 updateVertices/computeLetterbox 的 `rotated==2 && srcW<srcH`
+//     守卫，覆盖「强制横屏但流本身已是横屏分辨率」场景（不二次旋转）；
+//   - portrait=false（mode 1，V3 布尔语义）：横帧（宽>=高）旋转显示。
+//
+// RTSP/V3 路径 portrait 恒 false → 退化为旧判定 rotated && srcW>=srcH，逐位一致。
+func dispRotated(rotated, portrait bool, srcW, srcH int32) bool {
+	if portrait {
+		return srcW < srcH
+	}
+	return rotated && srcW >= srcH
+}
+
+// decideThresholdFill 判断窗口与视频有效比例是否已在像素取整贴边范围内（无黑边、无明显拉伸）。
+// 仅当严格等比 letterbox 算出的每侧黑边 ≤ letterboxSnapPx（2px）时返回 true；
+// 不再对 7%~10% 比例失配做非等比拉伸。
 func decideThresholdFill(winW, winH, srcW, srcH int32, rotated bool) bool {
 	if winW <= 0 || winH <= 0 || srcW <= 0 || srcH <= 0 {
 		return false
 	}
 	effW, effH := srcW, srcH
-	if rotated && srcW >= srcH {
+	if rotated {
 		effW, effH = srcH, srcW
 	}
-	// 相对偏差 = |winW/winH - effW/effH| / (effW/effH)，
-	// 整数实现：winW*effH 与 winH*effW 的差占 winH*effW 的比例。
-	winRatio := winW * effH
-	srcRatio := winH * effW
-	if srcRatio == 0 {
-		return false
+	if winW*effH > winH*effW {
+		drawW := (winH*effW + effH/2) / effH
+		return winW-drawW <= letterboxSnapPx*2
 	}
-	diff := winRatio - srcRatio
-	if diff < 0 {
-		diff = -diff
-	}
-	// diff/srcRatio ≤ letterboxFillTolerance  ⟺  diff*100 ≤ srcRatio*10
-	return diff*100 <= srcRatio*int32(letterboxFillTolerance*100)
+	drawH := (winW*effH + effW/2) / effW
+	return winH-drawH <= letterboxSnapPx*2
 }
 
-// computeLetterbox 根据窗口尺寸和视频源尺寸计算 letterbox 几何。
-// rotated=true 且源横屏（srcW>=srcH）时，有效尺寸宽高互换。
+// computeLetterbox 根据窗口尺寸和视频源尺寸计算严格等比 letterbox 几何。
+// rotated=true（显示旋转生效，见 dispRotated）时有效尺寸宽高互换——
+// 屏幕内容是旋转后的帧（srcH x srcW），letterbox 必须按转置后的比例算。
 //
-// 受限填满语义（2026-10-28 用户拍板，替代「彻底放弃 fill」方案）：
-//   - 窗口与视频比例偏差 ≤ letterboxFillTolerance（10%）→ 拉伸填满（轻微变形，
-//     与旧 fill 的 ~7% 变形一致，肉眼难察觉，不出黑边）；
-//   - 偏差 > 阈值 → 标准 letterbox 居中黑边（拖宽/最大化成 16:9 等大偏差场景）。
-//
-// fill=true 仍表示无条件填满（deprecated -fill 参数不再传入，语义保留）。
-// ⚠️ 与 C 侧 d3d11render.cpp computeLetterbox 的 fill 短路对应：C 侧 fill 由
-// Go 侧 recomputeLetterbox 按 decideThresholdFill 驱动 D3D11R_SetFill 同步，
-// 两侧渲染几何由此保持一致；阈值调整只改本文件一处。
+// 仅 fill=true（显式强制填满，如 tebox 强制旋转覆盖 forceFill）才跳过等比；
+// 常规路径始终严格等比缩放（仅吸收 ≤2px 整数取整黑边），与 C 侧
+// d3d11render.cpp / metalrender.m 的 computeLetterbox 逐像素一致。
 func computeLetterbox(winW, winH, srcW, srcH int32, rotated, fill bool) letterboxGeo {
-	if fill || decideThresholdFill(winW, winH, srcW, srcH, rotated) {
+	if fill {
 		return letterboxGeo{drawW: winW, drawH: winH, winW: winW, winH: winH}
 	}
 
 	effW, effH := srcW, srcH
-	if rotated && srcW > 0 && srcH > 0 && srcW >= srcH {
+	if rotated && srcW > 0 && srcH > 0 {
 		effW, effH = srcH, srcW
 	}
 
@@ -73,12 +73,12 @@ func computeLetterbox(winW, winH, srcW, srcH int32, rotated, fill bool) letterbo
 			drawH = (winW*effH + effW/2) / effW
 			offY = (winH - drawH) / 2
 		}
-		// 黑边 ≤2 像素时直接填满，消除整数截断残余黑边（与 C 侧同阈值）。
-		if offX > 0 && offX <= 2 {
+		// 总黑边 ≤4 像素（每侧 ≤2px，含奇数差 1px）时直接填满，消除整数截断残余黑边。
+		if gapX := winW - drawW; gapX > 0 && gapX <= letterboxSnapPx*2 {
 			drawW = winW
 			offX = 0
 		}
-		if offY > 0 && offY <= 2 {
+		if gapY := winH - drawH; gapY > 0 && gapY <= letterboxSnapPx*2 {
 			drawH = winH
 			offY = 0
 		}
@@ -89,10 +89,15 @@ func computeLetterbox(winW, winH, srcW, srcH int32, rotated, fill bool) letterbo
 // scaleMouseCoords 将窗口坐标 (mx,my) 映射到视频源坐标。
 // rotated=true 时坐标轴互换（窗口 Y→设备 X，窗口 X→设备 Y 翻转）。
 // relInBounds=false 表示点击落在 letterbox 黑边区域外。
-func scaleMouseCoords(mx, my int32, g *letterboxGeo, srcW, srcH int32, rotated bool) (sx, sy uint16, ok bool) {
+//
+// portrait 为 tebox 强横覆盖的竖帧转正开关（tebox 专属，RTSP/V3 恒 false）：
+// true 时竖帧按 RotMode 2 渲染（90° CCW，2026-11-14 方向翻转），映射走 CCW
+// 逆变换分支（rot && portrait）；RotMode 1（横帧转 CW）映射公式不变。
+func scaleMouseCoords(mx, my int32, g *letterboxGeo, srcW, srcH int32, rotated, portrait bool) (sx, sy uint16, ok bool) {
 	if g == nil || g.drawW <= 0 || g.drawH <= 0 || srcW <= 0 || srcH <= 0 {
 		return 0, 0, false
 	}
+	rot := dispRotated(rotated, portrait, srcW, srcH)
 	relX := int32(mx) - g.offX
 	relY := int32(my) - g.offY
 	if relX < 0 {
@@ -106,10 +111,18 @@ func scaleMouseCoords(mx, my int32, g *letterboxGeo, srcW, srcH int32, rotated b
 		relY = g.drawH
 	}
 	var x, y int32
-	if rotated {
+	switch {
+	case rot && portrait:
+		// RotMode 2（tebox 竖帧转正，CCW 渲染）的逆变换：显示 Y→源 X 反向
+		//（显示上缘=源右缘），显示 X→源 Y 正向（显示左缘=源顶缘）。与渲染
+		// 侧 mode2 分支互逆（GDI rotateBGRA90CCW / D3D/Metal mode2 顶点表）。
+		x = (g.drawH - relY) * srcW / g.drawH
+		y = relX * srcH / g.drawW
+	case rot:
+		// RotMode 1（V3 横帧转正，CW 渲染）：窗口 Y→设备 X，窗口 X→设备 Y 翻转。
 		x = relY * srcW / g.drawH
 		y = (g.drawW - relX) * srcH / g.drawW
-	} else {
+	default:
 		x = relX * srcW / g.drawW
 		y = relY * srcH / g.drawH
 	}

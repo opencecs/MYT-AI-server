@@ -1,11 +1,14 @@
+// iSCSI 管理根 hook（API/LUN/SCSI/Target 聚合）。
+
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as IscsiService from '../../../bindings/github.com/moyunteng/myt/iscsiservicewrapper'
-import { showToast } from '../../components/Toast'
+import * as IscsiService from '../../../bindings/github.com/moyunteng/myt/services/iscsisvc/iscsiservicewrapper'
+import { showToast } from '../../components/ui/Toast'
 import { useTaskQueue } from '../../hooks/taskQueue/useTaskQueue'
 import type { IscsiManager, LocalNicInfo, LocalDiskInfo, TargetInfo, SessionInfo, StorageStatus, DiskInfo } from './useIscsiManagerTypes'
 export type { IscsiManager, LocalNicInfo, LocalDiskInfo, TargetInfo, SessionInfo, StorageStatus, DiskInfo } // re-export for backward compatibility
 
+/** iSCSI 管理根 hook：API/LUN/SCSI/Target 全量状态与操作聚合。 */
 export function useIscsiManager(deviceIP: string): IscsiManager {
   const { t } = useTranslation()
   const { addTask, openPanel } = useTaskQueue()
@@ -44,16 +47,17 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
     load()
   }, [])
 
+  const refreshLocalDisks = useCallback(async () => {
+    try {
+      const list = await IscsiService.ListLocalDisks() as LocalDiskInfo[]
+      setLocalDisks(list || [])
+      if (list?.length > 0 && !selectedDisk) setSelectedDisk(list[0].drive)
+    } catch (e) { console.warn('[iSCSI] ListLocalDisks failed:', e) }
+  }, [selectedDisk])
+
   useEffect(() => {
-    const load = async () => {
-      try {
-        const list = await IscsiService.ListLocalDisks() as LocalDiskInfo[]
-        setLocalDisks(list || [])
-        if (list?.length > 0 && !selectedDisk) setSelectedDisk(list[0].drive)
-      } catch (e) { console.warn('[iSCSI] ListLocalDisks failed:', e) }
-    }
-    load()
-  }, [])
+    refreshLocalDisks()
+  }, [refreshLocalDisks])
 
   useEffect(() => {
     if (selectedLocalIP) setTargetIP(selectedLocalIP)
@@ -76,7 +80,6 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
     try {
       const list = await IscsiService.ListIscsi(ip) as SessionInfo[]
       if (currentDeviceRef.current !== ip) return
-      console.log('[iSCSI] refreshSessions deviceIP=%s got=%d', ip, list?.length ?? 0)
       setSessions(list || [])
     } catch (e) {
       if (currentDeviceRef.current !== ip) return
@@ -98,7 +101,6 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
     try {
       const status = await IscsiService.GetIscsiStatus(ip) as StorageStatus
       if (currentDeviceRef.current !== ip) return null
-      console.log('[iSCSI] refreshStorageMode deviceIP=%s mode=%s mounted=%v', ip, status?.storageMode, status?.isMounted)
       setStorageStatus(status || null)
       setStorageMode(status?.storageMode || 'local')
       return status || null
@@ -111,8 +113,8 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
     }
   }, [deviceIP])
 
-  // 启动有界轮询：每 5s 刷新一次存储状态，挂载生效或超 5 分钟后停止
-  const startMountPolling = useCallback(() => {
+  // 启动有界轮询：每 5s 刷新存储状态与 sessions，达到目标挂载状态或超 5 分钟后停止
+  const startMountPolling = useCallback((expectMounted = true) => {
     stopMountPolling()
     const ip = deviceIP
     if (!ip) return
@@ -121,36 +123,48 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
       if (currentDeviceRef.current !== ip) { stopMountPolling(); return }
       ticks++
       if (ticks > 60) { stopMountPolling(); return }
-      const status = await refreshStorageMode()
-      if (status?.isMounted) stopMountPolling()
+      const [status] = await Promise.all([refreshStorageMode(), refreshSessions()])
+      const reached = expectMounted ? !!status?.isMounted : (status !== null && !status.isMounted)
+      if (reached) {
+        stopMountPolling()
+      }
     }, 5000)
-  }, [deviceIP, refreshStorageMode, stopMountPolling])
+  }, [deviceIP, refreshStorageMode, refreshSessions, stopMountPolling])
   useEffect(() => stopMountPolling, [stopMountPolling])
 
-  useEffect(() => { console.log('[iSCSI] refreshSessions effect triggered'); refreshSessions() }, [refreshSessions])
+  useEffect(() => { refreshSessions() }, [refreshSessions])
   useEffect(() => { refreshDisks() }, [refreshDisks])
   useEffect(() => { refreshStorageMode() }, [refreshStorageMode])
 
   const discoverTargets = async () => {
-    if (!targetIP.trim()) { showToast(t('diskless:toast.enterTargetIp'), 'error'); return }
+    const ip = targetIP.trim()
+    if (!ip) { showToast(t('diskless:toast.enterTargetIp'), 'error'); return }
     setLoading(true)
     try {
-      // 本地 Target Manager 数据是权威来源
-      const disks = await IscsiService.ListDiskImages('') as DiskInfo[]
-      setDiskImages(disks || [])
-      const validIQNs = new Set((disks || []).filter(d => d.iqn).map(d => d.iqn))
+      const isLocalTarget = localNics.length === 0 || localNics.some(n => n.ip === ip)
+      if (isLocalTarget) {
+        // 本机 Target Manager 数据是权威来源
+        const disks = await IscsiService.ListDiskImages('') as DiskInfo[]
+        setDiskImages(disks || [])
+        const validIQNs = new Set((disks || []).filter(d => d.iqn).map(d => d.iqn))
 
-      // discover 可能失败（无 IQN 时 iscsiadm 返回 exit 21），不阻断流程
-      let filtered: TargetInfo[] = []
-      try {
-        const result = await IscsiService.DiscoverIscsi(deviceIP, `${targetIP.trim()}:3260`) as TargetInfo[]
-        filtered = (result || []).filter(tk => validIQNs.has(tk.iqn))
-      } catch {
-        // discover 失败时用本地磁盘数据构造 target 列表
-        filtered = (disks || []).filter(d => d.iqn).map(d => ({ iqn: d.iqn, portal: `${targetIP.trim()}:3260` }))
+        let filtered: TargetInfo[] = []
+        try {
+          const result = await IscsiService.DiscoverIscsi(deviceIP, `${ip}:3260`) as TargetInfo[]
+          filtered = (result || []).filter(tk => validIQNs.has(tk.iqn))
+        } catch {
+          filtered = (disks || []).filter(d => d.iqn).map(d => ({ iqn: d.iqn, portal: `${ip}:3260` }))
+        }
+        setTargets(filtered)
+        if (!filtered.length && !(disks || []).length) showToast(t('diskless:toast.noTargetFound'))
+      } else {
+        // 外部 Target IP：不拿本机磁盘过滤，直接展示 DiscoverIscsi 发现的外部目标
+        setDiskImages([])
+        const result = await IscsiService.DiscoverIscsi(deviceIP, `${ip}:3260`) as TargetInfo[]
+        const list = result || []
+        setTargets(list)
+        if (!list.length) showToast(t('diskless:toast.noTargetFound'))
       }
-      setTargets(filtered)
-      if (!filtered.length && !(disks || []).length) showToast(t('diskless:toast.noTargetFound'))
     } catch (e: any) { showToast(t('diskless:toast.loadFailed', { error: e }), 'error') }
     finally { setLoading(false) }
   }
@@ -158,7 +172,6 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
   const mountIscsi = async (iqn: string, portal: string, autoInit = false): Promise<boolean> => {
     setLoading(true)
     try {
-      // 通过任务队列提交挂载任务（后端 single handler 执行，有进度）
       const taskId = await addTask({
         type: 'iscsiMount',
         deviceIps: [deviceIP],
@@ -167,11 +180,7 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
       })
       openPanel(taskId)
       showToast(t('diskless:toast.mountStarted'))
-      // 启动有界轮询：挂载任务耗时较长，完成后 UI 自动更新挂载状态
-      startMountPolling()
-      // 异步刷新确认（任务完成后后端会推送状态更新）
-      refreshSessions()
-      refreshStorageMode()
+      startMountPolling(true)
       return true
     } catch (e: any) { showToast(t('diskless:toast.mountFailed', { error: e }), 'error'); return false }
     finally { setLoading(false) }
@@ -180,7 +189,6 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
   const umountIscsi = async (portal: string, iqn: string): Promise<boolean> => {
     setLoading(true)
     try {
-      // 通过任务队列提交卸载任务（后端 single handler 执行，有进度）
       const taskId = await addTask({
         type: 'iscsiUmount',
         deviceIps: [deviceIP],
@@ -189,14 +197,8 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
       })
       openPanel(taskId)
       showToast(t('diskless:toast.unmountStarted'))
-      stopMountPolling()
-      // 乐观更新：立即清除挂载状态
-      setStorageMode('local')
-      setStorageStatus(null)
-      setSessions([])
-      // 异步刷新确认
-      refreshSessions()
-      refreshStorageMode()
+      // 启动卸载轮询，任务实际完成后同步刷新状态，避免乐观清空立刻被拉回
+      startMountPolling(false)
       return true
     } catch (e: any) { showToast(t('diskless:toast.unmountFailed', { error: e }), 'error'); return false }
     finally { setLoading(false) }
@@ -248,7 +250,9 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
       const result = await IscsiService.PartitionIscsi(deviceIP, device.trim(), label) as string[]
       setPartitionResult(result || [])
       if (result?.length === 1) setPartitionDevice(result[0])
-      showToast(t('diskless:toast.partitionSuccess', { partitions: result?.join(', ') || t('diskless:toast.partitionNoResult') }))
+      showToast(result?.length
+        ? t('diskless:toast.partitionSuccess', { partitions: result.join(', ') })
+        : t('diskless:toast.partitionNoResult'))
     } catch (e: any) { showToast(t('diskless:toast.partitionFailed', { error: e }), 'error') }
     finally { setLoading(false) }
   }
@@ -269,7 +273,7 @@ export function useIscsiManager(deviceIP: string): IscsiManager {
     targetIP, setTargetIP,
     targets, sessions, diskImages, storageMode, storageStatus,
     loading,
-    refreshSessions, refreshDisks, refreshStorageMode,
+    refreshSessions, refreshDisks, refreshLocalDisks, refreshStorageMode, stopMountPolling,
     discoverTargets, mountIscsi, umountIscsi, remoteUmountIscsi,
     createDisk, deleteDisk,
     partitionDevice, setPartitionDevice,

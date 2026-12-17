@@ -30,26 +30,28 @@ func TestComputeGridLayoutAspect(t *testing.T) {
 				t.Fatalf("invalid base size: %v x %v", g.BaseW, g.BaseH)
 			}
 
-			// BaseW/BaseH 是客户区净尺寸（BaseH 已扣边框+navBar，即 sdl 高）；
-			// sdl 宽 = BaseW - 缩放后 sideW。缩放参数复刻 ComputeGridLayout 内部
-			// 的 matrixUIScale（基准 BaseClientW/H，clamp [0.3,1.0]，sideW 下限
-			// SideCollapsedMin），允许与内部计算有细微取整差。
-			uiScale := math.Min(g.BaseW/BaseClientW, g.BaseH/BaseClientH)
-			uiScale = math.Max(0.3, math.Min(1.0, uiScale))
-			scaledSideW := float64(SideCollapsedW) * uiScale
-			if scaledSideW < SideCollapsedMin {
-				scaledSideW = SideCollapsedMin
+			// 按播放器真实 updateMatrixUIScale（方向无关短/长边）反推 sdlArea 宽高比，
+			// 验证与目标比例偏差 < 1.5%（零黑边、不拉伸）。
+			frameW, frameH := computeWindowMetrics(0)
+			clientW := g.CellW - float64(frameW)
+			clientH := g.CellH - float64(frameH)
+			shortSide, longSide := clientW, clientH
+			if shortSide > longSide {
+				shortSide, longSide = longSide, shortSide
 			}
-			sdlW := g.BaseW - scaledSideW
-			if sdlW <= 0 {
-				t.Fatalf("non-positive sdl width: baseW=%v scaledSideW=%v", g.BaseW, scaledSideW)
+			uiScale := math.Max(0.3, math.Min(1.0, math.Min(shortSide/BaseClientW, longSide/BaseClientH)))
+			scaledSideW := math.Max(SideCollapsedMin, float64(int(float64(SideCollapsedW)*uiScale)))
+			navBarH := math.Max(NavBarMinHeight, float64(int(float64(NavBarHeight)*uiScale)))
+			sdlW := clientW - scaledSideW
+			sdlH := clientH - navBarH
+			if sdlW <= 0 || sdlH <= 0 {
+				t.Fatalf("non-positive sdl size: %.1fx%.1f", sdlW, sdlH)
 			}
-			got := sdlW / g.BaseH
+			got := sdlW / sdlH
 
-			// 容差 5%：覆盖 uiScale 复刻取整差与 MinBaseW 兜底路径。
-			if math.Abs(got/tc.want-1) > 0.05 {
-				t.Errorf("sdl area aspect = %.4f, want ≈%.4f (base=%vx%v scaledSideW=%.1f cell=%vx%v)",
-					got, tc.want, g.BaseW, g.BaseH, scaledSideW, g.CellW, g.CellH)
+			if math.Abs(got/tc.want-1) > 0.015 {
+				t.Errorf("sdl area aspect = %.4f, want ≈%.4f (client=%.1fx%.1f side=%.1f nav=%.1f cell=%.1fx%.1f)",
+					got, tc.want, clientW, clientH, scaledSideW, navBarH, g.CellW, g.CellH)
 			}
 
 			// 粗粒度方向断言（不依赖精确数值）：竖屏格子必须高>宽，横屏格子宽>高。

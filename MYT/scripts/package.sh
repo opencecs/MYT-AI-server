@@ -6,6 +6,14 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 cd "$PROJECT_DIR"
 
+# 保存原始代理变量（供下载微软官方 WebView2 离线包时按需复用），后续构建禁用代理
+ORIG_HTTP_PROXY="${HTTP_PROXY:-}"
+ORIG_HTTPS_PROXY="${HTTPS_PROXY:-}"
+ORIG_http_proxy="${http_proxy:-}"
+ORIG_https_proxy="${https_proxy:-}"
+ORIG_NO_PROXY="${NO_PROXY:-}"
+ORIG_no_proxy="${no_proxy:-}"
+
 # 禁用代理
 export NO_PROXY="*" no_proxy="*" HTTP_PROXY="" HTTPS_PROXY="" http_proxy="" https_proxy=""
 
@@ -23,13 +31,20 @@ echo "当前版本号: ${APP_VERSION}"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*|Windows_NT)
-    # === 2. 生成 NSIS 安装包 ===
-    echo "=== 步骤2: 打包 NSIS 安装包 ==="
+    # === 2. 准备 WebView2 离线安装包并生成 NSIS 完整离线安装包 ===
+    echo "=== 步骤2: 准备 WebView2 离线包并打包 NSIS 安装包 ==="
+    NO_PROXY="${ORIG_NO_PROXY}" no_proxy="${ORIG_no_proxy}" \
+      HTTP_PROXY="${ORIG_HTTP_PROXY}" HTTPS_PROXY="${ORIG_HTTPS_PROXY}" \
+      http_proxy="${ORIG_http_proxy}" https_proxy="${ORIG_https_proxy}" \
+      bash "${SCRIPT_DIR}/download-webview2.sh"
+
     export PATH="/c/Program Files (x86)/NSIS:$PATH"
     MYT_EXE=$(cygpath -w "${PROJECT_DIR}/bin/myt.exe")
 
+    NSIS_ARGS=(-DARG_WAILS_AMD64_BINARY="${MYT_EXE}" -DINFO_PRODUCTVERSION="${APP_VERSION}")
+
     cd "${PROJECT_DIR}/build/windows/nsis"
-    makensis -DARG_WAILS_AMD64_BINARY="${MYT_EXE}" project.nsi
+    makensis "${NSIS_ARGS[@]}" project.nsi
     cd "$PROJECT_DIR"
 
     # === 3. 整理安装包 ===
@@ -91,8 +106,11 @@ case "$(uname -s)" in
 
   Darwin)
     # === 2. 打包 .app bundle ===
+    # 用 darwin:package:universal（而非 darwin:package）：后者 deps 的 build:native
+    # 会把 bin/myt 重新编译成本机单架构（且 bin/myt 已存在时 go build 直接报错），
+    # 覆盖掉步骤1 darwin:build:universal 产出的 universal binary。
     echo "=== 步骤2: 打包 .app bundle ==="
-    wails3 task darwin:package
+    wails3 task darwin:package:universal
 
     # 重命名 bundle：wails 默认生成 myt.app，重命名为 魔云腾-AI.app
     # （Finder/DMG 里显示名 = .app 文件名，CFBundleName 仅在文件名为英文时回退使用）

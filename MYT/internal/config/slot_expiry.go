@@ -6,6 +6,7 @@ func (m *Manager) slotExpiryPath() string {
 	return m.ConfigDir() + "/slot_expiry.json"
 }
 
+// GetSlotExpiry 返回坑位到期映射。
 func (m *Manager) GetSlotExpiry() map[string][]SlotExpiry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -36,6 +37,7 @@ func (m *Manager) MergeSlotExpiry(expiry map[string][]SlotExpiry) {
 	m.slotExpiryDirty.Store(true)
 }
 
+// GetDeviceSlotExpiry 返回指定设备坑位到期时间。
 func (m *Manager) GetDeviceSlotExpiry(deviceID string) []SlotExpiry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

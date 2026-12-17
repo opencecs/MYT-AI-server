@@ -1,34 +1,31 @@
 import { useState, useEffect, useMemo, useRef, memo, useCallback } from 'react'
-import { Events } from '@wailsio/runtime'
 import { useTranslation } from 'react-i18next'
 import { ClipboardList, Eraser } from 'lucide-react'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/mirrorservicewrapper'
-import * as SlotService from '../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
-import * as ScreenshotService from '../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
-import { DeviceState, AndroidInfo, MirrorItem, SlotExpiry, SlotInfo, Orientation, ViewMode } from '../../types/index'
-import { jsonEqual, toSlotExpiryList } from '../host/hostManagementUtils'
-import DeviceSidebar from '../../components/DeviceSidebar'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { useCardScale } from '../../hooks/useCardScale'
-import { useShowOfflineAndroids } from '../../hooks/useShowOfflineAndroids'
-import { useSdkVersions } from '../../hooks/useSdkVersions'
-import { useSingleCastScale } from '../../hooks/useSingleCastScale'
-import { useDeviceAndroids } from '../../hooks/useDeviceAndroids'
-import { getDeviceId } from '../../utils/deviceId'
-import { isStatusVisible } from '../../utils/containerStatus'
-import SlotView from '../host/components/SlotView'
-import ScreenshotView from '../host/components/ScreenshotView'
-import ActionBar from '../host/components/ActionBar'
+import { ownerData } from '../../utils/ui/ownerData'
+import { DeviceState, AndroidInfo, Orientation, ViewMode } from '../../types/index'
+import DeviceSidebar from '../../components/sidebar/DeviceSidebar'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { useCardScale } from '../../hooks/ui/anim/useCardScale'
+import { useShowOfflineAndroids } from '../../hooks/device/list/useShowOfflineAndroids'
+import { useSdkVersions } from '../../hooks/sdk/useSdkVersions'
+import { useSingleCastScale } from '../../hooks/ui/anim/useSingleCastScale'
+import { useDeviceAndroids } from '../../hooks/device/useDeviceAndroids'
+import { getDeviceId } from '../../utils/device/deviceId'
+import { isStatusVisible } from '../../utils/device/containerStatus'
+import { useScreenshotVisibilityGate } from '../host/components/screenshot/detail/hooks/useVisibilityGate'
+import SlotView from '../host/components/slot/SlotView'
+import ScreenshotView from '../host/components/screenshot/ScreenshotView'
+import ActionBar from '../host/components/actions/ActionBar'
 import CreateInstanceModal from '../host/create/CreateInstanceModal'
 import { DeviceInfoBar } from './DeviceInfoBar'
 import { MaintenanceModal } from './MaintenanceModal'
 import BatchOpsModal from './BatchOpsModal'
-import BindDialog from '../host/components/BindDialog'
-import UnbindDialog from '../host/components/UnbindDialog'
+import BindDialog from '../host/components/dialogs/BindDialog'
+import UnbindDialog from '../host/components/dialogs/UnbindDialog'
 import { useAuth } from '../../hooks/useAuth'
-import { useNavigation, useActiveTab } from '../../hooks/useNavigation'
-import type { BindActions } from '../../utils/bindLabel'
+import { useMaintenanceData } from './useMaintenanceData'
+import { useNavigation, useActiveTab } from '../../hooks/ui/useNavigation'
+import type { BindActions } from '../../utils/device/bindLabel'
 import type { ModalType } from './maintenanceTypes'
 
 /**
@@ -40,14 +37,56 @@ import type { ModalType } from './maintenanceTypes'
 function MaintenancePage() {
   const { t } = useTranslation()
   const { mode } = useDeployMode()
-  const [devices, setDevices] = useState<DeviceState[]>([])
-  const { sdkVersions } = useSdkVersions(devices)
   const [selectedIP, setSelectedIP] = useState('')
   const selectedIPRef = useRef(selectedIP)
   selectedIPRef.current = selectedIP
   // 批量操作弹窗（设备列表侧栏标题行「批量操作」按钮打开）
   const [showBatchOps, setShowBatchOps] = useState(false)
   const [singleCastScale, setSingleCastScale] = useSingleCastScale() // 单台投屏窗口大小（localStorage + Go config 落档）
+  // 失活只停止 maintenance owner 的查询与抓图，保留其容器和截图缓存；
+  // 激活、设备切换由 useDeviceAndroids 强制 RefreshSelected 恢复。
+  const activeTab = useActiveTab()
+
+  // 创建云机弹窗目标（声明提前：useMaintenanceData 的授权查询需要其 device_id）
+  const [createTarget, setCreateTarget] = useState<DeviceState | null>(null)
+  const [createSlot, setCreateSlot] = useState<number | undefined>(undefined)
+
+  // 数据获取（设备列表/镜像/坑位授权/弹窗授权）抽至 useMaintenanceData.ts
+  const { devices, reloadDevices, mirrors, slotExpiry, createSlotExpiry } = useMaintenanceData({
+    mode, selectedIP, selectedIPRef, setSelectedIP,
+    activeTab, tabActive: activeTab === 'maintenance',
+    createTargetId: createTarget?.device_id,
+  })
+  const { sdkVersions } = useSdkVersions(devices)
+
+  const selectedDevice = useMemo(() => devices.find(d => getDeviceId(d, mode) === selectedIP), [devices, selectedIP, mode])
+
+  // 坑位表空坑位「创建」：当前查看设备即目标设备，传入来源坑位让弹窗默认选中
+  const handleCreateInSlot = useCallback((slot: number) => {
+    if (!selectedDevice) return
+    setCreateSlot(slot)
+    setCreateTarget(selectedDevice)
+  }, [selectedDevice])
+
+  // 新设备由 useDeviceAndroids 的 deviceId effect 刷新；仅重复点击当前设备手动刷新。
+  const handleSelectDevice = useCallback((id: string) => {
+    const sameDevice = selectedIPRef.current === id
+    setSelectedIP(id)
+    if (!sameDevice) return
+    const currentID = devices.find(d => getDeviceId(d, mode) === id)?.device_id
+    ownerData.RefreshSelected('maintenance', currentID ? [currentID] : []).catch(() => {})
+  }, [devices, mode])
+  const handleRefreshSelected = useCallback(async (): Promise<string[]> => {
+    const currentID = selectedDevice?.device_id
+    const failed = await ownerData.RefreshSelected('maintenance', currentID ? [currentID] : [])
+    return Array.isArray(failed) ? failed : []
+  }, [selectedDevice?.device_id])
+
+  // 失活时清空 maintenance owner 的选择集（停止查询与抓图，保留其容器和截图缓存）。
+  useEffect(() => {
+    if (activeTab === 'maintenance') return
+    ownerData.SetSelectedDevices('maintenance', []).catch(() => {})
+  }, [activeTab])
 
   // 云机清理弹窗：log（android 模式）/ cache
   const [modalType, setModalType] = useState<ModalType>(null)
@@ -60,118 +99,18 @@ function MaintenancePage() {
   const { loggedIn, username } = useAuth()
   const navigate = useNavigation()
 
-  /** 拉取设备列表并落 state（首屏加载与绑定/解绑后刷新共用同一口径）。 */
-  const reloadDevices = useCallback(async () => {
-    try {
-      const list = await DiscoverService.GetDeviceList() as DeviceState[]
-      // 口径与侧栏 DeviceSidebar 一致：在线/离线/待认证都进列表
-      // （此前只留 0/1，新添加的「待认证」设备进不了页面级 devices →
-      // 侧栏看得见、选中它时右侧却显示「请选择设备」，2026-09-27 统一）
-      const visible = list.filter(d => d.state === 0 || d.state === 1 || d.state === 2)
-      setDevices(visible)
-      if (visible.length > 0 && !selectedIPRef.current) setSelectedIP(getDeviceId(visible[0], mode))
-      if (selectedIPRef.current && !visible.find(d => getDeviceId(d, mode) === selectedIPRef.current) && visible.length > 0) setSelectedIP(getDeviceId(visible[0], mode))
-    } catch {}
-  }, [mode])
-
-  useEffect(() => {
-    reloadDevices()
-    const off = Events.On('devicelist:updated', (ev: any) => {
-      const list = ev.data ?? ev
-      if (Array.isArray(list)) setDevices(list.filter((d: DeviceState) => d.state === 0 || d.state === 1 || d.state === 2))
-    })
-    return () => { off() }
-  }, [reloadDevices])
-
-  const selectedDevice = useMemo(() => devices.find(d => getDeviceId(d, mode) === selectedIP), [devices, selectedIP])
-
-  // 把当前设备同步给截图服务（控制后台截图轮询范围）：主机 tab 是单选设备，
-  // 截图模式要抓的就是这台设备的坑位——不告诉截图服务，截图卡片永远出不来
-  // （云机 tab 由 useHostEvents 做同一件事；这里主机 tab 没有那个 hook，需自带）。
-  // 仅在主机 tab 可见时写入：全局截图集合是云机 tab 与本页共享的，本页 keep-alive
-  // 失活后若仍无条件重发，会覆盖云机 tab 的勾选集合（跨页面污染，2026-10-09 修复）。
-  // 失活时不主动交还集合（本页无从得知云机 tab 的当前勾选），由云机 tab 激活时
-  // useHostEvents 的「回到 host 无条件重发」兜底恢复。
-  const activeTab = useActiveTab()
-  useEffect(() => {
-    if (activeTab !== 'maintenance') return
-    if (!selectedDevice) return
-    ScreenshotService.SetSelectedDevices([selectedDevice.device_id]).catch(() => {})
-  }, [activeTab, selectedDevice?.device_id])
+  // 窗口最小化门控（S3，见 host/components/screenshot/detail/hooks/useVisibilityGate.ts）：
+  // hidden → 清空截图集合停 Go 抓图 + 暂停前端 poll；visible → 本页活跃时恢复
+  // 当前查看设备（云机 tab 由 useHostEvents 的可见性订阅自行恢复，互不越界）。
+  useScreenshotVisibilityGate({
+    owner: 'maintenance',
+    getIds: () => (selectedDevice ? [selectedDevice.device_id] : []),
+    isRecoveryOwner: () => activeTab === 'maintenance',
+  })
 
   // 坑位表数据：云机列表（全部坑位含已关机，事件驱动刷新）
-  const androids = useDeviceAndroids(selectedDevice?.device_id ?? '')
+  const androids = useDeviceAndroids(selectedDevice?.device_id ?? '', activeTab === 'maintenance', 'maintenance')
 
-  // 镜像列表：读 Go 缓存（StartAutoRefresh 每 10 分钟后台维护，零外网请求），
-  // 缓存为空时兜底拉一次（启动竞态：云机 tab 的 FetchMirrors 可能尚未返回）
-  const [mirrors, setMirrors] = useState<MirrorItem[]>([])
-  useEffect(() => {
-    MirrorService.GetCachedMirrors().then((m: MirrorItem[]) => {
-      if (Array.isArray(m) && m.length > 0) setMirrors(m)
-      else MirrorService.FetchMirrors().then((r) => setMirrors(r ?? [])).catch(() => {})
-    }).catch(() => {})
-  }, [])
-
-  // 坑位授权状态：与云机 tab 坑位模式同款数据源（useHostEvents）——
-  // 1) 选中设备时 QuerySlotInfo 主动查一次（实时同步，Go 侧结果同时落缓存）
-  // 2) 3s 轮询 GetSlotExpiry 缓存（本地读零外网），合入其他页面/后台 30 分钟兜底任务的更新
-  const [slotExpiry, setSlotExpiry] = useState<SlotExpiry[]>([])
-  useEffect(() => {
-    if (!selectedDevice) { setSlotExpiry([]); return }
-    const deviceId = selectedDevice.device_id
-    // 切换设备先清空：避免上个设备的授权状态错挂到新设备的坑位头
-    setSlotExpiry([])
-    SlotService.QuerySlotInfo([deviceId]).then((results: { slots: SlotInfo[] }[]) => {
-      if (results?.[0]?.slots) {
-        setSlotExpiry(toSlotExpiryList(results[0].slots))
-      }
-    }).catch(() => {})
-    // 轮询合并语义同 useHostEvents：新数据 state 未定义时保留旧值，缓存缺项不丢
-    const fetchCached = () => {
-      DiscoverService.GetSlotExpiry().then(se => {
-        setSlotExpiry(prev => {
-          const incoming = (se as Record<string, SlotExpiry[] | undefined>)?.[deviceId] ?? []
-          const oldMap = new Map(prev.map(s => [s.index, s]))
-          const merged = incoming.map(s => {
-            if (s.state === undefined) {
-              const old = oldMap.get(s.index)
-              if (old && old.state !== undefined) return old
-            }
-            return s
-          })
-          for (const s of prev) {
-            if (!merged.some(m => m.index === s.index)) merged.push(s)
-          }
-          return jsonEqual(prev, merged) ? prev : merged
-        })
-      }).catch(() => {})
-    }
-    fetchCached()
-    const interval = setInterval(fetchCached, 3000)
-    return () => clearInterval(interval)
-  }, [selectedDevice?.device_id])
-
-  // 创建云机弹窗：目标设备由左侧设备行的「+」决定，可能是任意在线设备（不必等于当前查看设备）。
-  // 弹窗内的坑位授权状态（坑位边框/圆点颜色）只认 slotExpiry prop，而页面级 slotExpiry 只跟
-  // 当前查看设备——对另一台设备点「+」会张冠李戴，故按目标设备单独查一次。
-  const [createTarget, setCreateTarget] = useState<DeviceState | null>(null)
-  const [createSlot, setCreateSlot] = useState<number | undefined>(undefined)
-  const [createSlotExpiry, setCreateSlotExpiry] = useState<SlotExpiry[]>([])
-  // 坑位表空坑位「创建」：当前查看设备即目标设备，传入来源坑位让弹窗默认选中
-  const handleCreateInSlot = useCallback((slot: number) => {
-    if (!selectedDevice) return
-    setCreateSlot(slot)
-    setCreateTarget(selectedDevice)
-  }, [selectedDevice])
-  useEffect(() => {
-    const id = createTarget?.device_id
-    if (!id) { setCreateSlotExpiry([]); return }
-    let cancelled = false
-    SlotService.QuerySlotInfo([id]).then((results: { slots: SlotInfo[] }[]) => {
-      if (!cancelled && results?.[0]?.slots) setCreateSlotExpiry(toSlotExpiryList(results[0].slots))
-    }).catch(() => {})
-    return () => { cancelled = true }
-  }, [createTarget?.device_id])
 
   // 行内注入「日志清理/缓存清理」（原云机卡片按钮的等价入口）：仅运行中实例可清理
   const openCleanModal = useCallback((type: ModalType, name: string) => {
@@ -251,9 +190,10 @@ function MaintenancePage() {
   const [cardScale, setCardScale] = useCardScale() // 缩放滑条持久化（localStorage，android-client 同款）
   const readyKeys = viewMode === 'screenshot' ? screenshotReadyKeys : slotReadyKeys
 
-  // 截图模式的卡片来源：该设备运行中（含开机中）的云机；坑位模式用全量（含已关机）。
-  // 设置「云机展示=全部」时关机云机也进截图模式（ScreenshotView 渲染为关机占位卡）；
-  // ActionBar 分母/全选同源同步。
+  // 截图模式（device 布局）传全量 androids：collect() 把非运行中实例渲染为关机占位卡、
+  // 运行中照常出截图卡，设备全关机时也能出空坑位占位（主机的设计目的）。
+  // ActionBar 分母（allAndroids=runningAndroids）与勾选/全选口径保持不动，
+  // 避免影响批量操作语义；设置「云机展示=全部」时关机云机也进截图模式。
   const [showOffline] = useShowOfflineAndroids()
   const runningAndroids = useMemo(
     () => androids.filter(a => isStatusVisible(a.status, showOffline)),
@@ -288,7 +228,8 @@ function MaintenancePage() {
     <div className="flex h-full">
       <DeviceSidebar
         selectedIP={selectedIP}
-        onSelect={setSelectedIP}
+        onSelect={handleSelectDevice}
+        activeTab="maintenance"
         sdkVersions={sdkVersions}
         onOpenBatchOps={() => setShowBatchOps(true)}
         onCreateInstance={setCreateTarget}
@@ -316,6 +257,7 @@ function MaintenancePage() {
               onSelectAllAndroids={handleSelectAllAndroids}
               onDeselectAllAndroids={handleDeselectAllAndroids}
               hasSelectedDevices
+              onRefresh={handleRefreshSelected}
             />
             <div className="flex-1 overflow-auto p-5 pt-4">
               {selectedDevice.state !== 0 ? (
@@ -324,7 +266,8 @@ function MaintenancePage() {
                 </div>
               ) : viewMode === 'screenshot' ? (
                 <ScreenshotView
-                  androids={runningAndroids}
+                  owner="maintenance"
+                  androids={androids}
                   allAndroids={androids}
                   devices={[selectedDevice]}
                   slotExpiry={slotExpiryMap}
@@ -332,6 +275,7 @@ function MaintenancePage() {
                   orientation={orientation}
                   onOrientationChange={setOrientation}
                   hasSelectedDevices
+                  selfTab="maintenance"
                   selectedAndroidIds={selectedAndroidIds}
                   onToggleAndroidSelect={handleToggleAndroidSelect}
                   onToggleGroupSelect={handleToggleGroupSelect}
@@ -394,6 +338,7 @@ function MaintenancePage() {
         <MaintenanceModal
           type={modalType}
           deviceIP={getDeviceId(selectedDevice, mode)}
+          hostIP={selectedDevice.ip}
           androidName={modalAndroid}
           logMode="android"
           onClose={() => setModalType(null)}

@@ -1,16 +1,19 @@
 import { useState, useEffect } from 'react'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
 import { useTranslation } from 'react-i18next'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
 
+/** Docker 清理面板内容：清理容器运行时残留镜像/卷（MaintenanceModal 内嵌页）。 */
 export function DockerContent({ deviceIP, onClose }: { deviceIP: string; onClose?: () => void }) {
   const { t } = useTranslation()
   const { addTask, openPanel } = useTaskQueue()
   const [images, setImages] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
-  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void | Promise<void> } | null>(null)
+  // 清理镜像二次确认（useConfirm 收编）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const fetch = async () => {
     setLoading(true)
@@ -19,26 +22,27 @@ export function DockerContent({ deviceIP, onClose }: { deviceIP: string; onClose
 
   useEffect(() => { fetch() }, [deviceIP])
 
+  const askClean = () => ask(t('maintenance:docker.cleanUnusedTitle'), t('maintenance:docker.cleanUnusedMsg', { ip: deviceIP }), async () => {
+    const taskId = await addTask({
+      type: 'cleanImage',
+      targets: [{ deviceIp: deviceIP }],
+      deviceIps: [deviceIP],
+      total: 1,
+    })
+    if (taskId) {
+      showToast(t('maintenance:docker.cleanTriggered'), 'success')
+      openPanel(taskId)
+      onClose?.()
+    }
+  }, t('maintenance:docker.confirmClean'))
+
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between text-xs">
         <span className="text-gray-500">{t('maintenance:docker.imageCount', { count: images.length })}</span>
         <div className="flex gap-2">
           <button onClick={fetch} disabled={loading} className="px-2 py-1 text-xs bg-white border border-gray-200 rounded hover:bg-blue-50 disabled:opacity-50 cursor-pointer">{t('button.refresh')}</button>
-          <button onClick={() => setConfirmAction({ title: t('maintenance:docker.cleanUnusedTitle'), message: t('maintenance:docker.cleanUnusedMsg', { ip: deviceIP }), onConfirm: async () => {
-            setConfirmAction(null)
-            const taskId = await addTask({
-              type: 'cleanImage',
-              targets: [{ deviceIp: deviceIP }],
-              deviceIps: [deviceIP],
-              total: 1,
-            })
-            if (taskId) {
-              showToast(t('maintenance:docker.cleanTriggered'), 'success')
-              openPanel(taskId)
-              onClose?.()
-            }
-          }})}
+          <button onClick={askClean}
             disabled={images.length === 0} className="px-2 py-1 text-xs bg-orange-50 text-orange-600 border border-orange-200 rounded hover:bg-orange-100 disabled:opacity-50 cursor-pointer">
             {t('maintenance:docker.cleanUnused')}
           </button>
@@ -56,7 +60,7 @@ export function DockerContent({ deviceIP, onClose }: { deviceIP: string; onClose
           ))}
         </div>
       )}
-      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('maintenance:docker.confirmClean')} onConfirm={confirmAction.onConfirm} onCancel={() => setConfirmAction(null)} />}
+      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={confirmAction.confirmLabel} onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }} onCancel={() => setConfirmAction(null)} />}
     </div>
   )
 }

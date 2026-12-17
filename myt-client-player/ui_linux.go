@@ -480,6 +480,8 @@ func (ui *LinuxUI) Run() {
 		return
 	}
 	ren.SetInputHandler(app)
+	// tebox：渲染器建连后恢复元数据形态竖帧转正（RTSP/V3 路径恒 false → no-op）。
+	ren.SetRotationPortrait(app.teboxPortrait.Load())
 	ui.ren.Store(ren)
 	app.X11Ren.Store(ren) // 注册到 App 渲染器槽：帧投递/首帧确认/鼠标缩放/截图都经此取渲染器
 	defer ren.Close()

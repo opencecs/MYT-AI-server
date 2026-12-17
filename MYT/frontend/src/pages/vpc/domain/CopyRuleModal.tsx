@@ -1,11 +1,13 @@
+// 复制域名规则弹窗。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcNodeRule } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
+import { showToast } from '../../../components/ui/Toast'
 import VpcModal from '../shared/VpcModal'
 import PrefixBadge from '../shared/PrefixBadge'
-import { DomainRow, rulesForContainer } from './useDomainOverview'
+import { DomainRow, rulesForContainer } from './hooks/useDomainOverview'
 
 interface Props {
   selectedIP: string

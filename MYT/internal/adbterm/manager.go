@@ -3,6 +3,7 @@ package adbterm
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -12,6 +13,7 @@ import (
 type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*Session
+	addr     map[string]string // sessionID → Open 时的 addr（host:port，按主机关闭用）
 	seq      atomic.Uint64
 
 	onData func(sessionID string, stream byte, data []byte)
@@ -23,6 +25,7 @@ func NewManager(onData func(sessionID string, stream byte, data []byte),
 	onExit func(sessionID string, code int)) *Manager {
 	return &Manager{
 		sessions: make(map[string]*Session),
+		addr:     make(map[string]string),
 		onData:   onData,
 		onExit:   onExit,
 	}
@@ -48,8 +51,37 @@ func (m *Manager) Open(addr string, cols, rows int) (string, error) {
 	}
 	m.mu.Lock()
 	m.sessions[sessionID] = sess
+	m.addr[sessionID] = addr
 	m.mu.Unlock()
 	return sessionID, nil
+}
+
+// CloseByHost 关闭指定主机（addr 的 host 部分，如 "192.168.1.10"）的所有会话。
+// 主机离线时由 v2Svc.onHostOffline 调用（终端挂在死主机上只会等超时报错，
+// 主动关闭让前端会话立即收到退出，P2-7）。主机无在途会话静默返回 0。
+func (m *Manager) CloseByHost(hostIP string) int {
+	m.mu.Lock()
+	targets := make([]*Session, 0, len(m.sessions))
+	for id, a := range m.addr {
+		if hostOfAddr(a) == hostIP {
+			targets = append(targets, m.sessions[id])
+			delete(m.sessions, id)
+			delete(m.addr, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range targets {
+		_ = s.Close()
+	}
+	return len(targets)
+}
+
+// hostOfAddr 取 "host:port" 的 host 部分（IPv4/主机名无括号，LastIndex 即可）。
+func hostOfAddr(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i > 0 {
+		return addr[:i]
+	}
+	return addr
 }
 
 // Write 发送输入数据到指定会话
@@ -105,5 +137,6 @@ func (m *Manager) get(sessionID string) *Session {
 func (m *Manager) remove(sessionID string) {
 	m.mu.Lock()
 	delete(m.sessions, sessionID)
+	delete(m.addr, sessionID)
 	m.mu.Unlock()
 }

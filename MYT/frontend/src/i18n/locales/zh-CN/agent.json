@@ -312,7 +312,20 @@
     "thinkingProcess": "思考过程"
   },
   "dialog": {
-    "gotIt": "知道了"
+    "gotIt": "知道了",
+    "approvalTitle": "工具审批请求",
+    "tool": "工具",
+    "args": "参数",
+    "reject": "拒绝",
+    "approve": "同意执行",
+    "selectOption": "-- 选择 --",
+    "submit": "提交",
+    "notification": "通知",
+    "subAgent": "子Agent",
+    "running": "运行中"
+  },
+  "form": {
+    "title": "请填写表单"
   },
   "toast": {
     "asrFailed": "语音识别失败: {{error}}",

@@ -14,6 +14,9 @@ import (
 
 // dialServerSSH 连接「用户自己的公网服务器」：账号密码由表单项提供，
 // 与设备端固定凭据（dialSSH）区分开；同时支持 password / keyboard-interactive 两种认证。
+// 独立于 dialSSH 的原因：凭据来源是用户输入而非设备固定值，且 dialSSH 不支持
+// keyboard-interactive——故保留独立建连（InsecureIgnoreHostKey 同为局域网/服务器
+// 既有决策，将来统一收紧时两处一起改）。
 func dialServerSSH(host string, port int, user, password string) (*ssh.Client, error) {
 	config := &ssh.ClientConfig{
 		User: user,
@@ -107,16 +110,17 @@ func InstallTunnelServer(serverIP string, srvUser string, srvPassword string, sr
 	}
 	defer sshClient.Close()
 
+	qPass := quoteShellArg(srvPassword)
 	// 停止已有frps服务
-	runSSHCmd(sshClient, fmt.Sprintf("echo '%s' | sudo -S systemctl stop frps 2>/dev/null; echo '%s' | sudo -S killall frps 2>/dev/null; true", srvPassword, srvPassword))
+	runSSHCmd(sshClient, fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl stop frps 2>/dev/null; printf '%%s\\n' %s | sudo -S killall frps 2>/dev/null; true", qPass, qPass))
 	time.Sleep(2 * time.Second)
 	// 确保端口已释放，强制杀掉占用端口的进程
-	runSSHCmd(sshClient, fmt.Sprintf("echo '%s' | sudo -S fuser -k %d/tcp 2>/dev/null; echo '%s' | sudo -S fuser -k %d/tcp 2>/dev/null; true", srvPassword, bindPort, srvPassword, dashboardPort))
+	runSSHCmd(sshClient, fmt.Sprintf("printf '%%s\\n' %s | sudo -S fuser -k %d/tcp 2>/dev/null; printf '%%s\\n' %s | sudo -S fuser -k %d/tcp 2>/dev/null; true", qPass, bindPort, qPass, dashboardPort))
 	time.Sleep(1 * time.Second)
 
 	// 清理旧文件
-	runSSHCmd(sshClient, fmt.Sprintf("echo '%s' | sudo -S rm -f /usr/local/bin/frps /etc/frps/frps.toml", srvPassword))
-	runSSHCmd(sshClient, fmt.Sprintf("echo '%s' | sudo -S rm -rf /tmp/deploy-frps", srvPassword))
+	runSSHCmd(sshClient, fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -f /usr/local/bin/frps /etc/frps/frps.toml", qPass))
+	runSSHCmd(sshClient, fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -rf /tmp/deploy-frps", qPass))
 
 	// 5. SFTP上传所有文件
 	sftpClient, err := sftp.NewClient(sshClient)
@@ -141,13 +145,13 @@ func InstallTunnelServer(serverIP string, srvUser string, srvPassword string, sr
 		desc string
 		cmd  string
 	}{
-		{"移动二进制", fmt.Sprintf("echo '%s' | sudo -S cp /tmp/deploy-frps/frps /usr/local/bin/frps && echo '%s' | sudo -S chmod +x /usr/local/bin/frps", srvPassword, srvPassword)},
-		{"创建配置目录", fmt.Sprintf("echo '%s' | sudo -S mkdir -p /etc/frps", srvPassword)},
-		{"移动配置文件", fmt.Sprintf("echo '%s' | sudo -S cp /tmp/deploy-frps/frps.toml /etc/frps/frps.toml", srvPassword)},
-		{"复制服务文件", fmt.Sprintf("echo '%s' | sudo -S sh -c 'cp /tmp/deploy-frps/frps.service /etc/systemd/system/frps.service && sed -i \"s/\\r$//\" /etc/systemd/system/frps.service'", srvPassword)},
-		{"重载systemd", fmt.Sprintf("echo '%s' | sudo -S systemctl daemon-reload", srvPassword)},
-		{"注册开机启动", fmt.Sprintf("echo '%s' | sudo -S systemctl enable frps", srvPassword)},
-		{"启动服务", fmt.Sprintf("echo '%s' | sudo -S systemctl start frps", srvPassword)},
+		{"移动二进制", fmt.Sprintf("printf '%%s\\n' %s | sudo -S cp /tmp/deploy-frps/frps /usr/local/bin/frps && printf '%%s\\n' %s | sudo -S chmod +x /usr/local/bin/frps", qPass, qPass)},
+		{"创建配置目录", fmt.Sprintf("printf '%%s\\n' %s | sudo -S mkdir -p /etc/frps", qPass)},
+		{"移动配置文件", fmt.Sprintf("printf '%%s\\n' %s | sudo -S cp /tmp/deploy-frps/frps.toml /etc/frps/frps.toml", qPass)},
+		{"复制服务文件", fmt.Sprintf("printf '%%s\\n' %s | sudo -S sh -c 'cp /tmp/deploy-frps/frps.service /etc/systemd/system/frps.service && sed -i \"s/\\r$//\" /etc/systemd/system/frps.service'", qPass)},
+		{"重载systemd", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl daemon-reload", qPass)},
+		{"注册开机启动", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl enable frps", qPass)},
+		{"启动服务", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl start frps", qPass)},
 	}
 	for _, step := range steps {
 		output, err := sshExecWithOutput(sshClient, step.cmd)
@@ -169,7 +173,7 @@ func InstallTunnelServer(serverIP string, srvUser string, srvPassword string, sr
 	}
 	if !frspRunning {
 		// 输出诊断信息
-		runOutput, _ := sshExecWithOutput(sshClient, fmt.Sprintf("echo '%s' | sudo -S timeout 5 /usr/local/bin/frps -c /etc/frps/frps.toml 2>&1 || true", srvPassword))
+		runOutput, _ := sshExecWithOutput(sshClient, fmt.Sprintf("printf '%%s\\n' %s | sudo -S timeout 5 /usr/local/bin/frps -c /etc/frps/frps.toml 2>&1 || true", qPass))
 		log.Printf("[公网穿透服务端] 运行frps输出: %s", runOutput)
 		configOutput, _ := sshExecWithOutput(sshClient, "cat /etc/frps/frps.toml")
 		log.Printf("[公网穿透服务端] 配置文件: %s", configOutput)
@@ -213,17 +217,18 @@ func UninstallTunnelServer(serverIP string, srvUser string, srvPassword string, 
 	}
 	defer sshClient.Close()
 
+	qPass := quoteShellArg(srvPassword)
 	steps := []struct {
 		desc string
 		cmd  string
 	}{
-		{"停止服务", fmt.Sprintf("echo '%s' | sudo -S systemctl stop frps 2>/dev/null || true", srvPassword)},
-		{"禁用服务", fmt.Sprintf("echo '%s' | sudo -S systemctl disable frps 2>/dev/null || true", srvPassword)},
-		{"删除服务文件", fmt.Sprintf("echo '%s' | sudo -S rm -f /etc/systemd/system/frps.service", srvPassword)},
-		{"重载systemd", fmt.Sprintf("echo '%s' | sudo -S systemctl daemon-reload", srvPassword)},
-		{"删除二进制", fmt.Sprintf("echo '%s' | sudo -S rm -f /usr/local/bin/frps", srvPassword)},
-		{"删除配置", fmt.Sprintf("echo '%s' | sudo -S rm -rf /etc/frps", srvPassword)},
-		{"清理临时文件", fmt.Sprintf("echo '%s' | sudo -S rm -rf /tmp/deploy-frps", srvPassword)},
+		{"停止服务", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl stop frps 2>/dev/null || true", qPass)},
+		{"禁用服务", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl disable frps 2>/dev/null || true", qPass)},
+		{"删除服务文件", fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -f /etc/systemd/system/frps.service", qPass)},
+		{"重载systemd", fmt.Sprintf("printf '%%s\\n' %s | sudo -S systemctl daemon-reload", qPass)},
+		{"删除二进制", fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -f /usr/local/bin/frps", qPass)},
+		{"删除配置", fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -rf /etc/frps", qPass)},
+		{"清理临时文件", fmt.Sprintf("printf '%%s\\n' %s | sudo -S rm -rf /tmp/deploy-frps", qPass)},
 	}
 
 	for _, step := range steps {

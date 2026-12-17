@@ -1,3 +1,5 @@
+// 区块卡片容器（标题 + 内容）。
+
 import type { ReactNode } from 'react'
 
 interface SectionCardProps {

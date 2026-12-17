@@ -1,19 +1,21 @@
+// 「更多操作」弹窗（分域配置面板壳）。
+
 import { useState, useRef} from 'react'
 import { useTranslation } from 'react-i18next'
 import { AndroidInfo, MirrorItem } from '../../../../types/index'
 import { isContainerImage } from './shared'
-import InfoTab from './tabs/InfoTab'
-import DeviceTab from './tabs/DeviceTab'
-import RootTab from './tabs/RootTab'
-import CommTab from './tabs/CommTab'
-import AppTab from './tabs/AppTab'
-import DeviceInfoTab from './tabs/DeviceInfoTab'
-import AppDisguiseTab from './tabs/AppDisguiseTab'
-import V2ExtraTab from './tabs/V2ExtraTab'
-import MediaTab from './tabs/MediaTab'
-import LocationTab from './tabs/LocationTab'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../../hooks/useNoteSync'
+import InfoTab from './tabs/info/InfoTab'
+import DeviceTab from './tabs/device/DeviceTab'
+import RootTab from './tabs/info/RootTab'
+import CommTab from './tabs/device/CommTab'
+import AppTab from './tabs/app/AppTab'
+import DeviceInfoTab from './tabs/device/DeviceInfoTab'
+import AppDisguiseTab from './tabs/app/AppDisguiseTab'
+import V2ExtraTab from './tabs/info/V2ExtraTab'
+import MediaTab from './tabs/info/MediaTab'
+import LocationTab from './tabs/device/LocationTab'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { useAndroidNotes } from '../../../../hooks/device/useNoteSync'
 
 interface Props {
   androids: AndroidInfo[]
@@ -45,6 +47,7 @@ const v2Tabs: { key: TabKey; labelKey: string }[] = [
   { key: 'location', labelKey: 'host:moreOps.tabs.location' },
 ]
 
+/** 「更多操作」弹窗：按 tab 分域的设备配置面板（应用/设备/信息/媒体/Root 等子页）。 */
 function MoreOpsModal({ androids, mirrors, onClose }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()

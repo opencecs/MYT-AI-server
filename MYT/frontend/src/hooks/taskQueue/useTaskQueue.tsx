@@ -1,23 +1,18 @@
+// 任务队列全局状态 Provider 与消费 hook。
+
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Events } from '@wailsio/runtime'
 import { TaskQueueItem, CreateTaskInput } from './types'
 import * as TaskService from '../../../bindings/github.com/moyunteng/myt/internal/taskqueue/service'
-import { cast } from '../../utils/cast'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
+import { cast } from '../../utils/screencast/cast'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
 import { setDeviceIdToIPMap } from '../../components/taskQueue/taskQueuePanelUtils'
 import { genId, eventData, isTerminal, extractDeviceIps, initDeviceProgress, isBackendTaskId, upsertBackendTask, mergeBackendTasks } from './taskQueueHelpers'
 import { useTaskQueueEvents } from './useTaskQueueEvents'
 
-interface TaskQueueApi {
-  tasks: TaskQueueItem[]
-  activeCount: number
-  failedCount: number
-  isPanelOpen: boolean
-  focusedTaskId: string | undefined
+interface TaskQueueActions {
   openPanel: (taskId?: string) => void
   closePanel: () => void
-  /** 全局任务详情弹窗（App 层渲染，不依赖队列面板开关） */
-  detailTaskId: string | undefined
   openTaskDetail: (taskId: string) => void
   closeTaskDetail: () => void
   addTask: (input: CreateTaskInput) => Promise<string>
@@ -25,6 +20,16 @@ interface TaskQueueApi {
   cancelTask: (id: string) => void
   removeTask: (id: string) => void
   clearFinished: () => void
+}
+
+interface TaskQueueApi extends TaskQueueActions {
+  tasks: TaskQueueItem[]
+  activeCount: number
+  failedCount: number
+  isPanelOpen: boolean
+  focusedTaskId: string | undefined
+  /** 全局任务详情弹窗（App 层渲染，不依赖队列面板开关） */
+  detailTaskId: string | undefined
 }
 
 // 取消处理器注册表：任务类型 → 取消函数（各模块注册专用取消逻辑）
@@ -49,7 +54,9 @@ export function unregisterTaskAbort(taskId: string) {
 }
 
 const TaskQueueContext = createContext<TaskQueueApi | null>(null)
+const TaskQueueActionsContext = createContext<TaskQueueActions | null>(null)
 
+/** 任务队列 Provider：任务状态 + 面板开关 + 取消注册表，全局单实例。 */
 export function TaskQueueProvider({ children }: { children: ReactNode }) {
   const [tasks, setTasks] = useState<TaskQueueItem[]>([])
   const [isPanelOpen, setPanelOpen] = useState(false)
@@ -57,16 +64,38 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
   const [detailTaskId, setDetailTaskId] = useState<string | undefined>()
   const tasksRef = useRef<TaskQueueItem[]>([])
   useEffect(() => { tasksRef.current = tasks }, [tasks])
+  // 按 taskId 串行化 TaskService.Update Wails IPC，杜绝并发发送 running(100%) 与 completed 时
+  // 后端乱序落库把已完成任务覆盖回 running 100% 转圈
+  const updateChainsRef = useRef<Map<string, Promise<void>>>(new Map())
+
+  const enqueueBackendUpdate = useCallback((id: string, patch: Partial<TaskQueueItem>) => {
+    if (!isBackendTaskId(id)) return
+    const payload = JSON.stringify(patch)
+    const prevChain = updateChainsRef.current.get(id) ?? Promise.resolve()
+    const nextChain = prevChain
+      .catch(() => {})
+      .then(() => TaskService.Update(id, payload))
+      .catch(() => {})
+      .finally(() => {
+        if (updateChainsRef.current.get(id) === nextChain) {
+          updateChainsRef.current.delete(id)
+        }
+      })
+    updateChainsRef.current.set(id, nextChain)
+  }, [])
 
   // ====== 设备标识显示映射（v2：任务里存的序列号 → 面板显示 IP） ======
   useEffect(() => {
-    const load = () => {
-      DiscoverService.GetDeviceList().then((list) => {
-        setDeviceIdToIPMap((list ?? []) as { device_id: string; ip: string }[])
-      }).catch(() => {})
-    }
-    load()
-    const off = Events.On('devicelist:updated', load)
+    DiscoverService.GetDeviceList().then((list) => {
+      setDeviceIdToIPMap((list ?? []) as { device_id: string; ip: string }[])
+    }).catch(() => {})
+    // 直接消费事件负载，避免每次 devicelist:updated 额外发一次 GetDeviceList IPC
+    const off = Events.On('devicelist:updated', (ev: { data?: unknown }) => {
+      const list = ev?.data ?? ev
+      if (Array.isArray(list)) {
+        setDeviceIdToIPMap(list as { device_id: string; ip: string }[])
+      }
+    })
     return off
   }, [])
 
@@ -106,6 +135,30 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
     const details = { ...input, targets: input.targets, deviceIps, total }
     try {
       const realId = await TaskService.CreateSingle(input.type, JSON.stringify(details))
+      // 立即乐观插入初始条目（若 CreateSingle 异步推回的 task:updated 尚未到达），
+      // 防止紧随其后的快事件（如 download-complete / import-progress）或 updateTask 找不到条目丢失更新
+      const optimistic: TaskQueueItem = {
+        ...input,
+        id: realId,
+        type: input.type,
+        status: 'queued',
+        total,
+        completed: 0,
+        failed: 0,
+        progress: 0,
+        targets: input.targets ? [...input.targets] : [],
+        deviceIps,
+        deviceProgress: (input.deviceProgress as Record<string, import('./types').DeviceProgress> | undefined) || initDeviceProgress(input, deviceIps),
+        startTime: typeof input.startTime === 'number' ? input.startTime : Date.now(),
+        endTime: null,
+        failedTargets: [],
+        currentStep: null,
+        imageProgress: null,
+        copyLogs: [],
+        agentSteps: [],
+        agentAction: undefined,
+      }
+      setTasks(prev => (prev.some(x => x.id === realId) ? prev : [optimistic, ...prev].slice(0, 200)))
       return realId
     } catch {
       // 降级：后端创建失败，本地生成临时任务（无后端持久化/取消）
@@ -124,20 +177,28 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const updateTask = useCallback((id: string, patch: Partial<TaskQueueItem>) => {
+    const isOnlyFailedAck = Object.keys(patch).length === 1 && patch.failedAck !== undefined
+    const curTask = tasksRef.current.find(t => t.id === id)
+    // 终态单调保护：任务已到终态后拒绝再被非终态 patch 降级（仅放行 failedAck 未读角标确认）
+    if (curTask && isTerminal(curTask.status) && !isOnlyFailedAck) {
+      return
+    }
+    const normalizedPatch: Partial<TaskQueueItem> = { ...patch }
+    if (normalizedPatch.status === 'completed' && (normalizedPatch.progress == null || normalizedPatch.progress < 100)) {
+      normalizedPatch.progress = 100
+    }
+    if (normalizedPatch.status && isTerminal(normalizedPatch.status) && !normalizedPatch.endTime) {
+      normalizedPatch.endTime = Date.now()
+    }
     // 本地即时更新（后端事件到达后覆盖）
     setTasks(prev => prev.map(t => {
       if (t.id !== id) return t
-      const next = { ...t, ...patch }
-      if (patch.status && isTerminal(patch.status) && !next.endTime) {
-        next.endTime = Date.now()
-      }
-      return next
+      if (isTerminal(t.status) && !isOnlyFailedAck) return t
+      return { ...t, ...normalizedPatch }
     }).slice(0, 200))
-    // 同步到后端（持久化 + 多窗口 + 取消轮询）
-    if (isBackendTaskId(id)) {
-      TaskService.Update(id, JSON.stringify(patch)).catch(() => {})
-    }
-  }, [])
+    // 同步到后端（按 taskId 串行化，保证 running -> completed 严格按序抵达后端）
+    enqueueBackendUpdate(id, normalizedPatch)
+  }, [enqueueBackendUpdate])
 
   const openTaskDetail = useCallback((taskId: string) => {
     // 查看即确认：把查看时刻的失败数记到任务字段 failedAck，角标（未读提醒语义）对应清零；
@@ -152,22 +213,28 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
   }, [updateTask])
 
   const cancelTask = useCallback((id: string) => {
-    // 优先调专用取消处理器（如镜像下载调 CancelDownload），真正中断执行
+    // 优先调专用取消处理器（如镜像下载调 CancelDownload），真正中断执行；
+    // try/catch 防御：专用处理器异常不得阻断后续 AbortController 中断与状态收口
     const task = tasksRef.current.find(t => t.id === id)
     if (task && cancelHandlers[task.type]) {
-      cancelHandlers[task.type](id, task)
+      try {
+        cancelHandlers[task.type](id, task)
+      } catch (err) {
+        console.error('[taskQueue] cancelHandler failed:', task.type, err)
+      }
     }
-    // 中断前端编排任务（create 等）：abort 其 AbortController
+    // 中断前端编排任务（create/uploadFile/switchModel/updateImage 等）：abort 其 AbortController
     const ac = taskAbortControllers.get(id)
     if (ac) {
       ac.abort()
       unregisterTaskAbort(id)
     }
-    // 同步后端状态（标记 canceled）
-    if (task && !cancelHandlers[task.type]) {
-      // 无专用 handler 的任务，仍通知后端取消（批量任务的 context，或长任务标记状态）
-      if (isBackendTaskId(id)) TaskService.Cancel(id).catch(() => {})
-      else updateTask(id, { status: 'canceled', endTime: Date.now() })
+    // 同步后端/本地状态（即使有专用 cancelHandler 也要把队列条目标记 canceled，避免状态卡死）
+    if (isBackendTaskId(id)) {
+      TaskService.Cancel(id).catch(() => {})
+      setTasks(prev => prev.map(t => (t.id === id && !isTerminal(t.status) ? { ...t, status: 'canceled', endTime: t.endTime || Date.now() } : t)))
+    } else {
+      updateTask(id, { status: 'canceled', endTime: Date.now() })
     }
   }, [updateTask])
 
@@ -184,8 +251,8 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
     setTasks(prev => prev.filter(t => !isTerminal(t.status) || !isBackendTaskId(t.id)))
   }, [])
 
-  // Wails 事件监听已拆分到 useTaskQueueEvents.ts
-  useTaskQueueEvents(setTasks)
+  // Wails 事件监听已拆分到 useTaskQueueEvents.ts（共享 updateChainsRef 串行通道落库终态）
+  useTaskQueueEvents(setTasks, enqueueBackendUpdate)
 
   const sortedTasks = useMemo(() => {
     // 纯时间倒序：最新提交的在最上面（后端 Submit 即写入 startTime=提交时刻）。
@@ -193,15 +260,9 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
     return [...tasks].sort((a, b) => (b.startTime ?? b.endTime ?? 0) - (a.startTime ?? a.endTime ?? 0))
   }, [tasks])
 
-  const value = useMemo<TaskQueueApi>(() => ({
-    tasks: sortedTasks,
-    activeCount: tasks.filter(t => t.status === 'running' || t.status === 'pending' || t.status === 'queued').length,
-    failedCount: tasks.filter(t => t.status === 'failed' && t.failed > (t.failedAck ?? 0)).length,
-    isPanelOpen,
-    focusedTaskId,
+  const actions = useMemo<TaskQueueActions>(() => ({
     openPanel,
     closePanel,
-    detailTaskId,
     openTaskDetail,
     closeTaskDetail,
     addTask,
@@ -209,14 +270,36 @@ export function TaskQueueProvider({ children }: { children: ReactNode }) {
     cancelTask,
     removeTask,
     clearFinished,
-  }), [sortedTasks, tasks, isPanelOpen, focusedTaskId, openPanel, closePanel, detailTaskId, openTaskDetail, closeTaskDetail, addTask, updateTask, cancelTask, removeTask, clearFinished])
+  }), [openPanel, closePanel, openTaskDetail, closeTaskDetail, addTask, updateTask, cancelTask, removeTask, clearFinished])
 
-  return <TaskQueueContext.Provider value={value}>{children}</TaskQueueContext.Provider>
+  const value = useMemo<TaskQueueApi>(() => ({
+    ...actions,
+    tasks: sortedTasks,
+    activeCount: tasks.filter(t => t.status === 'running' || t.status === 'pending' || t.status === 'queued').length,
+    failedCount: tasks.filter(t => t.status === 'failed' && t.failed > (t.failedAck ?? 0)).length,
+    isPanelOpen,
+    focusedTaskId,
+    detailTaskId,
+  }), [actions, sortedTasks, tasks, isPanelOpen, focusedTaskId, detailTaskId])
+
+  return (
+    <TaskQueueActionsContext.Provider value={actions}>
+      <TaskQueueContext.Provider value={value}>{children}</TaskQueueContext.Provider>
+    </TaskQueueActionsContext.Provider>
+  )
 }
 
+/** 读取任务队列上下文（含实时 tasks 列表；仅展示队列/进度的组件使用）。 */
 export function useTaskQueue() {
   const ctx = useContext(TaskQueueContext)
   if (!ctx) throw new Error('useTaskQueue must be used within TaskQueueProvider')
+  return ctx
+}
+
+/** 仅读取任务队列动作方法（引用永不随任务进度变化，避免跑任务时引发整页重渲染）。 */
+export function useTaskQueueActions() {
+  const ctx = useContext(TaskQueueActionsContext)
+  if (!ctx) throw new Error('useTaskQueueActions must be used within TaskQueueProvider')
   return ctx
 }
 
@@ -225,14 +308,26 @@ export function useTaskQueue() {
  * （toast/版本回查等），**不要**在前端再直调 SDK 执行同一操作——会导致双发。 */
 export function waitForTaskEnd(taskId: string, timeoutMs = 10 * 60 * 1000): Promise<TaskQueueItem | null> {
   return new Promise(resolve => {
-    const timer = setTimeout(() => { off(); resolve(null) }, timeoutMs)
+    let settled = false
+    const finish = (item: TaskQueueItem | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      off()
+      resolve(item)
+    }
+    const timer = setTimeout(() => finish(null), timeoutMs)
     const off = Events.On('task:updated', (evt: unknown) => {
       const t = cast<TaskQueueItem>(eventData<Record<string, unknown>>(evt))
       if (!t || t.id !== taskId || !isTerminal(t.status)) return
-      clearTimeout(timer)
-      off()
-      resolve(t)
+      finish(t)
     })
+    // 订阅后立即向后端对账一次，避免 Submit 与 waitForTaskEnd 之间的快速终态事件丢失
+    TaskService.List().then((list) => {
+      if (settled) return
+      const found = cast<TaskQueueItem[]>(list ?? []).find(t => t.id === taskId)
+      if (found && isTerminal(found.status)) finish(found)
+    }).catch(() => {})
   })
 }
 

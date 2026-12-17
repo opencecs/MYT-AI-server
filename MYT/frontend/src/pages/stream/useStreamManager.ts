@@ -1,14 +1,20 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { usePollingWhenActive } from '../../hooks/ui/usePolling'
+import { useActiveTab } from '../../hooks/ui/useNavigation'
 import { Events } from '@wailsio/runtime'
-import * as StreamService from '../../../bindings/github.com/moyunteng/myt/streamservicewrapper'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import { showToast } from '../../components/Toast'
+import * as StreamService from '../../../bindings/github.com/moyunteng/myt/services/streamsvc/streamservicewrapper'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import { showToast } from '../../components/ui/Toast'
 import { useTranslation } from 'react-i18next'
 import type { AndroidInfo } from '../../types/index'
 import type { StreamInfo, Distribution, CameraStream } from './streamTypes'
 
+/** 流媒体数据 hook：流列表轮询 + 启停/增删操作聚合。 */
 export function useStreamManager() {
   const { t } = useTranslation()
+  const activeTab = useActiveTab()
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const [localIP, setLocalIP] = useState('')
   const [activeStreams, setActiveStreams] = useState<StreamInfo[]>([])
   const [newStreamName, setNewStreamName] = useState('')
@@ -16,7 +22,6 @@ export function useStreamManager() {
   const [cameraStreams, setCameraStreams] = useState<CameraStream[]>([])
   const [androids, setAndroids] = useState<AndroidInfo[]>([])
   const [applyLoading, setApplyLoading] = useState(false)
-  const timerRef = useRef<number | null>(null)
 
   useEffect(() => {
     // 用生成 bindings（Call.ByID）——此前 Call.ByName 用了错误的 'main.' 包前缀
@@ -24,8 +29,6 @@ export function useStreamManager() {
     StreamService.GetLocalIp().then((ip) => {
       if (typeof ip === 'string') setLocalIP(ip)
     }).catch(() => {})
-    timerRef.current = window.setInterval(refreshStreams, 5000)
-    return () => { if (timerRef.current) clearInterval(timerRef.current) }
   }, [])
 
   useEffect(() => {
@@ -65,11 +68,22 @@ export function useStreamManager() {
   }, [])
 
   useEffect(() => {
-    // 首次加载 + 容器列表事件驱动更新（与云机页同源），保证分发面板/弹窗数据新鲜
+    // 首次加载 + 容器列表事件驱动更新（失活门控：切离流媒体 Tab 时不再每 3s 后台发 IPC）
     refreshAndroids()
-    const off = Events.On('androidlist:updated', () => { refreshAndroids() })
+    const off = Events.On('androidlist:updated', () => {
+      if (activeTabRef.current !== 'stream') return
+      refreshAndroids()
+    })
     return () => { off() }
   }, [refreshAndroids])
+
+  const wasActiveRef = useRef(activeTab === 'stream')
+  useEffect(() => {
+    const isActive = activeTab === 'stream'
+    const was = wasActiveRef.current
+    wasActiveRef.current = isActive
+    if (isActive && !was) refreshAndroids()
+  }, [activeTab, refreshAndroids])
 
   const refreshStreams = useCallback(async () => {
     try {
@@ -79,6 +93,10 @@ export function useStreamManager() {
       setActiveStreams([])
     }
   }, [])
+
+  // 常规流列表只服务 stream UI；隐藏时停止，切回立即刷新。
+  // （usePollingWhenActive 收编：失活停摆，切回/依赖变化立即补刷一次）
+  usePollingWhenActive('stream', refreshStreams, 5000)
 
   const addStream = async () => {
     const name = newStreamName.trim()

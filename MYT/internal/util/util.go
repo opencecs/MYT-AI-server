@@ -51,6 +51,7 @@ type MirrorItem struct {
 	Spid      FlexInt  `json:"spid"`
 }
 
+// MD5Hash 计算字符串 MD5。
 func MD5Hash(s string) string {
 	h := md5.Sum([]byte(s))
 	return hex.EncodeToString(h[:])
@@ -61,6 +62,7 @@ const (
 	LgCloudPort  = 7678
 )
 
+// NewHTTPClient 创建带超时的 HTTP 客户端。
 func NewHTTPClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second}
 }

@@ -1,3 +1,4 @@
+// Package slot 坑位（订阅）服务：设备坑位到期信息查询与缓存。
 package slot
 
 import (
@@ -55,16 +56,18 @@ type slotAPIResponse struct {
 }
 
 type Service struct {
-	mu            sync.RWMutex
-	configManager *config.Manager
-	apiURL        string
-	salt          string
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
-	running       bool
-	client        *http.Client
+	mu              sync.RWMutex
+	configManager   *config.Manager
+	onExpiryUpdated func(map[string][]config.SlotExpiry)
+	apiURL          string
+	salt            string
+	stopCh          chan struct{}
+	wg              sync.WaitGroup
+	running         bool
+	client          *http.Client
 }
 
+// NewService 创建坑位服务。
 func NewService() *Service {
 	return &Service{
 		configManager: nil,
@@ -76,10 +79,19 @@ func NewService() *Service {
 	}
 }
 
+// SetConfigManager 注入配置管理器（v4 模式判定用）。
 func (s *Service) SetConfigManager(cm *config.Manager) {
 	s.configManager = cm
 }
 
+// SetOnExpiryUpdated 注入坑位到期增量变更回调（落库后推送前端，替代前端 3s 空转轮询）。
+func (s *Service) SetOnExpiryUpdated(fn func(map[string][]config.SlotExpiry)) {
+	s.mu.Lock()
+	s.onExpiryUpdated = fn
+	s.mu.Unlock()
+}
+
+// QuerySlotInfo 批量查询坑位到期信息。
 func (s *Service) QuerySlotInfo(deviceIDs []string) []SlotQueryResult {
 	log.Printf("[slot] 开始查询坑位: %d 台设备", len(deviceIDs))
 	results := make([]SlotQueryResult, len(deviceIDs))
@@ -142,6 +154,12 @@ func (s *Service) QuerySlotInfo(deviceIDs []string) []SlotQueryResult {
 
 	if s.configManager != nil && len(allExpiry) > 0 {
 		s.configManager.MergeSlotExpiry(allExpiry)
+		s.mu.RLock()
+		cb := s.onExpiryUpdated
+		s.mu.RUnlock()
+		if cb != nil {
+			cb(allExpiry)
+		}
 	}
 
 	return results
@@ -222,7 +240,7 @@ func (s *Service) querySingle(deviceID string) ([]Slot, error) {
 	}
 
 	slots := apiDeviceToSlots(apiResp.Data[0])
-	log.Printf("[slot] 查询结果: device=%s slots=%d", deviceID[:12], len(slots))
+	util.Debugf("[slot] 查询结果: device=%s slots=%d", deviceID[:12], len(slots))
 	return slots, nil
 }
 
@@ -252,6 +270,7 @@ func apiDeviceToSlots(dev slotAPIDevice) []Slot {
 	return slots
 }
 
+// GetCachedSlots 返回设备坑位缓存。
 func (s *Service) GetCachedSlots(deviceID string) []Slot {
 	if s.configManager != nil {
 		expiryList := s.configManager.GetDeviceSlotExpiry(deviceID)
@@ -321,6 +340,7 @@ func (s *Service) StartAutoQuery(getAllDeviceIDs func() []string) {
 	}()
 }
 
+// StopAutoQuery 停止坑位自动查询。
 func (s *Service) StopAutoQuery() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

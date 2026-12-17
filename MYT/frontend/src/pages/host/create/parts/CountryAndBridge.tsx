@@ -1,16 +1,20 @@
+// 国家/地区选择 + 桥接 IP 输入。
+
 import { useState, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useCreateInstanceForm } from '../useCreateInstanceForm'
 import { inputCls, selectCls, labelCls } from '../lib/CreateInstanceConstants'
-import { useDropdownEnter } from '../../../../hooks/useModalAnimation'
-import Select from '../../../../components/Select'
+import { bridgeRangePlaceholderEx, bridgeRangeTitle } from '../lib/bridgeIp'
+import { useDropdownEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import Select from '../../../../components/ui/Select'
 
 const toggleCls = 'relative w-8 h-4 rounded-full transition-colors cursor-pointer'
 const toggleDotCls = 'absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform shadow-sm'
 
 type F = ReturnType<typeof useCreateInstanceForm>
 
+/** 模拟器表单的国家/地区选择 + 桥接 IP 输入（双栏 portal 面板）。 */
 export function CountryAndBridge({ form }: { form: F }) {
   const { t } = useTranslation()
   const [pos, setPos] = useState({ top: 0, left: 0, width: 0 })
@@ -78,7 +82,7 @@ export function CountryAndBridge({ form }: { form: F }) {
               <div className={toggleCls + (form.enableBridge ? ' bg-blue-500' : ' bg-gray-200') + ' shrink-0'} onClick={() => { form.setEnableBridge(!form.enableBridge); if (form.enableBridge) form.setError('') }}>
                 <div className={toggleDotCls + (form.enableBridge ? ' translate-x-4' : '')} />
               </div>
-              <input type="text" value={form.enableBridge ? form.macVlanIp : ''} onChange={e => form.setMacVlanIp(e.target.value)} title={form.macVlanGw ? `${t('host:create.gateway')} ${form.macVlanGw}` : undefined} placeholder={form.enableBridge && form.bridgeRange ? `${form.bridgeRange.start} ~ ${form.bridgeRange.end}` : t('host:create.bridgeDisabled')} disabled={!form.enableBridge} className={`flex-1 min-w-0 h-9 ${inputCls} ${!form.enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
+              <input type="text" value={form.enableBridge ? form.macVlanIp : ''} onChange={e => form.setMacVlanIp(e.target.value)} title={bridgeRangeTitle(form.bridgeRange, form.macVlanGw)} placeholder={bridgeRangePlaceholderEx(form.enableBridge, form.bridgeRange, t('host:create.bridgeDisabled'), t('host:create.bridgeRangeUnavailable'))} disabled={!form.enableBridge} className={`flex-1 min-w-0 h-9 ${inputCls} ${!form.enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
             </>
           ) : (
             <Select

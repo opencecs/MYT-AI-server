@@ -22,6 +22,7 @@ func (ui *WindowsUI) rebuildVideoPipeline() {
 	a.framesDecoded.Store(0)
 	a.firstFrameSent.Store(false)
 	a.firstFramePresented.Store(false)
+	a.overlay.OnPipelineRebuild()
 	a.texFallbackDone.Store(false)
 
 	// 2. 关闭旧渲染器，建新渲染器（自建新 device）
@@ -85,13 +86,9 @@ func (ui *WindowsUI) rebuildVideoPipeline() {
 // handleFirstFrame processes WM_APP_FIRST_FRAME.
 func (ui *WindowsUI) handleFirstFrame() {
 	procKillTimer.Call(uintptr(ui.hParent), TIMER_CONN_TIMEOUT)
-	// 定尺寸投屏（Controlled 且主程序传 -winw）：窗口尺寸由主程序网格定，不 fit 改尺寸。
-	// 只调 layoutChildren（sdlArea 填满客户区，winw 已含 sideW+navBar，比例无黑边）。
-	// 非 controlled（单台手动调）才 fit 到视频比例去黑边。
-	// tebox 恢复首帧 fit：按流比例设定一次初始窗口尺寸（消除默认窗口比例黑边）。
-	// fit 内部源校验未就绪会空跑（无害），且 teboxInitialFitDone 只在真正执行时
-	// 置位，未就绪由下一拍泵兜底补齐；初始 fit 后恒不再 fit（用户拖动不回弹）。
-	if !(ui.app.Controlled && *flagWinW > 0) {
+	// 批量网格定尺寸窗口（传了 -winw 且传了具体网格坐标 -winx）跳过 fit；
+	// 单台窗口（含 tebox 与单台定尺寸）执行一次性初始 fit（已匹配则 <2px 零动作，异形流微调一次消黑边）。
+	if !(ui.app.Controlled && ui.isBatchGridWindow()) {
 		ui.fitWindowToVideo()
 	}
 	// fit 后强制重算布局：fit 可能被防振荡/工作区 clamp 导致未改尺寸（无 WM_SIZE），
@@ -102,11 +99,7 @@ func (ui *WindowsUI) handleFirstFrame() {
 		// 首帧上屏由 onFrame→WM_APP_RENDER→Present 完成；overlay 在 WM_APP_RENDER
 		// 首次 Present 成功后立即隐藏（见 WM_APP_RENDER 处理），确保画面已上屏再隐藏。
 	} else if ren := ui.app.Renderer.Load(); ren != nil {
-		ren.RenderFrame()
-		// 软解路径：RenderFrame 后立即隐藏 overlay
-		if ui.hOverlay != 0 && ui.app.firstFramePresented.CompareAndSwap(false, true) {
-			procShowWindow.Call(uintptr(ui.hOverlay), 0)
-		}
+		ui.renderGDI(ren)
 	}
 }
 
@@ -117,14 +110,18 @@ func (ui *WindowsUI) handleDestroy() {
 	procKillTimer.Call(uintptr(ui.hParent), TIMER_INIT_LAYOUT)
 	if ui.hOverlay != 0 {
 		procKillTimer.Call(uintptr(ui.hOverlay), TIMER_OVERLAY_HIDE)
+		ui.ovlSurf.free()
 		procDestroyWindow.Call(uintptr(ui.hOverlay))
 	}
 	if ui.hToast != 0 {
 		procKillTimer.Call(uintptr(ui.hToast), TIMER_TOAST_HIDE)
+		ui.toastSurf.free()
 		procDestroyWindow.Call(uintptr(ui.hToast))
 	}
+	ui.applyAimLockCursor(false) // 确保退出时无条件释放 ClipCursor 与光标显示
 	if ui.hKMOverlay != 0 {
 		ui.removeKmWheelHook() // 编辑中退出:全局低级钩子必须随窗口销毁卸载
+		ui.freeKmOverlayBuf()
 		procDestroyWindow.Call(uintptr(ui.hKMOverlay))
 	}
 	for _, h := range ui.gdiObjects() {
@@ -136,6 +133,14 @@ func (ui *WindowsUI) handleDestroy() {
 		procSelectObject.Call(ui.navMemDC, ui.navOldBmp)
 		procDeleteObject.Call(ui.navMemBmp)
 		procDeleteDC.Call(ui.navMemDC)
+	}
+	if ui.nativeSide != nil {
+		ui.nativeSide.Destroy()
+		ui.nativeSide = nil
+	}
+	if ui.gdipHeld {
+		releaseGdip()
+		ui.gdipHeld = false
 	}
 	if ui.chromium != nil {
 		ui.chromium.Release()
@@ -169,7 +174,32 @@ func (ui *WindowsUI) syncStateToPanel() {
 	procPostMessageW.Call(uintptr(ui.hParent), WM_APP_SYNC_STATE, 0, 0)
 }
 
+func (ui *WindowsUI) postSideAsync(fn func()) {
+	if ui.hParent == 0 || fn == nil {
+		return
+	}
+	ui.mu.Lock()
+	ui.sideAsyncQ = append(ui.sideAsyncQ, fn)
+	ui.mu.Unlock()
+	procPostMessageW.Call(uintptr(ui.hParent), WM_APP_SIDE_ASYNC, 0, 0)
+}
+
+func (ui *WindowsUI) drainSideAsync() {
+	ui.mu.Lock()
+	q := ui.sideAsyncQ
+	ui.sideAsyncQ = nil
+	ui.mu.Unlock()
+	for _, fn := range q {
+		fn()
+	}
+}
+
 func (ui *WindowsUI) doSyncStateToPanel() {
+	if ui.nativeSide != nil {
+		ui.nativeSide.SyncState(ui.app.snapshotState())
+		ui.camPollOnce.Do(func() { ui.pollCameraPushState() })
+		return
+	}
 	if ui.chromium == nil {
 		return
 	}
@@ -180,55 +210,76 @@ func (ui *WindowsUI) doSyncStateToPanel() {
 }
 
 func (ui *WindowsUI) doIPLocUpdate() {
-	if ui.chromium == nil {
-		return
-	}
 	ui.mu.Lock()
 	js := ui.pendingJS
 	ui.pendingJS = ""
+	hasRes, ok, errMsg := ui.ipLocResPending, ui.ipLocResOK, ui.ipLocResErr
+	ui.ipLocResPending = false
 	ui.mu.Unlock()
-	if js != "" {
+	if ui.nativeSide != nil {
+		if hasRes {
+			ui.nativeSide.SetIPLocResult(ok, errMsg)
+		}
+		return
+	}
+	if ui.chromium != nil && js != "" {
 		ui.chromium.Eval(js)
 	}
 }
 
 func (ui *WindowsUI) doSMSResultUpdate() {
-	if ui.chromium == nil {
-		return
-	}
 	ui.mu.Lock()
 	js := ui.smsResultJS
 	ui.smsResultJS = ""
+	hasRes, ok, errMsg := ui.smsResPending, ui.smsResOK, ui.smsResErr
+	ui.smsResPending = false
 	ui.mu.Unlock()
-	if js != "" {
+	if ui.nativeSide != nil {
+		if hasRes {
+			ui.nativeSide.SetSMSResult(ok, errMsg)
+		}
+		return
+	}
+	if ui.chromium != nil && js != "" {
 		ui.chromium.Eval(js)
 	}
 }
 
 // doUploadResultUpdate 上传状态/进度同步到侧边栏（upload-status + 进度条）。
-// 高频进度下 uploadJS 每次被覆盖，多余消息取到空串自然合并。
+// 高频进度下 uploadJS/uploadRes 每次被覆盖，多余消息取到空串自然合并。
 func (ui *WindowsUI) doUploadResultUpdate() {
-	if ui.chromium == nil {
-		return
-	}
 	ui.mu.Lock()
 	js := ui.uploadJS
 	ui.uploadJS = ""
+	hasRes := ui.uploadResPend
+	txt, det, pct, done, err := ui.uploadResText, ui.uploadResDetail, ui.uploadResPct, ui.uploadResDone, ui.uploadResErr
+	ui.uploadResPend = false
 	ui.mu.Unlock()
-	if js != "" {
+	if ui.nativeSide != nil {
+		if hasRes {
+			ui.nativeSide.SetUploadState(txt, det, pct, done, err)
+		}
+		return
+	}
+	if ui.chromium != nil && js != "" {
 		ui.chromium.Eval(js)
 	}
 }
 
 func (ui *WindowsUI) doContactResultUpdate() {
-	if ui.chromium == nil {
-		return
-	}
 	ui.mu.Lock()
 	js := ui.contactResultJS
 	ui.contactResultJS = ""
+	hasRes, ok, errMsg := ui.contactResPend, ui.contactResOK, ui.contactResErr
+	ui.contactResPend = false
 	ui.mu.Unlock()
-	if js != "" {
+	if ui.nativeSide != nil {
+		if hasRes {
+			ui.nativeSide.SetContactResult(ok, errMsg)
+		}
+		return
+	}
+	if ui.chromium != nil && js != "" {
 		ui.chromium.Eval(js)
 	}
 }

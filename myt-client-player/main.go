@@ -38,7 +38,7 @@ var (
 	flagNoAudio     = flag.Bool("noaudio", false, "disable audio playback")
 	flagStall       = flag.Int("stall", 15, "stall timeout in seconds (0=disabled)")
 	flagPlayarg     = flag.String("playarg", "imagelevel#1#platform#1", "extra SETUP arguments (default imagelevel#1#platform#1)")
-	flagHeartbeat   = flag.Int("heartbeat", 5, "heartbeat interval in seconds (injected into playarg)")
+	flagHeartbeat   = flag.Int("heartbeat", 0, "heartbeat interval in seconds injected into playarg (0=disabled, use standard RTSP GET_PARAMETER keepalive)")
 	flagApiPort     = flag.Int("apiport", 0, "MYTOS API port for SMS etc. (0=disabled)")
 	flagMaxRetry    = flag.Int("maxretry", 0, "max reconnect attempts (0=infinite)")
 	flagControlled  = flag.Bool("controlled", false, "this window is a controlled slave (no move/resize)")
@@ -85,6 +85,15 @@ var (
 	// 摄像头推流（由主程序传入 ffmpeg.exe 路径和设备 camera TCP 端口）
 	flagCamFFmpeg  = flag.String("cam-ffmpeg", "", "path to ffmpeg.exe for camera push (empty=disabled)")
 	flagCamTcpPort = flag.Int("cam-tcp-port", 0, "device camera TCP port for push (0=disabled)")
+	// fkcam WHIP ingest 端口（旧口径：容器可达端口）。0=不启用 WHIP（恒走 TLV）。
+	// 优先级：显式新 flag（-cam-whip-signal）> 旧 port（兼容换算见 whipAddrs）。
+	flagCamWhipPort = flag.Int("cam-whip-port", 0, "fkcam WHIP ingest port (legacy, container-reachable; 0=disabled, TLV only)")
+	// WHIP 信令/媒体分离寻址（bridge 容器场景）：信令=fkcam 9086 HTTP 控制口的
+	// PC 可达地址（宿主 nc 转发口如 127.0.0.1:19086），媒体=容器 10007 的宿主 UDP
+	// 映射口（如 192.0.2.202:30006，answer 候选 munge 目标）。任一非空即启用 WHIP；
+	// -media 空=不 munge（macvlan 直连口径）。未启用时侧边栏 WHIP 选项置灰。
+	flagCamWhipSignal = flag.String("cam-whip-signal", "", "WHIP signal target host:port (fkcam 9086 HTTP control, PC-reachable; empty=disabled unless -cam-whip-port)")
+	flagCamWhipMedia  = flag.String("cam-whip-media", "", "WHIP media target host:port (host-mapped UDP 10007, e.g. 192.0.2.202:30006; empty=no answer munge)")
 
 	// 容器安装上下文（侧边栏上传 APK 安装走 SDK /android/exec，与 MYT 客户端同路径）
 	flagContainer = flag.String("container", "", "target android container name for APK install (empty=install disabled)")
@@ -104,6 +113,15 @@ var (
 	// 独立音频 TCP 端口（上游 0360f5e 拆分后的新部署形态）：0=不连（旧部署，
 	// 音频走 cast 流内 codec=16）；新部署传 9914（tebox-1=9904，每实例 +10）。
 	flagAudioPort = flag.Int("audio-port", 0, "tebox audio TCP port (0=legacy in-stream audio)")
+
+	// 低抖动可选参数（默认 false，不影响既有 RTSP/Android/tebox 业务路径）：
+	//   -no-frame-probe: 关闭 D3D11 纹理路径同步 UV/Luma GPU Map(READ) 探针，
+	//                    避免高帧率干净流每 15 帧触发 GPU-CPU 管线冲刷或暗场误拦。
+	//   -vsync:          启用 DXGI Present(1,0) 垂直同步（等价 MYT_VSYNC=1），平滑帧节拍。
+	flagNoFrameProbe = flag.Bool("no-frame-probe", false, "disable synchronous GPU UV/luma frame probes (opt-in, default false)")
+	flagVSync        = flag.Bool("vsync", false, "enable DXGI VSync frame pacing (opt-in, default false)")
+
+	disableFrameProbeAtBuild bool
 )
 
 func buildRTSPURL() string {
@@ -153,6 +171,13 @@ func main() {
 	}()
 
 	flag.Parse()
+
+	if *flagVSync {
+		_ = os.Setenv("MYT_VSYNC", "1")
+	}
+	if *flagNoFrameProbe {
+		disableFrameProbeAtBuild = true
+	}
 
 	// 启动延迟：批量投屏时错开 D3D11VA 初始化峰值（主程序按索引递增 InitDelay）
 	if *flagInitDelay > 0 {
@@ -213,11 +238,18 @@ func main() {
 	app.SdkPassword = *flagSdkPwd
 	app.V2Mode = *flagV2Mode
 
-	// 摄像头推流：主程序传入 WindowsPusher.exe 路径和 camera TCP 端口时启用
-	if *flagCamFFmpeg != "" && *flagCamTcpPort > 0 {
-		app.CamPusher = NewCameraPusher(*flagCamFFmpeg, *flagIP, *flagCamTcpPort, *flagVPort)
+	// 侧边栏上传目标目录：启动读回持久化值（app_upload_target.go）
+	if td := loadUploadTargetDir(); td != "" {
+		app.UploadTargetDir.Store(&td)
+		logf("[upload] target dir restored: %s\n", td)
+	}
+
+	// 摄像头推流：主程序传入 ffmpeg.exe 路径且至少具备 TCP 或 WHIP 信令目标时启用
+	if *flagCamFFmpeg != "" && (*flagCamTcpPort > 0 || *flagCamWhipPort > 0 || *flagCamWhipSignal != "") {
+		app.CamPusher = NewCameraPusher(*flagCamFFmpeg, *flagIP, *flagCamTcpPort, *flagVPort, *flagCamWhipPort, *flagCamWhipSignal, *flagCamWhipMedia)
 		app.CamPusher.SetApp(app) // 伪源（投屏画面/桌面）抓帧需要宿主引用
-		logf("[cam] camera push enabled: ffmpeg=%s port=%d", *flagCamFFmpeg, *flagCamTcpPort)
+		logf("[cam] camera push enabled: ffmpeg=%s tcpPort=%d whipPort=%d whipSignal=%s whipMedia=%s",
+			*flagCamFFmpeg, *flagCamTcpPort, *flagCamWhipPort, *flagCamWhipSignal, *flagCamWhipMedia)
 	}
 	app.Controlled = *flagControlled
 	app.PrimaryAddr = *flagPrimary

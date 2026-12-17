@@ -1,3 +1,5 @@
+// Package iscsitarget iSCSI Target 管理：API/LUN/Protocol/SCSI/Target 配置
+// 与 iSNS 注册，无盘站功能的后端实现（Windows WMI + wasmclient）。
 package iscsitarget
 
 import (
@@ -8,12 +10,15 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 type APIServer struct {
 	Manager *Manager
 	Target  *Target
+	mu      sync.Mutex
 	server  *http.Server
+	stopped bool
 }
 
 type DiskCreateReq struct {
@@ -44,12 +49,14 @@ type DiskInfo struct {
 	StoragePath string `json:"storagePath"`
 }
 
+// NewAPIServer 创建 iSCSI 配置 API 服务。
 func NewAPIServer(mgr *Manager, target *Target) *APIServer {
 	return &APIServer{Manager: mgr, Target: target}
 }
 
 const maxBodySize = 1 << 20 // 1MB
 
+// Start 启动 API 服务。
 func (s *APIServer) Start(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/disk/create", s.handleCreate)
@@ -57,14 +64,26 @@ func (s *APIServer) Start(addr string) error {
 	mux.HandleFunc("/api/v1/disk/list", s.handleList)
 	mux.HandleFunc("/api/v1/disk/session", s.handleSession)
 
-	s.server = &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: mux}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return http.ErrServerClosed
+	}
+	s.server = srv
+	s.mu.Unlock()
 	log.Printf("[iSCSI Target] Management API listening on %s", addr)
-	return s.server.ListenAndServe()
+	return srv.ListenAndServe()
 }
 
+// Stop 停止 API 服务。
 func (s *APIServer) Stop() {
-	if s.server != nil {
-		s.server.Close()
+	s.mu.Lock()
+	s.stopped = true
+	srv := s.server
+	s.mu.Unlock()
+	if srv != nil {
+		srv.Close()
 	}
 }
 
@@ -138,19 +157,42 @@ func (s *APIServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	iqn := diskIQN(req.Name)
 
-	// force=true：先关闭该 IQN 的活跃 session
-	if req.Force && s.Target != nil {
-		s.Target.CloseSessionsByIQN(iqn)
+	if !req.Force && s.Target != nil {
+		for _, active := range s.Target.GetActiveIQNs() {
+			if active == iqn {
+				writeJSON(w, DiskResponse{Success: false, Message: "磁盘正在被使用，请先卸载或使用强制删除"})
+				return
+			}
+		}
+	}
+
+	var removedEntry *TargetEntry
+	if s.Target != nil {
+		// 先移除 Target entry 防止删文件窗口期 open-iscsi 自动重连，再关闭活跃 session
+		for _, e := range s.Target.GetEntries() {
+			if e.IQN == iqn {
+				removedEntry = e
+				break
+			}
+		}
+		s.Target.RemoveEntry(iqn)
+		if req.Force {
+			s.Target.CloseSessionsByIQN(iqn)
+		}
 	}
 
 	if err := s.Manager.Delete(req.Name); err != nil {
+		if removedEntry != nil && s.Target != nil {
+			// Manager.Delete 失败且已回滚恢复 LUN，补回 Target entry
+			for _, l := range s.Manager.List() {
+				if l.Name == req.Name {
+					s.Target.AddEntry(removedEntry)
+					break
+				}
+			}
+		}
 		writeJSON(w, DiskResponse{Success: false, Message: fmt.Sprintf("delete failed: %v", err)})
 		return
-	}
-
-	// 从 Target 移除对应 IQN entry
-	if s.Target != nil {
-		s.Target.RemoveEntry(iqn)
 	}
 
 	log.Printf("[iSCSI Target] disk deleted: name=%s force=%v", req.Name, req.Force)

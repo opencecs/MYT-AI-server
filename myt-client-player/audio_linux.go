@@ -105,7 +105,11 @@ func (a *AudioDecoder) DecodeAndPlay(data []byte) {
 		return
 	}
 
-	a.buffer.Write(a.outBuf[:pcmSize])
+	frameBytes := a.channels * 2
+	if frameBytes <= 0 {
+		frameBytes = 4
+	}
+	a.buffer.WriteLowLatency(a.outBuf[:pcmSize], audioLowLatencyCap(a.sampleRate, a.channels), frameBytes)
 
 	if !a.started {
 		a.started = true
@@ -114,6 +118,15 @@ func (a *AudioDecoder) DecodeAndPlay(data []byte) {
 			a.player.Play()
 			a.playWg.Done()
 		}()
+	}
+}
+
+func (a *AudioDecoder) Clear() {
+	a.mu.Lock()
+	buf := a.buffer
+	a.mu.Unlock()
+	if buf != nil {
+		buf.Clear()
 	}
 }
 

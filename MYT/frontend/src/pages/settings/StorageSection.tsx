@@ -1,18 +1,20 @@
 import { useState, useEffect } from 'react'
 import { Dialogs } from '@wailsio/runtime'
 import * as AppService from '../../../bindings/github.com/moyunteng/myt/appservice'
-import * as ImageService from '../../../bindings/github.com/moyunteng/myt/imageservicewrapper'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import { showToast } from '../../components/Toast'
+import * as ImageService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/imageservicewrapper'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { showToast } from '../../components/ui/Toast'
+import { useConfirm } from '../../hooks/ui/useConfirm'
 import { useTranslation } from 'react-i18next'
-
+/** 存储设置分区：缓存清理与占用统计。 */
 function StorageSection() {
   const { t } = useTranslation()
   const [imagePath, setImagePath] = useState('')
   const [dataPath, setDataPath] = useState('')
   const [changing, setChanging] = useState<'image' | 'data' | null>(null)
   const [clearing, setClearing] = useState(false)
-  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void | Promise<void> } | null>(null)
+  // 清缓存二次确认（useConfirm 收编）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   useEffect(() => {
     ImageService.GetImageStoragePath().then((p: string) => setImagePath(p || t('settings:default'))).catch(() => setImagePath(t('settings:default')))
@@ -51,21 +53,16 @@ function StorageSection() {
 
   const clearCache = () => {
     if (clearing) return
-    setConfirmAction({
-      title: t('settings:clearCache'),
-      message: t('settings:clearCacheConfirmMsg'),
-      onConfirm: async () => {
-        setConfirmAction(null)
-        setClearing(true)
-        try {
-          await AppService.ClearAllCache()
-          showToast(t('settings:clearCacheSuccess'))
-        } catch (err) {
-          console.error('Failed to clear cache:', err)
-          showToast(t('settings:clearCacheFailed'), 'error')
-        } finally {
-          setClearing(false)
-        }
+    ask(t('settings:clearCache'), t('settings:clearCacheConfirmMsg'), async () => {
+      setClearing(true)
+      try {
+        await AppService.ClearAllCache()
+        showToast(t('settings:clearCacheSuccess'))
+      } catch (err) {
+        console.error('Failed to clear cache:', err)
+        showToast(t('settings:clearCacheFailed'), 'error')
+      } finally {
+        setClearing(false)
       }
     })
   }
@@ -108,8 +105,8 @@ function StorageSection() {
           </div>
         </div>
       {confirmAction && (
-        <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('button.confirm')}
-          onConfirm={confirmAction.onConfirm} onCancel={() => setConfirmAction(null)} />
+        <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={confirmAction.confirmLabel}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }} onCancel={() => setConfirmAction(null)} />
       )}
     </div>
   )

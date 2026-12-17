@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -26,8 +27,12 @@ type RTSPClient struct {
 	doneCh    chan struct{} // closed when the current client is fully torn down
 
 	// Playarg sent as body of RTSP SETUP request
-	// (e.g. "imagelevel#2#platform#1")
+	// (e.g. "imagelevel#1#platform#1")
 	Playarg string
+
+	// SkipAudio 为 true 时跳过 audio subsession 的 SETUP，从服务端源头省掉整条音频流
+	// （用于 -noaudio / 批量静音窗口，减少设备端编码发包与客户端 TCP 缓冲占用）。
+	SkipAudio bool
 
 	// Callbacks
 	OnH264Frame func(nalus [][]byte, pts time.Duration)
@@ -115,13 +120,34 @@ func (r *RTSPClient) Connect(rawURL, user, pass string, overTCP bool) error {
 		AnyPortEnable: true,
 		ReadTimeout:   3600 * time.Second,
 		WriteTimeout:  30 * time.Second,
-		// 丢包感知帧门控丢包源：RTP 序号缺口 → 参考链可能断裂 → 冻结渲染等 IDR
-		// 重同步（frame_gate.go）。默认实现只打 std log，这里接入门控状态机。
+		// 显式放大 TCP 接收缓冲（1MB）+ TCP_NODELAY + KeepAlive：
+		// 采集端 live555 在 TCP 写满时会直接丢包/部分写导致 interleaved 帧边界错位断连，
+		// 并触发 _rate_notify 狂打 IDR；放大 SO_RCVBUF 可吸收突发 IDR 与短时调度抖动。
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := &net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 15 * time.Second,
+			}
+			conn, err := d.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(1 << 20)
+				_ = tc.SetNoDelay(true)
+				_ = tc.SetKeepAlive(true)
+			}
+			return conn, nil
+		},
+		// 全局 RTP 丢包回调含音频/lgcmd 轨，不再直接触发视频门控（避免音频丢包误冻结视频）；
+		// 视频轨丢包改由 setupH264 的 OnPacketRTP 精准追踪 SequenceNumber 触发（rtp_seq.go）。
 		OnPacketsLost: func(lost uint64) {
-			gateOnPacketsLost(lost)
+			logf("[rtsp] client packets lost (all tracks): %d\n", lost)
 		},
 		OnRequest: func(req *base.Request) {
-			if playargBytes != nil && req.Method == base.Setup && len(req.Body) == 0 {
+			// 服务端只在首次无 Session 的 SETUP 解析 playarg（RTSPServer.cpp:1055），
+			// 后续 audio/lgcmd track 的 SETUP 无需重复携带。
+			if playargBytes != nil && req.Method == base.Setup && len(req.Body) == 0 && len(req.Header["Session"]) == 0 {
 				req.Body = playargBytes
 			}
 		},
@@ -261,7 +287,7 @@ func (r *RTSPClient) Connect(rawURL, user, pass string, overTCP bool) error {
 		}
 	}
 
-	if aacMedia != nil && aacFormat != nil {
+	if !r.SkipAudio && aacMedia != nil && aacFormat != nil {
 		logf("[rtsp] setting up AAC media...\n")
 		if err := r.setupAAC(c, desc, aacMedia, aacFormat); err != nil {
 			logf("[rtsp] aac setup failed: %v\n", err)
@@ -274,6 +300,8 @@ func (r *RTSPClient) Connect(rawURL, user, pass string, overTCP bool) error {
 			}
 			logf("[rtsp] AAC setup ok\n")
 		}
+	} else if r.SkipAudio && aacMedia != nil {
+		logf("[rtsp] skipping AAC setup (-noaudio)\n")
 	}
 
 	if lgcmdMedia != nil && lgcmdFormat != nil {

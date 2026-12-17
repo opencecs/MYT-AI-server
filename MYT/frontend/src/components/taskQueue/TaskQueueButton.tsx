@@ -4,11 +4,11 @@ import { useTranslation } from 'react-i18next'
 import { useTaskQueue } from '../../hooks/taskQueue/useTaskQueue'
 import TaskQueuePanel from './TaskQueuePanel'
 import { ClockGlyph } from './TaskQueueGlyphs'
-import { useDropdownEnter, animateDropdownOut } from '../../hooks/useModalAnimation'
+import { useDropdownEnter, animateDropdownOut } from '../../hooks/ui/anim/useModalAnimation'
 
 export default function TaskQueueButton() {
   const { t } = useTranslation()
-  const { activeCount, failedCount } = useTaskQueue()
+  const { activeCount, failedCount, isPanelOpen, closePanel: closeCtxPanel } = useTaskQueue()
   const [open, setOpen] = useState(false)
   const closingRef = useRef(false) // 退场动画播放中：忽略重复关闭/切换
   const panelRef = useRef<HTMLDivElement>(null)
@@ -16,11 +16,22 @@ export default function TaskQueueButton() {
   const containerRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState({ top: 0, right: 0 })
 
+  // 响应业务模块 openPanel() 调用
+  useEffect(() => {
+    if (isPanelOpen && !open && !closingRef.current) {
+      setOpen(true)
+    }
+  }, [isPanelOpen, open])
+
   const closePanel = useCallback(() => {
     if (closingRef.current) return
     closingRef.current = true
-    animateDropdownOut(panelRef.current, () => { closingRef.current = false; setOpen(false) })
-  }, [])
+    closeCtxPanel()
+    animateDropdownOut(panelRef.current, () => {
+      closingRef.current = false
+      setOpen(false)
+    })
+  }, [closeCtxPanel])
 
   // 计算面板定位（贴按钮右下，fixed 到 body，避免被顶部栏层叠上下文裁剪）
   useLayoutEffect(() => {
@@ -34,13 +45,12 @@ export default function TaskQueueButton() {
     return () => window.removeEventListener('resize', update)
   }, [open])
 
-  // 点击外部关闭（弹窗层内的交互除外：点任务详情/确认弹窗的任何位置都不打扰面板）
+  // 点击面板与触发按钮外部任意位置（含任务详情等弹窗区域）即关闭任务队列浮层
   useEffect(() => {
     if (!open) return
     const handler = (e: MouseEvent) => {
       const target = e.target as Node
       if (containerRef.current?.contains(target) || panelRef.current?.contains(target)) return
-      if ((target as Element).closest?.('.modal-overlay, [role="dialog"]')) return
       closePanel()
     }
     document.addEventListener('mousedown', handler)
@@ -74,10 +84,10 @@ export default function TaskQueueButton() {
       </button>
 
       {open && createPortal(
-        // 层级约定：面板压在一切弹窗（z-50 起）之下、普通内容之上——
-        // 打开弹窗时任务队列让位（用户决策 2026-09）；勿改回 9999。
-        <div ref={panelRef} style={{ position: 'fixed', top: pos.top, right: pos.right, zIndex: 45 }}>
-          <TaskQueuePanel />
+        // 层级约定：面板属全局反馈 UI，抬到顶层梯队（与 Select 下拉同档 9999），
+        // 高于一切弹窗/右键菜单，保证不被遮（用户决策 2026-12，推翻 2026-09 的让位策略）。
+        <div ref={panelRef} style={{ position: 'fixed', top: pos.top, right: pos.right, zIndex: 9999 }}>
+          <TaskQueuePanel onClose={closePanel} />
         </div>,
         document.body
       )}

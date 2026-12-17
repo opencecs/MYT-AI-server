@@ -2,8 +2,8 @@
 // 新建分发与「修改流」共用（initial.record 预填），确认走完整 modifydev 链。
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../../components/Toast'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { showToast } from '../../../components/ui/Toast'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 import { androidDisplayName } from '../androidName'
 import type { DeviceState } from '../../../types/index'
 import type { useStreamManager } from '../useStreamManager'
@@ -21,6 +21,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 流分发弹窗：选择源与目标协议/端口发起分发。 */
 export default function DistributeDialog({ mgr, devices, initial, onClose }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()

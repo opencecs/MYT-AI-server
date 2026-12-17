@@ -1,24 +1,26 @@
 // 添加摄像头推流弹窗：设备 + 云机 + 设备端口（10006 映射自动探测）+ 摄像头（可刷新）+ 分辨率/帧率/码率。
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 import { androidDisplayName } from '../androidName'
 import type { DeviceState } from '../../../types/index'
+import type { DeployMode } from '../../../hooks/ui/useDeployMode'
 import type { useStreamManager } from '../useStreamManager'
 import type { CameraStream } from '../streamTypes'
 import { getControlHost, resolveCameraPort } from '../distribution/distributionActions'
-import { getDeviceId } from '../../../utils/deviceId'
+import { getDeviceId } from '../../../utils/device/deviceId'
 
 type Mgr = ReturnType<typeof useStreamManager>
 
 interface Props {
   mgr: Mgr
   devices: DeviceState[]
-  mode: 'local' | 'public'
+  mode: DeployMode
   onAdd: (stream: CameraStream) => void
   onClose: () => void
 }
 
+/** 添加摄像头弹窗：RTSP 地址/凭据表单（提交走流媒体管理器）。 */
 export default function CameraAddDialog({ mgr, devices, mode, onAdd, onClose }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()

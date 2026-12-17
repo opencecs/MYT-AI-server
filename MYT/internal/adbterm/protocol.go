@@ -40,6 +40,10 @@ const (
 	maxPayload = 256 * 1024
 	// headerLen ADB 包头长度
 	headerLen = 24
+	// defaultMaxPeerPayload 设备端未宣告 max_payload 时的保守默认
+	defaultMaxPeerPayload = 4096
+	// shellHeaderLen shell_v2 消息头长度（1 字节类型 + 4 字节长度）
+	shellHeaderLen = 5
 )
 
 // packet ADB 协议包
@@ -74,22 +78,18 @@ func readPacket(r io.Reader) (*packet, error) {
 	return p, nil
 }
 
-// writePacket 写入一个完整包
+// writePacket 写入一个完整包：头+载荷拼进同一缓冲一次 Write，
+// 消除两次 conn.Write 之间被并发写交错的窗口
 func writePacket(w io.Writer, cmd, arg0, arg1 uint32, data []byte) error {
-	head := make([]byte, headerLen)
-	binary.LittleEndian.PutUint32(head[0:], cmd)
-	binary.LittleEndian.PutUint32(head[4:], arg0)
-	binary.LittleEndian.PutUint32(head[8:], arg1)
-	binary.LittleEndian.PutUint32(head[12:], uint32(len(data)))
-	binary.LittleEndian.PutUint32(head[16:], crc32.ChecksumIEEE(data))
-	binary.LittleEndian.PutUint32(head[20:], cmd^0xffffffff)
-	if _, err := w.Write(head); err != nil {
-		return err
-	}
-	if len(data) == 0 {
-		return nil
-	}
-	_, err := w.Write(data)
+	buf := make([]byte, headerLen, headerLen+len(data))
+	binary.LittleEndian.PutUint32(buf[0:], cmd)
+	binary.LittleEndian.PutUint32(buf[4:], arg0)
+	binary.LittleEndian.PutUint32(buf[8:], arg1)
+	binary.LittleEndian.PutUint32(buf[12:], uint32(len(data)))
+	binary.LittleEndian.PutUint32(buf[16:], crc32.ChecksumIEEE(data))
+	binary.LittleEndian.PutUint32(buf[20:], cmd^0xffffffff)
+	buf = append(buf, data...)
+	_, err := w.Write(buf)
 	return err
 }
 
@@ -114,12 +114,11 @@ func parseShellMessage(data []byte) (byte, []byte, bool) {
 	return data[0], data[5 : 5+size], true
 }
 
-// windowSize 窗口大小消息数据（rows/cols/xpix/ypix 各 2 字节小端）
+// windowSize 窗口大小消息数据。adbd 对 kIdWindowSizeChange 用 ASCII 解析
+// （shell_service.cpp：sscanf("%dx%d,%dx%d")），必须编码为 "rowsxcols,xpix,ypix"；
+// 二进制编码会被静默忽略，TIOCSWINSZ 不执行。
 func windowSize(rows, cols int) []byte {
-	out := make([]byte, 8)
-	binary.LittleEndian.PutUint16(out[0:], uint16(rows))
-	binary.LittleEndian.PutUint16(out[2:], uint16(cols))
-	return out
+	return []byte(fmt.Sprintf("%dx%d,%dx%d", rows, cols, 0, 0))
 }
 
 // cnxnPayload 构造 CNXN 载荷（版本 + 最大包长 + 身份串 + 特性串）

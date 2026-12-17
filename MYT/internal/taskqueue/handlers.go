@@ -83,12 +83,12 @@ func init() {
 	registerSingle("iscsiMount", func(ctx context.Context, e *Executor, t *Task) {
 		runIscsiSingle(ctx, e, t, func(sdk SdkApiProvider, target map[string]any) (bool, string, error) {
 			return sdk.MountIscsi(str(target, "deviceIp"), str(target, "portal"), str(target, "iqn"), target["autoInit"] == true, str(target, "localIP"))
-		}, []string{"登录", "分区格式化", "挂载", "迁移容器"}, mountStageProbe)
+		}, []string{"登录", "分区格式化", "挂载", "切换 Docker 存储"}, mountStageProbe)
 	})
 	registerSingle("iscsiUmount", func(ctx context.Context, e *Executor, t *Task) {
 		runIscsiSingle(ctx, e, t, func(sdk SdkApiProvider, target map[string]any) (bool, string, error) {
 			return sdk.UmountIscsi(str(target, "deviceIp"), str(target, "portal"), str(target, "iqn"), target["force"] == true)
-		}, []string{"迁移容器", "数据回传", "卸载文件系统", "登出"}, umountStageProbe)
+		}, []string{"切换 Docker 存储", "卸载文件系统", "登出"}, umountStageProbe)
 	})
 }
 
@@ -98,32 +98,49 @@ type iscsiStageProbe func(sdk SdkApiProvider, deviceIP string) (stageIdx int, pr
 
 // mountStageProbe 挂载进度推断：根据 session/挂载状态返回阶段索引和进度
 func mountStageProbe(sdk SdkApiProvider, deviceIP string) (int, int) {
-	hasSession, isMounted := sdk.IscsiDeviceState(deviceIP)
+	hasSession, isMounted, ok := sdk.IscsiDeviceState(deviceIP)
+	if !ok {
+		return -1, 0 // 探测失败（如短暂超时），跳过本轮不误推阶段
+	}
 	if isMounted {
-		return 3, 85 // 已挂载 → docker 切换/迁移中
+		return 3, 85 // 已挂载 → 切换 Docker 存储并重启中
 	}
 	if hasSession {
-		return 1, 40 // session 已建立 → 分区格式化/等设备
+		return 1, 40 // session 已建立 → 分区格式化/等待挂载
 	}
 	return 0, 15 // 登录中
 }
 
 // umountStageProbe 卸载进度推断
 func umountStageProbe(sdk SdkApiProvider, deviceIP string) (int, int) {
-	hasSession, isMounted := sdk.IscsiDeviceState(deviceIP)
+	hasSession, isMounted, ok := sdk.IscsiDeviceState(deviceIP)
+	if !ok {
+		return -1, 0 // 探测失败（如设备正重启 docker），跳过本轮避免直接跳 95%
+	}
 	if isMounted {
-		return 0, 20 // 迁移容器/数据回传中
+		return 0, 25 // 仍在挂载 → 切回本地 Docker 存储/准备卸载
 	}
 	if hasSession {
-		return 2, 70 // 文件系统已卸载 → 登出中
+		return 2, 75 // 文件系统已卸载 → 登出中
 	}
-	return 3, 90 // 登出完成
+	return 2, 95 // 登出完成，收尾中
 }
 
 // runIscsiSingle iSCSI 挂载/卸载通用 single handler
 // fn 包装实际的挂载/卸载调用；stages 为阶段名称列表（用于进度展示）
 // probe 在 fn 阻塞期间定期探测设备状态，推进 stage 和 currentProgress，避免 UI 卡在首个阶段
 func runIscsiSingle(ctx context.Context, e *Executor, t *Task, fn func(sdk SdkApiProvider, target map[string]any) (bool, string, error), stages []string, probe iscsiStageProbe) {
+	// 模式闸门：iSCSI 是 local 专属功能，非 local 执行必然把 local 设备 IP 当
+	// deviceID 打公网网关——任务直接失败并给出明确原因（不静默跳过）。
+	if e.queue.cm != nil && e.queue.cm.GetDeployMode() != "local" {
+		msg := fmt.Sprintf("iSCSI 功能仅在本地模式可用（当前为 %s 模式）", e.queue.cm.GetDeployMode())
+		t.mu.Lock()
+		t.Error = msg
+		t.mu.Unlock()
+		t.setStatus(StatusFailed)
+		e.emitProgress(t)
+		return
+	}
 	t.setStatus(StatusRunning)
 	e.emitProgress(t)
 	if len(t.Targets) == 0 {
@@ -155,6 +172,7 @@ func runIscsiSingle(ctx context.Context, e *Executor, t *Task, fn func(sdk SdkAp
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 		lastStage := -1
+		lastProgress := -1
 		for {
 			select {
 			case <-probeStop:
@@ -166,8 +184,9 @@ func runIscsiSingle(ctx context.Context, e *Executor, t *Task, fn func(sdk SdkAp
 					return
 				}
 				stageIdx, progress := probe(e.sdk, deviceIp)
-				if stageIdx > lastStage {
+				if stageIdx >= 0 && (stageIdx > lastStage || (stageIdx == lastStage && progress > lastProgress)) {
 					lastStage = stageIdx
+					lastProgress = progress
 					stageName := stages[0]
 					if stageIdx < len(stages) {
 						stageName = stages[stageIdx]
@@ -181,14 +200,38 @@ func runIscsiSingle(ctx context.Context, e *Executor, t *Task, fn func(sdk SdkAp
 		}
 	}()
 
-	// 执行挂载/卸载（整块操作，无法分阶段取消）
-	success, msg, err := fn(e.sdk, target)
+	// 执行挂载/卸载（异步包装以响应 ctx.Done()，避免用户取消时长时间卡住任务与并发槽）
+	type iscsiRes struct {
+		success bool
+		msg     string
+		err     error
+	}
+	opDone := make(chan iscsiRes, 1)
+	go func() {
+		s, m, er := fn(e.sdk, target)
+		opDone <- iscsiRes{success: s, msg: m, err: er}
+	}()
+
+	var success bool
+	var msg string
+	var err error
+	select {
+	case res := <-opDone:
+		success, msg, err = res.success, res.msg, res.err
+	case <-ctx.Done():
+		close(probeStop)
+		<-probeDone
+		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: 0, Stage: "canceled", Error: "已取消"})
+		t.setStatus(StatusCanceled)
+		e.emitProgress(t)
+		return
+	}
 	close(probeStop)
 	<-probeDone
 
 	if ctx.Err() != nil {
 		// 任务被取消
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Stage: "canceled"})
+		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: 0, Stage: "canceled", Error: "已取消"})
 		t.setStatus(StatusCanceled)
 		e.emitProgress(t)
 		return
@@ -196,16 +239,16 @@ func runIscsiSingle(ctx context.Context, e *Executor, t *Task, fn func(sdk SdkAp
 
 	if err != nil {
 		t.addFailed(deviceIp, "", nil, err)
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed", Error: err.Error()})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed", Error: err.Error()})
 	} else if !success {
 		t.addFailed(deviceIp, "", nil, fmt.Errorf("%s", msg))
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed", Error: msg})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed", Error: msg})
 	} else {
 		t.addCompleted()
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Stage: "done"})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Stage: "done"})
 	}
 	t.setProgress(100)
-	e.emitProgress(t)
+	// 不在此提前推送「status=running 且 progress=100」——返回 Executor.Run 后立即落终态并由 onTaskDone 统一推送
 }
 
 // runCleanSingle 清理类 single handler 通用逻辑：取单个 target，按 category 进度回调推进度。
@@ -227,28 +270,51 @@ func runCleanSingle(ctx context.Context, e *Executor, t *Task, cleanFn func(sdk 
 		total = 1
 	}
 	e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: 0, Stage: "running"})
-	success, msg, err := cleanFn(e.sdk, deviceIp, name, categories, func(done, tot int, stage string) {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		t.setProgress(done * 100 / tot)
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: tot, Completed: done, Stage: stage})
-		e.emitProgress(t)
-	})
+	type cleanRes struct {
+		success bool
+		msg     string
+		err     error
+	}
+	opDone := make(chan cleanRes, 1)
+	go func() {
+		s, m, er := cleanFn(e.sdk, deviceIp, name, categories, func(done, tot int, stage string) {
+			if ctx.Err() != nil {
+				return
+			}
+			if tot > 0 {
+				t.setProgress(done * 100 / tot)
+			}
+			e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: tot, Completed: done, Stage: stage})
+			e.emitProgress(t)
+		})
+		opDone <- cleanRes{success: s, msg: m, err: er}
+	}()
+	var success bool
+	var msg string
+	var err error
+	select {
+	case res := <-opDone:
+		success, msg, err = res.success, res.msg, res.err
+	case <-ctx.Done():
+		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: 0, Stage: "canceled", Error: "已取消"})
+		return
+	}
+	if ctx.Err() != nil {
+		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: 0, Stage: "canceled", Error: "已取消"})
+		return
+	}
 	if err != nil {
 		t.addFailed(deviceIp, name, nil, err)
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed"})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed"})
 	} else if !success {
 		t.addFailed(deviceIp, name, nil, fmt.Errorf("%s", msg))
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed"})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Failed: 1, Stage: "failed"})
 	} else {
 		t.addCompleted()
-		e.updateDeviceProgress(t, deviceIp, DeviceProgress{Total: total, Completed: total, Stage: "done"})
+		t.setDeviceProgress(deviceIp, DeviceProgress{Total: total, Completed: total, Stage: "done"})
 	}
 	t.setProgress(100)
-	e.emitProgress(t)
+	// 返回 Executor.Run 后立即写终态并由 onTaskDone 统一推送，避免先闪一条 running 100%
 }
 
 // str 从 map 安全取字符串

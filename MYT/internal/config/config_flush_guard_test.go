@@ -31,7 +31,7 @@ func TestFlushDirtyGuardKeepsDiskWhenMemoryEmpty(t *testing.T) {
 	path := m.deviceListLocalPath()
 
 	// 先落档一台真实设备
-	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "10.10.0.1"}})
+	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "192.0.2.1"}})
 	m.flushDirty()
 	if got := readDeviceListFile(t, path); len(got) != 1 {
 		t.Fatalf("首次落档后磁盘应为 1 台，实际 %d 台", len(got))
@@ -68,7 +68,7 @@ func TestFlushDirtyGuardAllowsExplicitDeleteToEmpty(t *testing.T) {
 	m := tempManager(t)
 	path := m.deviceListLocalPath()
 
-	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "10.10.0.1"}})
+	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "192.0.2.1"}})
 	m.flushDirty()
 	if got := readDeviceListFile(t, path); len(got) != 1 {
 		t.Fatalf("首次落档后磁盘应为 1 台，实际 %d 台", len(got))
@@ -89,7 +89,7 @@ func TestFlushDirtyGuardIgnoresPendingList(t *testing.T) {
 	path := m.pendingDevicesLocalPath()
 
 	// 先放一台待添加设备并落档
-	m.UpsertPendingDevice(DeviceCache{DeviceID: "pend1", IP: "10.10.0.2"})
+	m.UpsertPendingDevice(DeviceCache{DeviceID: "pend1", IP: "192.0.2.2"})
 	m.flushDirty()
 	if got := readDeviceListFile(t, path); len(got) != 1 {
 		t.Fatalf("首次落档后待添加列表应为 1 台，实际 %d 台", len(got))

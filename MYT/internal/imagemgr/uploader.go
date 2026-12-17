@@ -18,6 +18,7 @@ type UploadManager struct {
 	cancels map[string]map[string]func() // mirrorID -> deviceIP -> cancel
 }
 
+// NewUploadManager 创建镜像上传管理器。
 func NewUploadManager() *UploadManager {
 	return &UploadManager{
 		cancels: make(map[string]map[string]func()),
@@ -44,6 +45,7 @@ func (um *UploadManager) removeCancel(mirrorID, deviceIP string) {
 	}
 }
 
+// CancelDevice 取消指定设备的上传。
 func (um *UploadManager) CancelDevice(mirrorID, deviceIP string) bool {
 	um.mu.Lock()
 	defer um.mu.Unlock()
@@ -57,6 +59,7 @@ func (um *UploadManager) CancelDevice(mirrorID, deviceIP string) bool {
 	return false
 }
 
+// CancelAll 取消全部上传。
 func (um *UploadManager) CancelAll(mirrorID string) {
 	um.mu.Lock()
 	defer um.mu.Unlock()

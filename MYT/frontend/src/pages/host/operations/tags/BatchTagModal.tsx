@@ -1,12 +1,14 @@
+// 批量设置标签弹窗（设备+坑位维度）。
+
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import { AndroidInfo } from '../../../../types/index'
-import { saveAndroidTags, useSlotTags } from '../../../../hooks/useSlotTags'
-import { tagStyle } from '../../../../utils/tagColor'
-import { getDeviceId } from '../../../../utils/deviceId'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { showToast } from '../../../../components/Toast'
+import { saveAndroidTags, useSlotTags } from '../../../../hooks/slots/useSlotTags'
+import { tagStyle } from '../../../../utils/ui/tagColor'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { showToast } from '../../../../components/ui/Toast'
 
 interface Props {
   /** 批量目标云机（ActionBar 的选中集合） */

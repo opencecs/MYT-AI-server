@@ -19,7 +19,7 @@ import (
 // ─── 侧边栏文件上传 + APK 安装（平台无关协议层） ─────────────────────────────
 //
 // 与 MYT 客户端 UploadToCloud（sdkapi_service_file.go）保持同一条安装路径：
-//   - .apks/.xapk/.apkm：容器级 /installapks 直传安装（设备端处理分包）
+//   - .apks/.xapk：自动打包外层 ZIP 后走 /installapks；.apkm 保留直传
 //   - .apk：容器 /upload 上传 → SDK /android/exec 在目标容器内执行
 //     cp → pm install -r -t（判定输出含 "Success"）→ rm 清理
 //   - 其他文件：仅上传到 /sdcard/upload
@@ -105,6 +105,10 @@ func (a *App) UploadAndInstallPath(filePath string, onStatus uploadStatus) {
 		onStatus(filepath.Base(filePath), "读取文件失败", 0, true, err)
 		return
 	}
+	if fi.IsDir() {
+		onStatus(filepath.Base(filePath), "暂不支持上传文件夹", 0, true, fmt.Errorf("不支持上传文件夹"))
+		return
+	}
 	fileName := filepath.Base(filePath)
 	switch strings.ToLower(filepath.Ext(fileName)) {
 	case ".apks", ".xapk", ".apkm":
@@ -130,21 +134,50 @@ func (a *App) beginUploadCheck(fileName string, onStatus uploadStatus) bool {
 		onStatus(fileName, "已有上传任务进行中，请稍候", 0, true, fmt.Errorf("上传冲突"))
 		return false
 	}
+	// 目标目录前置校验：指定了目标目录但容器上下文缺失（手动调试等场景）时，
+	// mv 无处可执行（sdkExec 需要 SdkHost/ContainerName），提前报错不让用户误以为已到位
+	if td := a.currentUploadTargetDir(); td != "" && (a.ContainerName == "" || a.SdkHost == "") {
+		endUpload()
+		onStatus(fileName, fmt.Sprintf("未配置容器信息，无法指定目录 %s（文件将上传到 /sdcard/upload）", td), 0, true, fmt.Errorf("未配置容器信息"))
+		return false
+	}
 	return true
 }
 
-// uploadFile 上传普通文件到容器 /sdcard/upload（解析响应 data.path，不安装）。
+// currentUploadTargetDir 本次上传的目标目录（App 状态，""=默认 /sdcard/upload）。
+func (a *App) currentUploadTargetDir() string {
+	if v := a.UploadTargetDir.Load(); v != nil {
+		return *v
+	}
+	return ""
+}
+
+// moveDone 普通文件上传 onDone：未指定目标目录维持原语义；
+// 指定了目标目录（且非安装链，安装链在 UploadAndInstall 分发层已排除）则追加
+// mv 到目标目录，成功/失败文案随目标目录动态。
+func (a *App) moveDone(fileName, targetDir string, onStatus uploadStatus) func(remotePath string, respBody []byte) {
+	return func(remotePath string, respBody []byte) {
+		if targetDir == "" {
+			onStatus(fileName, "上传成功 — /sdcard/upload", 100, true, nil)
+			return
+		}
+		if err := a.moveFileToTargetDir(remotePath, targetDir, fileName, onStatus); err != nil {
+			onStatus(fileName, fmt.Sprintf("文件已上传，但仍在 /sdcard/upload: %v", err), 0, true, err)
+			return
+		}
+		onStatus(fileName, fmt.Sprintf("上传成功 — %s", targetDir), 100, true, nil)
+	}
+}
+
+// uploadFile 上传普通文件到容器 /sdcard/upload（解析响应 data.path，不安装）；
+// 配置了目标目录时上传完成后追加 mv（app_upload_target.go moveFileToTargetDir）。
 func (a *App) uploadFile(fileName string, data []byte, onStatus uploadStatus) {
-	a.postMultipart("/upload", fileName, bytes.NewReader(data), int64(len(data)), onStatus, func(remotePath string, respBody []byte) {
-		onStatus(fileName, "上传成功 — /sdcard/upload", 100, true, nil)
-	})
+	a.postMultipart("/upload", fileName, bytes.NewReader(data), int64(len(data)), onStatus, a.moveDone(fileName, a.currentUploadTargetDir(), onStatus))
 }
 
 // uploadFileReader uploadFile 的文件路径版（流式，任意大小）。
 func (a *App) uploadFileReader(fileName, filePath string, size int64, onStatus uploadStatus) {
-	a.postFileMultipart("/upload", fileName, filePath, size, onStatus, func(remotePath string, respBody []byte) {
-		onStatus(fileName, "上传成功 — /sdcard/upload", 100, true, nil)
-	})
+	a.postFileMultipart("/upload", fileName, filePath, size, onStatus, a.moveDone(fileName, a.currentUploadTargetDir(), onStatus))
 }
 
 // uploadThenInstallAPK 单 APK：容器 /upload 上传 → SDK 容器内 cp + pm install + rm。
@@ -261,7 +294,10 @@ func (a *App) postMultipartCommon(path, fileName string, fill func(w *multipart.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		logf("[upload] %s status=%d body=%q\n", path, resp.StatusCode, respBody)
-		onStatus(fileName, fmt.Sprintf("上传失败 (HTTP %d) — /sdcard/upload", resp.StatusCode), 0, true, fmt.Errorf("HTTP %d", resp.StatusCode))
+		if err := installApksResponseError(resp.StatusCode, respBody); err != nil {
+			onStatus(fileName, fmt.Sprintf("上传失败: %v", err), 0, true, err)
+			return
+		}
 		return
 	}
 
@@ -282,28 +318,23 @@ func (a *App) postMultipartCommon(path, fileName string, fill func(w *multipart.
 	onDone(remotePath, respBody)
 }
 
-// installApks XAPK/APKS/APKM 分包安装：容器级 /installapks 直传（设备端解包安装）。
-// 与客户端 mytos container client InstallApks 同接口：multipart "file" 字段 + ZIP 内容，
-// 非 JSON 响应视为成功，JSON 响应按 code 判定。
+// installApks APKS/XAPK 分包安装：先流式打包外层 ZIP，再上传 /installapks。
 func (a *App) installApks(fileName string, data []byte, onStatus uploadStatus) {
-	a.postMultipart("/installapks", fileName, bytes.NewReader(data), int64(len(data)), onStatus, a.installApksDone(fileName, onStatus))
+	onStatus(fileName, "正在打包ZIP...", 1, false, nil)
+	a.installApksUpload(fileName, data, onStatus)
 }
 
-// installApksReader installApks 的文件路径版（流式，任意大小）。
+// installApksReader installApks 的文件路径版（流式打包与上传，任意大小）。
 func (a *App) installApksReader(fileName, filePath string, size int64, onStatus uploadStatus) {
-	a.postFileMultipart("/installapks", fileName, filePath, size, onStatus, a.installApksDone(fileName, onStatus))
+	onStatus(fileName, "正在打包ZIP...", 1, false, nil)
+	a.installApksReaderUpload(fileName, filePath, size, onStatus)
 }
 
-// installApksDone /installapks 响应判定：非 JSON 视为成功（与客户端一致），
-// JSON 按 code（200/0 通过）。
+// installApksDone /installapks 响应判定：HTTP 2xx 且无设备错误标记才成功。
 func (a *App) installApksDone(fileName string, onStatus uploadStatus) func(remotePath string, respBody []byte) {
 	return func(remotePath string, respBody []byte) {
-		var result struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		if json.Unmarshal(respBody, &result) == nil && result.Code != 0 && result.Code != 200 {
-			onStatus(fileName, fmt.Sprintf("安装失败: %s", result.Msg), 0, true, fmt.Errorf("code=%d %s", result.Code, result.Msg))
+		if installErr := installApksResponseError(http.StatusOK, respBody); installErr != nil {
+			onStatus(fileName, fmt.Sprintf("安装失败: %s", installErr), 0, true, installErr)
 			return
 		}
 		onStatus(fileName, "安装成功", 100, true, nil)
@@ -342,9 +373,16 @@ func (a *App) installAPKInContainer(fileName, remotePath string, onStatus upload
 		onStatus(fileName, fmt.Sprintf("安装失败: %v", err), 0, true, err)
 		return
 	}
-	// 安装结果判定：pm install 成功输出 "Success"；只查 Failure 会放过其他形式失败
+	// 安装结果判定：pm install 成功输出 "Success"；只查 Failure 会放过其他形式失败。
+	// 81 shell stdout 不回显（成功响应 data 即 {"shell_code":N}，schema 实锤见主仓
+	// 日志 704775 行），sdkExecV2 已按 shell_code 归一：v2 下 output 为空 + err=nil
+	// 即 shell_code=0，视为安装成功。
 	out := strings.TrimSpace(output)
 	logf("[install] %s → %s: output=%q\n", fileName, a.ContainerName, out)
+	if err == nil && out == "" {
+		onStatus(fileName, "安装成功", 100, true, nil)
+		return
+	}
 	if !strings.Contains(out, "Success") {
 		err := fmt.Errorf("pm install 未成功: %s", out)
 		onStatus(fileName, fmt.Sprintf("安装失败: %s", out), 0, true, err)
@@ -359,8 +397,10 @@ func (a *App) installAPKInContainer(fileName, remotePath string, onStatus upload
 // V2（-v2mode）：V2 主机无 8000 SDK，改走主机 81 POST /and_api/v1/shell/{ip}/{容器}
 // （body {"cmd": cmd}，无鉴权），语义对照主仓 internal/sdkapi/v2route.go 的
 // /android/exec 翻译——命令本身直接执行（无需 sd -c 包装），{code:200} 归一为成功，
-// 失败按 v2BusinessError 语义取 message/msg。
-// 均 5 分钟超时；exitCode 非零视为执行失败。
+// 失败按 v2BusinessError 语义取 message/msg。81 shell 的 stdout 不回显（成功响应
+// data 即 {"shell_code":N}，schema 实锤见主仓日志 704775 行原文），sdkExecV2 按
+// shell_code 归一。
+// 均 5 分钟超时；exitCode/shell_code 非零视为执行失败。
 func (a *App) sdkExec(cmdline string) (string, error) {
 	if a.SdkHost == "" {
 		return "", fmt.Errorf("未配置设备 SDK 地址")
@@ -439,8 +479,10 @@ func (a *App) sdkExec(cmdline string) (string, error) {
 }
 
 // sdkExecV2 V2 部署模式的容器内命令执行：主机 81 POST /and_api/v1/shell/{ip}/{容器}。
-// 无 Basic Auth；{code:200}=成功（data 字段为命令输出），失败按 v2BusinessError
-// 语义报错（HTTP 恒 200，业务码在 body——对照主仓 internal/sdkapi/v2route.go）。
+// 无 Basic Auth；{code:200}=成功，失败按 v2BusinessError 语义报错（HTTP 恒 200，
+// 业务码在 body——对照主仓 internal/sdkapi/v2route.go）。81 shell 的 stdout 不回显：
+// 成功响应 data 即 {"shell_code":N}（schema 实锤见主仓日志 704775 行原文），
+// 按退出码语义归一——N=0 → 空输出成功，N≠0 → 报错。
 func (a *App) sdkExecV2(cmdline string) (string, error) {
 	apiURL := fmt.Sprintf("http://%s:81/and_api/v1/shell/%s/%s", a.SdkHost, a.SdkHost, url.PathEscape(a.ContainerName))
 	payload, _ := json.Marshal(map[string]string{"cmd": cmdline})
@@ -482,6 +524,15 @@ func (a *App) sdkExecV2(cmdline string) (string, error) {
 		}
 		return "", fmt.Errorf("V2 主机返回错误（code=%d）: %s", int(*result.Code), msg)
 	}
+	// 特例先拦截：81 shell 成功响应的 data 即 {"shell_code":N}（stdout 完全不回显，
+	// schema 实锤见主仓日志 704775 行原文）——按退出码语义归一：N=0 → 空输出成功；
+	// N≠0 → 报「容器命令执行失败(shell_code=N)」。其他形态维持原逻辑。
+	if sc, ok := shellCodeFrom81(result.Data); ok {
+		if sc != 0 {
+			return "", fmt.Errorf("容器命令执行失败(shell_code=%d)", sc)
+		}
+		return "", nil
+	}
 	// 成功：输出取 data 字段（字符串直接用；非字符串转 JSON 文本），data 缺失回退原始 body
 	switch out := result.Data.(type) {
 	case string:
@@ -493,5 +544,30 @@ func (a *App) sdkExecV2(cmdline string) (string, error) {
 			return string(b), nil
 		}
 		return strings.TrimSpace(string(body)), nil
+	}
+}
+
+// shellCodeFrom81 识别 81 shell 的 {"shell_code":N} 形态（严格匹配：只认 data 为
+// {"shell_code":数字} 且无其他字段的对象）。命中返回 (N, true)。
+func shellCodeFrom81(data any) (int, bool) {
+	m, ok := data.(map[string]any)
+	if !ok || len(m) != 1 {
+		return 0, false
+	}
+	v, ok := m["shell_code"]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	default:
+		return 0, false
 	}
 }

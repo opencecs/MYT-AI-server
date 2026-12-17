@@ -1,3 +1,5 @@
+// Package androidlist 容器列表服务：轮询/按需查询设备容器，维护 shared 容器
+// 缓存并推送变更事件；实现 eventws Handlers（WS 健康时实时增量更新）。
 package androidlist
 
 import (
@@ -36,7 +38,7 @@ type failRecord struct {
 }
 
 type Service struct {
-	configManager     *config.Manager
+	configManager     ContainerStore
 	getDevicePassword func(deviceIP string) string
 	onUpdated         func()
 	stopCh            chan struct{}
@@ -46,15 +48,19 @@ type Service struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 
-	// 事件通知节流（androidlist_events.go）：100ms 合并窗口
+	// 事件通知节流（androidlist_events.go）：1s 合并窗口
 	notifyMu    sync.Mutex
 	notifyTimer *time.Timer
 
-	// 截图联动（事件驱动）：容器状态转换事件触发截图缓存失效+立即重抓
-	onScreenshotEvent func(deviceIP string, indexNum int)
+	// 截图联动（事件驱动）：容器状态转换/开机完成事件触发截图缓存失效或单槽位重抓
+	onScreenshotEvent func(deviceIP string, indexNum int, invalidate bool, triggerFetch bool)
+
+	// WS 健康判定回调（setup 注入 eventws.IsHealthy）：用于跳过 WS 健康设备的冗余 HTTP 列表补查
+	wsHealthy func(deviceID string) bool
 
 	selectedMu  sync.RWMutex
-	selectedIDs map[string]bool // 前端勾选的设备ID，为空时 SetSelectedDevices 前不查任何设备
+	selectedIDs map[string]bool            // legacy/shared 选择集，为空时 SetSelectedDevices 前不查
+	ownerIDs    map[string]map[string]bool // host/maintenance 独立选择集
 
 	failMu  sync.RWMutex
 	failMap map[string]*failRecord // deviceID → 失败记录
@@ -69,32 +75,52 @@ type Service struct {
 	deployMode     func() string
 }
 
-func NewService(cm *config.Manager) *Service {
+// NewService 创建容器列表服务。
+func NewService(cm ContainerStore) *Service {
 	return &Service{
 		configManager: cm,
 		stopCh:        make(chan struct{}),
 		failMap:       make(map[string]*failRecord),
+		ownerIDs:      make(map[string]map[string]bool),
 	}
 }
 
+// SetPasswordGetter 注入设备密码查询（SDK Basic Auth 用）。
 func (s *Service) SetPasswordGetter(fn func(deviceIP string) string) {
 	s.mu.Lock()
 	s.getDevicePassword = fn
 	s.mu.Unlock()
 }
 
+// SetOnUpdated 注入容器列表变更回调。
 func (s *Service) SetOnUpdated(fn func()) {
 	s.mu.Lock()
 	s.onUpdated = fn
 	s.mu.Unlock()
 }
 
-// SetScreenshotEventCallback 注入截图联动回调（事件驱动）：容器状态转换事件触发
-// 截图缓存失效+立即重抓。setup.go 注入 screenshot.Service 的 InvalidateSlot+TriggerNow。
-func (s *Service) SetScreenshotEventCallback(fn func(deviceIP string, indexNum int)) {
+// SetScreenshotEventCallback 注入截图联动回调（事件驱动）：
+//   - invalidate=true：清除该坑位缓存（stop/die/destroy/start）
+//   - triggerFetch=true：立即异步抓取该单槽位最新画面（start/boot completed/ready/stats 翻 running）
+func (s *Service) SetScreenshotEventCallback(fn func(deviceIP string, indexNum int, invalidate bool, triggerFetch bool)) {
 	s.mu.Lock()
 	s.onScreenshotEvent = fn
 	s.mu.Unlock()
+}
+
+// SetWSHealthyChecker 注入设备 WS 事件流健康判定（setup 装配 eventws.IsHealthy）。
+func (s *Service) SetWSHealthyChecker(fn func(deviceID string) bool) {
+	s.mu.Lock()
+	s.wsHealthy = fn
+	s.mu.Unlock()
+}
+
+// IsWSHealthy 返回指定设备当前 WS 事件流是否健康在线。
+func (s *Service) IsWSHealthy(deviceID string) bool {
+	s.mu.Lock()
+	fn := s.wsHealthy
+	s.mu.Unlock()
+	return fn != nil && fn(deviceID)
 }
 
 // SetPublicListAndroids 注入公网模式网关查询回调（public 模式下空 IP 设备走此回调查容器列表）。
@@ -133,7 +159,90 @@ func (s *Service) SetSelectedDevices(deviceIDs []string) {
 	if len(newIDs) > 0 {
 		go s.queryDevicesByID(newIDs)
 	}
-	log.Printf("[androidlist] SetSelectedDevices: count=%d (was %d) new=%d", len(deviceIDs), len(old), len(newIDs))
+	util.Debugf("[androidlist] SetSelectedDevices: count=%d (was %d) new=%d", len(deviceIDs), len(old), len(newIDs))
+}
+
+// SetSelectedDevicesForOwner 设置 owner 查询范围；返回本次新进入该 owner 选择集的设备 ID。
+func (s *Service) SetSelectedDevicesForOwner(owner string, deviceIDs []string) []string {
+	selected := make(map[string]bool, len(deviceIDs))
+	for _, id := range deviceIDs {
+		selected[id] = true
+	}
+	s.selectedMu.Lock()
+	defer s.selectedMu.Unlock()
+	prev := s.ownerIDs[owner]
+	if idSetsEqual(prev, selected) {
+		return nil
+	}
+	var added []string
+	for _, id := range deviceIDs {
+		if !prev[id] {
+			added = append(added, id)
+		}
+	}
+	s.ownerIDs[owner] = selected
+	return added
+}
+
+// RefreshDevicesNow 强制同步查询指定设备，返回失败设备 IP（公网无 IP 时返回 deviceID）。
+// 每次调用都真查：从全量设备表解析、跳过在线过滤/退避，不沿用旧选择的 diff 逻辑。
+func (s *Service) RefreshDevicesNow(deviceIDs []string) []string {
+	selected := make(map[string]bool, len(deviceIDs))
+	for _, id := range deviceIDs {
+		selected[id] = true
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	failed, _ := s.refreshFiltered(selected, true)
+	return failed
+}
+
+// RefreshDevicesIfNeeded 按 WS 健康门控刷新指定设备：
+// WS 已经健康在线的设备（内存列表已由 snapshot + 实时事件同步）直接跳过 HTTP GET /android；
+// 仅对 WS 未连上、断线或无 WS 的设备（老 SDK 404 / v2 / v4）发起补查。
+func (s *Service) RefreshDevicesIfNeeded(deviceIDs []string) []string {
+	if len(deviceIDs) == 0 {
+		return nil
+	}
+	need := make([]string, 0, len(deviceIDs))
+	for _, id := range deviceIDs {
+		if id == "" || s.IsWSHealthy(id) {
+			continue
+		}
+		need = append(need, id)
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	return s.RefreshDevicesNow(need)
+}
+
+func idSetsEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id := range b {
+		if !a[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) selectedIDsSnapshot() map[string]bool {
+	s.selectedMu.RLock()
+	defer s.selectedMu.RUnlock()
+	selected := make(map[string]bool, len(s.selectedIDs))
+	for _, ids := range s.ownerIDs {
+		for id := range ids {
+			selected[id] = true
+		}
+	}
+	for id := range s.selectedIDs {
+		selected[id] = true
+	}
+	return selected
 }
 
 // queryDevicesByID 按设备ID查询对应的安卓列表（设备ID→设备信息需从 configManager 获取）
@@ -141,6 +250,35 @@ func (s *Service) queryDevicesByID(deviceIDs []string) {
 	onlineDevices := s.configManager.GetOnlineDevices()
 	idToDev := make(map[string]config.DeviceCache, len(onlineDevices))
 	for _, d := range onlineDevices {
+		idToDev[d.DeviceID] = d
+	}
+	for _, id := range deviceIDs {
+		if dev, ok := idToDev[id]; ok {
+			s.QueryDevice(id, dev.IP)
+		}
+	}
+}
+
+// QuerySelectedDevicesNow 强制立即查询指定设备（用户选中/点击设备时调用）。
+//
+// force 语义（对齐 RefreshSelected）：
+//   - 从 GetDeviceList 取设备而非 GetOnlineDevices——绕过在线状态过滤
+//     （状态表可能滞后，设备实际在线只是标记未更新；查询失败自然计入 failMap）
+//   - 绕过 failMap 离线退避（用户显式点击 = 明确意图，退避是为轮询省请求的）
+//
+// 异步执行（每次点击都同步等会卡 UI），结果照常走 QueryDevice → MergeAndroidList
+// → onUpdated 通知（云机列表与截图目标吃同一份查询结果）。
+// 与 SetSelectedDevices 的 diff 逻辑互不影响：本方法不读写 selectedIDs。
+func (s *Service) QuerySelectedDevicesNow(deviceIDs []string) {
+	go s.queryDevicesByIDForce(deviceIDs)
+}
+
+// queryDevicesByIDForce queryDevicesByID 的 force 版本：从全量设备表（含离线）解析
+// deviceID → 设备信息，跳过在线过滤。
+func (s *Service) queryDevicesByIDForce(deviceIDs []string) {
+	allDevices := s.configManager.GetDeviceList()
+	idToDev := make(map[string]config.DeviceCache, len(allDevices))
+	for _, d := range allDevices {
 		idToDev[d.DeviceID] = d
 	}
 	for _, id := range deviceIDs {
@@ -162,9 +300,7 @@ func (s *Service) queryDevicesByID(deviceIDs []string) {
 // 同步等待本轮查询完成，返回失败设备 IP 列表——前端据此区分「刷新成功」与
 // 「刷新失败仍显示旧缓存」，并把失败设备展示给用户（不再只报数量）。
 func (s *Service) RefreshSelected() []string {
-	s.selectedMu.RLock()
-	n := len(s.selectedIDs)
-	s.selectedMu.RUnlock()
+	n := len(s.selectedIDsSnapshot())
 	// v4 模式没有「勾选设备」语义（主机级全量）：前端从不调 SetSelectedDevices，
 	// selectedIDs 恒空——沿用 n==0 的早退会让 V4 的刷新按钮静默无效（假成功）。
 	// v4 一律强制刷新全部主机（refreshFiltered 内部同样忽略 selectedIDs）。
@@ -175,6 +311,7 @@ func (s *Service) RefreshSelected() []string {
 	return failedIPs
 }
 
+// Start 启动轮询。
 func (s *Service) Start() {
 	s.mu.Lock()
 	if s.running {
@@ -190,11 +327,12 @@ func (s *Service) Start() {
 	// 例外：v2 模式主机无 eventws（无 8000），容器状态变化无实时推送——
 	// 加低频兜底轮询（60s，仅勾选设备，有变化才推送），否则新建/删除/开关机
 	// 的云机要等用户手动刷新才出现（截图目标列表也随之滞后）。
-	if s.isV2Mode() {
-		go s.pollV2Loop()
-	}
+	// 常驻启动 V2 低频兜底轮询（内部自带 isV2Mode() 守卫，非 V2 空转几乎零开销，
+	// 确保运行时从 local/public/v4 热切换到 v2 后也能自动开始 60s 兜底刷新）。
+	go s.pollV2Loop()
 }
 
+// Stop 停止轮询。
 func (s *Service) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -206,11 +344,11 @@ func (s *Service) Stop() {
 	s.running = false
 }
 
+// QueryDevice 按需查询单台设备容器（幂等去重）。
 func (s *Service) QueryDevice(deviceID, ip string) {
-	// public 模式设备无局域网 IP：经注入的网关查询补拉（与 refreshFiltered 公网路径同构）。
-	// 未知容器事件的兜底补拉（queryDeviceAsync）此前在此早退——事件到达但 containerId
-	// 不在缓存时公网设备的状态会静默丢失。
-	if ip == "" {
+	// public 模式设备无局域网 IP（或 WS 回调传来的 host 等于 deviceID）：
+	// 经注入的网关查询补拉，避免拿着 deviceID 当本地 IP 发起必然失败的 8000 直连。
+	if ip == "" || ip == deviceID || s.configManager.GetDeployMode() == "public" {
 		s.queryPublicDevice(deviceID)
 		return
 	}
@@ -225,7 +363,13 @@ func (s *Service) QueryDevice(deviceID, ip string) {
 		return
 	}
 	start := time.Now()
-	util.AcquireDeviceHTTP()
+	// 限时抢槽（1b）：槽位被后台流量占满时最多等 10s，超时按查询失败处理
+	//（与设备不可达同类：日志留痕、不更新缓存，下次事件/手动刷新重试），
+	// 不再无限阻塞占住调用方 goroutine。
+	if err := util.AcquireDeviceHTTP(); err != nil {
+		log.Printf("[androidlist] 设备 %s 抢 HTTP 槽位超时: ip=%s err=%v 耗时=%v", deviceID, ip, err, time.Since(start))
+		return
+	}
 	defer util.ReleaseDeviceHTTP()
 	// 容器多时 /android 响应大（每容器含 CPU/Mem/端口绑定），2s 会误超时→刷新静默失败→UI 显示旧缓存
 	client := sdkapi.NewClientWithTimeout(ip, 8*time.Second)
@@ -250,17 +394,17 @@ func (s *Service) QueryDevice(deviceID, ip string) {
 			NetworkName: a.NetworkName, PortBindings: convertPortBindings(a.PortBindings),
 			ContainerIP: a.IPAddress, ModelPath: a.ModelPath,
 			CPUUsage: a.CPUUsage, MemUsage: a.MemUsage, MemLimit: a.MemLimit, DiskUsage: a.DiskUsage,
-			Tags: a.Tags,
+			Tags: a.Tags, AndroidType: a.AndroidType,
 		}
 		// DEBUG: 记录特定设备的安卓数据(QueryDevice)
-		if util.DebugEnabled && ip == "10.10.11.46" {
+		if util.DebugEnabled && ip == "192.0.2.46" {
 			log.Printf("[androidlist:DEBUG:QueryDevice] ip=%s index=%d: id=%s name=%s status=%s networkName=%s containerIP=%s",
 				ip, a.IndexNum, a.ID, a.Name, a.Status, a.NetworkName, a.IPAddress)
 		}
 	}
 	s.configManager.MergeAndroidList([]config.DeviceAndroidResult{
 		{DeviceID: deviceID, Androids: list},
-	}, start, nil)
+	}, start)
 	// 新设备查询成功，清除失败记录
 	s.failMu.Lock()
 	delete(s.failMap, deviceID)
@@ -292,7 +436,7 @@ func (s *Service) queryPublicDevice(deviceID string) {
 	}
 	s.configManager.MergeAndroidList([]config.DeviceAndroidResult{
 		{DeviceID: deviceID, Androids: androids},
-	}, start, nil)
+	}, start)
 	s.recordSuccess(deviceID)
 	log.Printf("[androidlist] ★ public 补拉完成 device=%s count=%d 耗时=%v", deviceID, len(androids), time.Since(start))
 	s.mu.Lock()
@@ -350,9 +494,7 @@ func (s *Service) refreshFiltered(onlyIDs map[string]bool, force bool) ([]string
 	// 只刷新选中的设备（TriggerNow 查所有选中设备，操作追踪只查 dirty 设备）
 	// v4 模式没有「勾选设备」语义（主机级全量，UI 也不调 SetSelectedDevices）：
 	// 残留的勾选集合（切模式前留下的）若参与过滤，会让 V4 主机被整体跳过。
-	s.selectedMu.RLock()
-	selectedIDs := s.selectedIDs
-	s.selectedMu.RUnlock()
+	selectedIDs := s.selectedIDsSnapshot()
 	if s.isV4Mode() {
 		selectedIDs = nil
 	}
@@ -464,10 +606,10 @@ func (s *Service) refreshFiltered(onlyIDs map[string]bool, force bool) ([]string
 						NetworkName: a.NetworkName, PortBindings: convertPortBindings(a.PortBindings),
 						ContainerIP: a.IPAddress, ModelPath: a.ModelPath,
 						CPUUsage: a.CPUUsage, MemUsage: a.MemUsage, MemLimit: a.MemLimit, DiskUsage: a.DiskUsage,
-						Tags: a.Tags,
+						Tags: a.Tags, AndroidType: a.AndroidType,
 					}
 					// DEBUG: 记录特定设备的安卓数据
-					if util.DebugEnabled && t.ip == "10.10.11.46" {
+					if util.DebugEnabled && t.ip == "192.0.2.46" {
 						log.Printf("[androidlist:DEBUG] ip=%s index=%d: id=%s name=%s status=%s networkName=%s containerIP=%s portBindingsCount=%d",
 							t.ip, a.IndexNum, a.ID, a.Name, a.Status, a.NetworkName, a.IPAddress, len(a.PortBindings))
 					}
@@ -485,6 +627,9 @@ func (s *Service) refreshFiltered(onlyIDs map[string]bool, force bool) ([]string
 	ipByID := make(map[string]string, len(devices))
 	for _, d := range devices {
 		ipByID[d.DeviceID] = d.IP
+		if d.IP == "" {
+			ipByID[d.DeviceID] = d.DeviceID // public 无 IP，以设备 ID 告知失败对象
+		}
 	}
 	for o := range outCh {
 		if o.err != nil {
@@ -498,7 +643,17 @@ func (s *Service) refreshFiltered(onlyIDs map[string]bool, force bool) ([]string
 		s.recordSuccess(o.deviceID)
 	}
 
-	s.configManager.MergeAndroidList(results, queryStartedAt, nil)
+	if v2Mode {
+		// v2 模式：2375 直查为权威全量快照，逐台 Replace（删光容器真实落库，
+		// Merge 的空结果保护会留幽灵条目）；查询失败未进 results 的主机不动缓存。
+		for _, r := range results {
+			if r.DeviceID != "" {
+				s.configManager.ReplaceAndroidListForDevice(r.DeviceID, r.Androids)
+			}
+		}
+	} else {
+		s.configManager.MergeAndroidList(results, queryStartedAt)
+	}
 	log.Printf("[androidlist] 刷新完成 force=%v online=%d skipped=%d success=%d fail=%d 耗时=%v",
 		force, len(devices), skipped, success, fail, time.Since(start))
 	s.mu.Lock()

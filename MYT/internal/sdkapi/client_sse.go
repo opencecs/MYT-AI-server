@@ -79,7 +79,7 @@ func (c *Client) doPostSSE(path string, payload any, onEvent func(body []byte), 
 	c.setAuth(req)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: timeout, Transport: DeviceTransport}
+	client := &http.Client{Timeout: timeout, Transport: deviceRoundTripper}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("POST %s 失败: %s", path, friendlyNetError(err))
@@ -130,7 +130,7 @@ func (c *Client) doGetSSE(path string, onEvent func(body []byte)) ([]byte, error
 	}
 	c.setAuth(req)
 
-	client := &http.Client{Timeout: 5 * time.Minute, Transport: DeviceTransport}
+	client := &http.Client{Timeout: 5 * time.Minute, Transport: deviceRoundTripper}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("GET %s 失败: %s", path, friendlyNetError(err))

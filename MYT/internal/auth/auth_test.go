@@ -93,7 +93,7 @@ func TestAuthServiceSetDeviceIPsGetter(t *testing.T) {
 	called := false
 	svc.SetDeviceIPsGetter(func() []string {
 		called = true
-		return []string{"10.10.0.1"}
+		return []string{"192.0.2.1"}
 	})
 
 	svc.mu.Lock()
@@ -107,8 +107,8 @@ func TestAuthServiceSetDeviceIPsGetter(t *testing.T) {
 	if !called {
 		t.Error("getter was not called")
 	}
-	if len(ips) != 1 || ips[0] != "10.10.0.1" {
-		t.Errorf("ips = %v, want [10.10.0.1]", ips)
+	if len(ips) != 1 || ips[0] != "192.0.2.1" {
+		t.Errorf("ips = %v, want [192.0.2.1]", ips)
 	}
 }
 

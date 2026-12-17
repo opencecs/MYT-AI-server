@@ -31,7 +31,8 @@ func StripPort(host string) string {
 	return host
 }
 
-// NormalizeHost 补默认端口（V4 SDK 监听 8088，与 /health 同端口）。
+// NormalizeHost 补默认端口（V4 部署形态：宿主机只发布 admin-server 9000 管理入口，
+// SDK 8088 已不再暴露，与 /health 同端口）。
 // 已带端口或带 scheme 的输入原样返回（带 scheme 的由调用方自行处理）。
 func NormalizeHost(host string) string {
 	if host == "" || HasPort(host) {

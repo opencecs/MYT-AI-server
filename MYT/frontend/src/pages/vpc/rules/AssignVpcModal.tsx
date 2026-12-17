@@ -1,10 +1,13 @@
+// VPC 分配弹窗（容器 ↔ VPC 授权）。
+
 import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Search, ChevronLeft, ChevronRight, Circle } from 'lucide-react'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { VpcGroup, VpcNodeRule, AndroidInfo } from '../../../types/index'
-import { cast } from '../../../utils/cast'
+import { cast } from '../../../utils/screencast/cast'
 import VpcModal from '../shared/VpcModal'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 
 export interface AssignModalProps {
   selectedIP: string
@@ -32,15 +35,19 @@ export default function AssignVpcModal({ selectedIP, groups, rules, onClose, onA
   // 分组/节点搜索（弹窗内按名称过滤，只影响显示不影响已选项）
   const [groupSearch, setGroupSearch] = useState('')
   const [nodeSearch, setNodeSearch] = useState('')
+  // 云机搜索（第①步）：匹配实例名 / 安卓备注，大小写不敏感；只影响显示不影响已选项
+  const [containerSearch, setContainerSearch] = useState('')
+  const { notes: androidNotes } = useAndroidNotes()
 
   const loadContainers = async () => {
     if (!selectedIP) return
     try {
       const list = cast<AndroidInfo[]>(await SdkApiService.ListAndroids(selectedIP))
-      // 排除桥接模式（macvlan直连：networkName 含 myt）和已分配VPC节点的云机
+      // 排除桥接模式（真正 macvlan 直连：networkName 为 myt/macvlan*，不误排私有桥接 myt_bridge_*）和已分配 VPC 节点的云机
       const assignedNames = new Set(rules.map(r => r.containerName))
       setAssignContainers((list || []).filter(a => {
-        const isMacvlan = a.networkName?.toLowerCase().includes('myt')
+        const net = (a.networkName || '').trim().toLowerCase()
+        const isMacvlan = !net.startsWith('myt_bridge') && (net === 'myt' || net.startsWith('macvlan'))
         return !isMacvlan && !assignedNames.has(a.name)
       }))
     } catch { /* ignore */ }
@@ -69,6 +76,14 @@ export default function AssignVpcModal({ selectedIP, groups, rules, onClose, onA
     const kw = nodeSearch.trim().toLowerCase()
     return kw ? nodes.filter(n => (n.remarks || '').toLowerCase().includes(kw)) : nodes
   }, [selectedGroup, nodeSearch])
+  // 云机过滤（第①步）：匹配实例名 / 备注，只收窄可见列表；全选/已选逻辑跟过滤后集合
+  const filteredContainers = useMemo(() => {
+    const kw = containerSearch.trim().toLowerCase()
+    if (!kw) return assignContainers
+    return assignContainers.filter(c =>
+      c.name.toLowerCase().includes(kw) ||
+      (androidNotes[c.id] || '').toLowerCase().includes(kw))
+  }, [assignContainers, containerSearch, androidNotes])
   const canNext = assignStep === 0 ? assignSelectedContainers.length > 0
     : assignStep === 1 ? !!assignGroupId
     : assignMode === 'random' ? !!assignGroupId : !!assignNodeId
@@ -98,19 +113,27 @@ export default function AssignVpcModal({ selectedIP, groups, rules, onClose, onA
       </>}>
       {assignStep === 0 && (
         <div className="max-h-60 overflow-y-auto space-y-0.5">
-          {assignContainers.length > 0 && (
+          <div className="relative mb-1">
+            <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <input type="text" value={containerSearch} onChange={e => setContainerSearch(e.target.value)}
+              placeholder={t('vpc:rule.searchContainer')}
+              className="w-full text-xs pl-7 pr-2 py-1.5 bg-gray-50 border border-gray-200 rounded-lg outline-none focus:border-blue-400 placeholder:text-gray-300" />
+          </div>
+          {filteredContainers.length > 0 && (
             <label className="flex items-center gap-2 text-xs py-1.5 hover:bg-gray-50 px-2 rounded-lg cursor-pointer border-b border-gray-100 font-medium">
               <input type="checkbox"
-                checked={assignSelectedContainers.length === assignContainers.length}
+                checked={filteredContainers.every(c => assignSelectedContainers.some(s => s.id === c.id))}
                 onChange={() => setAssignSelectedContainers(
-                  assignSelectedContainers.length === assignContainers.length ? [] : [...assignContainers]
+                  filteredContainers.every(c => assignSelectedContainers.some(s => s.id === c.id))
+                    ? assignSelectedContainers.filter(s => !filteredContainers.some(c => c.id === s.id))
+                    : [...assignSelectedContainers.filter(s => !filteredContainers.some(c => c.id === s.id)), ...filteredContainers]
                 )} className="w-3 h-3" />
-              <span className="text-gray-500">{t('vpc:rule.selectAll', { count: assignContainers.length })}</span>
+              <span className="text-gray-500">{t('vpc:rule.selectAll', { count: filteredContainers.length })}</span>
             </label>
           )}
           {(() => {
-            const running = assignContainers.filter(c => c.status === 'running')
-            const stopped = assignContainers.filter(c => c.status !== 'running')
+            const running = filteredContainers.filter(c => c.status === 'running')
+            const stopped = filteredContainers.filter(c => c.status !== 'running')
             return <>
               {running.length > 0 && <div className="text-[11px] text-emerald-600 font-medium px-2 pt-1">{t('vpc:rule.running', { count: running.length })}</div>}
               {running.map(c => (
@@ -136,6 +159,9 @@ export default function AssignVpcModal({ selectedIP, groups, rules, onClose, onA
               ))}
             </>
           })()}
+          {filteredContainers.length === 0 && (
+            <div className="text-xs text-gray-300 text-center py-6">{t('vpc:rule.noMatch')}</div>
+          )}
         </div>
       )}
 

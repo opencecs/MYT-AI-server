@@ -1,6 +1,8 @@
+// 路由规则面板壳。
+
 import { useTranslation } from 'react-i18next'
 import { VpcGroup, VpcNodeRule } from '../../../types/index'
-import { RouteOverviewState } from './useRouteOverview'
+import { RouteOverviewState } from './hooks/useRouteOverview'
 import VpcRouteTable from './VpcRouteTable'
 
 interface Props {

@@ -25,8 +25,8 @@ func (s *Service) GetUserAtt(token string) (*UserAtt, error) {
 	}
 
 	var result struct {
-		Code any    `json:"code"`
-		Msg  string `json:"msg"`
+		Code any     `json:"code"`
+		Msg  string  `json:"msg"`
 		Data UserAtt `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {

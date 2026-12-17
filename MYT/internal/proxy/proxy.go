@@ -1,3 +1,5 @@
+// Package proxy 设备 HTTP/WebSocket 反向代理：前端请求经本服务转发到设备
+// 8000 端口，避免前端直连设备 IP（支持多设备路由与设备密码注入）。
 package proxy
 
 import (
@@ -12,11 +14,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moyunteng/myt/internal/consts"
 	"github.com/moyunteng/myt/internal/util"
 )
 
-// 设备API服务的固定端口
-const devicePort = 8000
+// 设备API服务的固定端口（值收敛到 internal/consts）。
+const devicePort = consts.DevicePort
 
 // Service 提供设备HTTP/WebSocket反向代理服务
 // 将前端的请求转发到设备，避免前端直接访问设备IP
@@ -142,6 +145,7 @@ type statusRecorder struct {
 	wroteHeader bool
 }
 
+// WriteHeader 转发上游响应头（WebSocket 升级兼容）。
 func (r *statusRecorder) WriteHeader(code int) {
 	if !r.wroteHeader {
 		r.status = code
@@ -150,6 +154,7 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Flush 冲刷响应缓冲（流式转发）。
 func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()

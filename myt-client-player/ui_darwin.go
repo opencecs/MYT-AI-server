@@ -8,7 +8,9 @@ package main
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <pthread.h>
+#include "ui_darwin_objc.h" // MetalView 接口/DarwinEvent/EV_KEY_TEXT/文本暂存 API（与 ui_darwin_textinput.m 共享）
 
 #define EV_MOUSE_DOWN  0
 #define EV_MOUSE_UP    1
@@ -24,19 +26,9 @@ package main
 #define EV_NAV_RECENT  12
 #define EV_OVERLAY_CLICK 13
 #define EV_WIN_RESIZE 14
+#define EV_WIN_CLOSE  15
+#define EV_SIDEBAR_LOADED 17 // 16 = EV_KEY_TEXT（ui_darwin_objc.h）
 #define MAX_EVENTS 512
-
-typedef struct {
-    int evType;
-    float x, y;
-    int button, keycode, mods;
-    unsigned int unicode;
-    unsigned int textChar; // actual typed character from [e characters]
-    float scrollDX, scrollDY;
-    int width, height;
-    int intArg;
-    int buttonState; // mouse button state for move events
-} DarwinEvent;
 
 static DarwinEvent g_eventQ[MAX_EVENTS];
 static int g_eventN = 0;
@@ -99,6 +91,11 @@ static void pushEvent(DarwinEvent ev) {
     if (g_eventN < MAX_EVENTS) g_eventQ[g_eventN++] = ev;
     pthread_mutex_unlock(&g_eventMtx);
 }
+
+// pushEventNonStatic — 供 ui_darwin_textinput.m（独立编译单元）的 insertText:
+// 推 EV_KEY_TEXT 通知事件用（static pushEvent 跨 TU 不可见，非 static 转发）。
+void pushEventNonStatic(DarwinEvent ev) { pushEvent(ev); }
+
 int drainEvents(DarwinEvent* out, int maxOut) {
     pthread_mutex_lock(&g_eventMtx);
     int n = g_eventN; if (n > maxOut) n = maxOut;
@@ -115,8 +112,24 @@ int drainEvents(DarwinEvent* out, int maxOut) {
 @property (nonatomic, assign) float aspectRatio;
 @end
 @implementation AppDelegate
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)s { (void)s; return YES; }
+// 关闭路径接管：windowWillClose 向 Go 侧推 EV_WIN_CLOSE（经 renderLoop 的
+// drainEvents 处理）走 Disconnect 清理 + 3s 超时退出的收尾（见
+// ui_darwin_close.go）。这里必须返回 NO 关掉 AppKit「最后一个窗口关闭即自动
+// terminate」——否则 terminate→exit 会抢在清理 goroutine 之前把进程带走，
+// Disconnect 收尾永远没机会跑。
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)s { (void)s; return NO; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)s { (void)s; return NSTerminateNow; }
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n;
+    // orderOut 异步化：推迟到下一 runloop，避免在窗口关闭事务内同步触发
+    // orderOut→windowDidResignKey/视图层级拆解与 IME teardown 交叉的重入
+    // （stowUI 闪退根因之三）。下一 runloop 是毫秒级，窗口「立即消失」的观感
+    // 不受影响。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (playerWindow) { [playerWindow orderOut:nil]; }
+    });
+    DarwinEvent ev={0}; ev.evType=EV_WIN_CLOSE; pushEvent(ev);
+}
 - (BOOL)windowShouldClose:(NSWindow *)s { (void)s; return YES; }
 - (NSSize)windowWillResize:(NSWindow *)sender toSize:(NSSize)frameSize {
     (void)sender;
@@ -133,10 +146,8 @@ int drainEvents(DarwinEvent* out, int maxOut) {
 @end
 
 // ─── MetalView ──────────────────────────────────────────────────────────
-@interface MetalView : NSView {
-    int _lastW, _lastH;
-}
-@end
+// 接口声明（含 _hasMarked ivar）在共享头 ui_darwin_objc.h，供
+// ui_darwin_textinput.m 的 NSTextInputClient 分类跨编译单元访问 ivar。
 @implementation MetalView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -187,7 +198,13 @@ int drainEvents(DarwinEvent* out, int maxOut) {
             if ([c length] > 0) {
                 unichar ch = [c characterAtIndex:0];
                 if (ch=='c'||ch=='C'||ch=='x'||ch=='X'||ch=='v'||ch=='V'||ch=='a'||ch=='A') {
-                    [self keyDown:e];
+                    // 拦截语义是让设备收到剪贴板按键（与 keyDown 的直发路径一致）。
+                    // 不再调 [self keyDown:]：performKeyEquivalent 处于菜单等价键
+                    // 遍历（AppKit 菜单会话）内，keyDown→interpretKeyEvents 会重入
+                    // IME/AppKit 递归路径（stowUI 闪退根因之二）。且该键带 Cmd/Ctrl
+                    // 修饰，keyDown 里本就被判为非 printable 跳过 IME、直接走
+                    // pushDirectKeyEvent——此处直接直发，语义逐字段等价。
+                    [self pushDirectKeyEvent:e];
                     return YES;
                 }
             }
@@ -195,8 +212,50 @@ int drainEvents(DarwinEvent* out, int maxOut) {
     }
     return [super performKeyEquivalent:e];
 }
+// keyDown：普通字符键（无 Ctrl/Cmd 系统修饰、characters 非空且首字符 ≥ 0x20）
+// 一律先 interpretKeyEvents 交给 IME——中文输入法由此进入组合态（拼音候选窗），
+// 英文输入法则经 insertText:/doCommandBySelector 回还后走「单 ASCII 直发」保持
+// 修复前的按键语义；IME 未输出任何文本时按原按键事件直发兜底。带 Ctrl/Cmd 的
+// 组合键、无字符的功能键/修饰键走原直发路径（系统快捷键/游戏按键语义不变）。
+// 功能键（F1-F12/方向键等）characters 可能为空或为功能键 Unicode（F1=0xF704
+// 起），首字符 < 0x20 即判为控制/功能键，不进 IME。
+// 不判 self.inputContext：interpretKeyEvents 内部自行管理 context（旧代码读
+// 覆写的 inputContext 会把进程级共享 context 引入重入路径，已随覆写一并移除）。
+// 注意：_hasMarked 仅用于组合态期间吞键（insertText: 置回 NO），不再作为
+// 「是否进 IME」的第一道门——旧判定是不进组合态就永远进不了组合态的死锁。
 - (void)keyDown:(NSEvent *)e {
-    int mods=0; NSUInteger f=[e modifierFlags]&NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSUInteger f=[e modifierFlags]&NSEventModifierFlagDeviceIndependentFlagsMask;
+    int sysMods = (f&(NSEventModifierFlagControl|NSEventModifierFlagCommand)) ? 1 : 0;
+    NSString *chars = [e characters];
+    // printable 判定排除控制字符类按键：0x7F 是 Backspace（DEL），0xF700–0xF8FF
+    // 是功能键区（方向键/Home/End/Delete/F1-F12 等）。这些键的 characters 非空
+    // 但非「输入文本」，若放行进 interpretKeyEvents 会被 IME 经
+    // doCommandBySelector(编辑命令) 吞掉导致按键丢失（Backspace 回归根因），
+    // 故统一按控制键处理、走直发路径。
+    unichar ch0 = [chars length] > 0 ? [chars characterAtIndex:0] : 0;
+    BOOL printable = !sysMods && [chars length]>0 && ch0 >= 0x20
+        && ch0 != 0x7F && !(ch0 >= 0xF700 && ch0 <= 0xF8FF);
+    _imeConsumed = NO;      // 由 insertText:/setMarkedText: 置位（IME 已处理本键）
+    _keyDownDelivered = NO; // 由 pushDirectKeyEvent/insertText: 置位（本键已送达设备）
+    _keyCaptureValid = printable;
+    _capEvent = printable ? e : nil;
+    if (printable) {
+        // 普通字符键：交给 IME 决定（组合态/候选窗/回还均由此触发）
+        [self interpretKeyEvents:@[e]];
+        if (_imeConsumed) return;   // IME 已处理（文本注入或单 ASCII 直发合成）
+        if (_hasMarked) return;     // 防线：IME 已产组合串但 _imeConsumed 因异常
+                                    // 路径漏置时，组合态字母也不得直发到设备
+        // IME 未消费（如英文输入法直接回还、无输入法）：回退原直发语义
+        _capEvent = nil; _keyCaptureValid = NO;
+    }
+    _keyDownDelivered = YES;    // 本键直发设备，对应 keyUp 须照常直发（游戏按键）
+    [self pushDirectKeyEvent:e];
+}
+
+// pushDirectKeyEvent：把原始 keyDown 合成为 evType=5 按键事件直发（原直发路径）。
+- (void)pushDirectKeyEvent:(NSEvent *)e {
+    NSUInteger f=[e modifierFlags]&NSEventModifierFlagDeviceIndependentFlagsMask;
+    int mods=0;
     if(f&NSEventModifierFlagShift) mods|=1;
     if(f&(NSEventModifierFlagControl|NSEventModifierFlagCommand)) mods|=0x40;
     if(f&NSEventModifierFlagOption) mods|=0x100;
@@ -204,6 +263,13 @@ int drainEvents(DarwinEvent* out, int maxOut) {
     unsigned int tc=0; NSString *ct=[e characters]; if([ct length]>0) tc=[ct characterAtIndex:0];
     DarwinEvent ev={0}; ev.evType=5; ev.keycode=[e keyCode]; ev.mods=mods; ev.unicode=uc; ev.textChar=tc; pushEvent(ev); }
 - (void)keyUp:(NSEvent *)e {
+    // 组合态一致性：该键的 keyDown 若未向设备送达任何东西（IME 组合吞键：
+    // setMarkedText:/doCommandBySelector 路径），keyUp 同样不直发——否则设备
+    // 收到孤立 key-up 可能触发安卓侧重复处理。英文直输（insertText 单 ASCII
+    // 回还直发）、功能键/快捷键直发、组合确认的 key-up 均照常直发（游戏按键
+    // 依赖 key-up，_keyDownDelivered 精确区分，不误伤 _imeConsumed==YES 的
+    // 英文回还路径）。
+    if (!_keyDownDelivered) return;
     int mods=0; NSUInteger f=[e modifierFlags]&NSEventModifierFlagDeviceIndependentFlagsMask;
     if(f&NSEventModifierFlagShift) mods|=1;
     if(f&(NSEventModifierFlagControl|NSEventModifierFlagCommand)) mods|=0x40;
@@ -213,6 +279,20 @@ int drainEvents(DarwinEvent* out, int maxOut) {
 - (void)setFrameSize:(NSSize)s {
     [super setFrameSize:s];
     int nw = (int)s.width, nh = (int)s.height;
+    // drawableSize 与 setFrame 同帧同步：bounds 变化的唯一入口就是本方法
+    //（layoutViews 的 setFrame:、窗口拖动/布局均经此），在这里直接把 layer 的
+    // drawableSize 更新为新尺寸，与 bounds 变更同帧生效——消除「frame 已变、
+    // drawableSize 未变」的中间态（该中间帧经 kCAGravityResize 拉伸旧 drawable
+    // 就是 tebox 打开瞬间的画面变形根因）。
+    // 首帧前渲染器未创建（dylib 侧 CAMetalLayer 由 MetalR_Create 挂到 view.layer），
+    // 用 view.layer 判断即可覆盖两个阶段，且拖动高频路径无跨线程/锁开销。
+    if ([self.layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+        CGSize ds = ml.drawableSize;
+        if ((int)ds.width != nw || (int)ds.height != nh) {
+            ml.drawableSize = s;
+        }
+    }
     if (nw != _lastW || nh != _lastH) {
         _lastW = nw; _lastH = nh;
         DarwinEvent ev={0}; ev.evType=8; ev.width=nw; ev.height=nh; pushEvent(ev);
@@ -356,14 +436,14 @@ int drainEvents(DarwinEvent* out, int maxOut) {
 @end
 
 // ─── C API ──────────────────────────────────────────────────────────────
-void createPlayerWindow(void) {
+void createPlayerWindow(int winW, int winH) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         AppDelegate *del = [[AppDelegate alloc] init];
         [NSApp setDelegate:del];
 
-        NSRect frame = NSMakeRect(0, 0, 464, 780);
+        NSRect frame = NSMakeRect(0, 0, winW, winH);
         NSUInteger style = NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
         playerWindow = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [playerWindow setTitle:@"MYT Player"];
@@ -394,6 +474,10 @@ void createPlayerWindow(void) {
 
         [playerWindow makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
+        // 初始 firstResponder 默认是 NSWindow 自身，不显式指到 MetalView 的话
+        // 按键事件到不了 keyDown（IME 候选窗/字符直发全失效）。窗口 key 化后
+        // 立即把响应链指到 MetalView（仅此一次，不再在 windowDidBecomeKey 补指）。
+        [playerWindow makeFirstResponder:mv];
     }
 }
 
@@ -437,6 +521,37 @@ void layoutViews(int winW, int winH, int sideW, int navH) {
     });
 }
 
+// ─── SidebarWebView ─────────────────────────────────────────────────────
+// 侧栏 WKWebView 子类：覆写 acceptsFirstMouse 让首击穿透「激活窗口」阶段
+// 直接派发到视图。裸 WKWebView 在窗口 inactive 时首次点击只激活窗口（AppKit
+// 默认行为），用户从主程序切过来每次都要双击才能响应侧栏图标；MetalView
+// 已覆写为 YES 所以视频区无此问题。
+@interface SidebarWebView : WKWebView
+@end
+@implementation SidebarWebView
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+@end
+
+// ─── SidebarNavDelegate ─────────────────────────────────────────────────
+// 侧栏 WKWebView 导航代理：didFinishNavigation = 页面加载完成。每次
+// loadSidebarHTML 都新建实例并重新赋值 navigationDelegate（对象常驻引用由
+// WKWebView 持有），无跨加载状态，天然防重复。
+@interface SidebarNavDelegate : NSObject <WKNavigationDelegate>
+@end
+@implementation SidebarNavDelegate
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    // 显式触发首绘：setNeedsDisplay 让 WebKit 提交 layer 树（否则首绘被推迟
+    // 到首个 UI 事件，侧边栏图标「点击才出现」）。
+    // unhide 须按当前宽度判断：NoSidebar 模式（sideW==0，layoutViews 已
+    // 隐藏且 frame 宽度为 0）下无条件 hidden=NO 会把侧栏错误地重新显示。
+    if (webView.frame.size.width > 0) { webView.hidden = NO; }
+    [webView setNeedsDisplay:YES];
+    [webView.layer setNeedsDisplay];
+    DarwinEvent ev={0}; ev.evType=EV_SIDEBAR_LOADED; pushEvent(ev);
+}
+@end
+
 void createSidebar(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (sidebarWebView) return;
@@ -449,7 +564,7 @@ void createSidebar(void) {
         [ucc addUserScript:bs];
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.userContentController = ucc;
-        sidebarWebView = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,52,700) configuration:cfg];
+        sidebarWebView = [[SidebarWebView alloc] initWithFrame:NSMakeRect(0,0,52,700) configuration:cfg];
         sidebarWebView.autoresizingMask = NSViewHeightSizable;
         sidebarWebView.hidden = YES;
         [[playerWindow contentView] addSubview:sidebarWebView];
@@ -459,7 +574,17 @@ void createSidebar(void) {
 void loadSidebarHTML(const char* html) {
     NSString *nsHTML = html ? [NSString stringWithUTF8String:html] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (sidebarWebView) [sidebarWebView loadHTMLString:nsHTML baseURL:nil];
+        if (!sidebarWebView) return;
+        // 加载完成通知（方式 b：WKNavigationDelegate——macOS 版 WKWebView 没有
+        // iOS 的 loadHTMLString:completionHandler:）。didFinishNavigation 里显式
+        // 触发首绘（setNeedsDisplay + layer setNeedsDisplay，让 WebKit 提交
+        // layer 树——否则首绘被推迟到首个 UI 事件，侧边栏图标「点击才出现」），
+        // 并推 EV_SIDEBAR_LOADED 让 Go 补推一次状态（loadHTMLString 是异步的，
+        // 启动时的首次 syncSidebarState 此时会被丢弃，camAvailable 等新功能
+        // 图标直到下次状态推送才出现）。对齐 windows NavigationCompletedCallback
+        //（ui_windows_sidebar.go:24-31）与 linux linuxGoSideLoaded 的补推模式。
+        sidebarWebView.navigationDelegate = [[SidebarNavDelegate alloc] init];
+        [sidebarWebView loadHTMLString:nsHTML baseURL:nil];
     });
 }
 
@@ -694,11 +819,33 @@ type DarwinUI struct {
 	wheelCount  int
 	wheelLast   time.Time
 	wheelTimer  *time.Timer
+
+	// teboxInitialFitDone tebox 一次性初始 fit 标记（对齐 windows c3ee5e6 语义）：
+	// 首帧在源尺寸就绪时按流比例设定一次初始窗口尺寸（消除默认 464x780 窗口比例
+	// 黑边与「打开后强行缩一下」），之后恒跳过 fit——用户自管尺寸、拖动不回弹，
+	// Disconnect 重连重置 firstFrameSent 后再次触发的 fit 也被此标记挡住。
+	// 画面适配由 letterbox 受限填满兜底（偏差 ≤10% 轻微拉伸填满、超出居中黑边）。
+	teboxInitialFitDone bool
+
+	// firstFrameCh 首帧适配串行化通道（cap 1，重复触发自动合并）：解码线程经
+	// app.OnFirstFrame 只投递标记，真正的 onFirstFrame（fit + 隐藏遮罩）由
+	// renderLoop 在同一 tick 内、Present 之前串行执行——保证首帧不会被以
+	// fit 前的旧窗口几何先 Present 上屏（消除「拉长 + 黑边 1~2 帧」竞态）。
+	firstFrameCh   chan struct{}
+	overlayDirtyCh chan struct{}
 }
 
 func NewDarwinUI(app *App) *DarwinUI {
-	ui := &DarwinUI{app: app}
-	if app.Controlled {
+	ui := &DarwinUI{
+		app:            app,
+		firstFrameCh:   make(chan struct{}, 1),
+		overlayDirtyCh: make(chan struct{}, 1),
+	}
+	// 窗口尺寸基准：主程序传 -winw/-winh（定尺寸投屏）时优先，0 用各模式默认值。
+	// 与 Run() 的 createPlayerWindow 同一兜底口径。
+	if *flagWinW > 0 && *flagWinH > 0 {
+		ui.baseW, ui.baseH = *flagWinW, *flagWinH
+	} else if app.Controlled {
 		ui.baseW, ui.baseH = 464, 780
 		if matrixScale > 0 && matrixScale < 1.0 {
 			ui.baseW = int(float64(ui.baseW) * matrixScale)
@@ -728,9 +875,17 @@ func (ui *DarwinUI) Run() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() { <-sigCh; C.stopApp() }()
-	app.OnSignalShutdown = func() { C.stopApp() }
+	// 关闭收尾统一入口（幂等）：红点关闭走 EV_WIN_CLOSE → renderLoop → 这里；
+	// 主程序 Stop / SIGINT / SIGTERM 走 stopApp → terminate → windowWillClose
+	// → 同一条链。清理放后台 goroutine（3s 超时强退），不阻塞调用线程。
+	app.OnSignalShutdown = ui.beginCloseCleanup
 
-	C.createPlayerWindow()
+	// 窗口初始尺寸：主程序传 -winw/-winh（定尺寸投屏）时优先；0 用默认竖屏壳子 464x780
+	winW, winH := 464, 780
+	if *flagWinW > 0 && *flagWinH > 0 {
+		winW, winH = *flagWinW, *flagWinH
+	}
+	C.createPlayerWindow(C.int(winW), C.int(winH))
 	C.createSidebar()
 
 	// 启动本地 UDP 排列监听
@@ -744,11 +899,18 @@ func (ui *DarwinUI) Run() {
 	viewPtr := uintptr(C.getMetalView())
 	if viewPtr != 0 {
 		rotated := app.Rotated.Load()
-		var initW, initH int32 = 412, 732
-		if app.Controlled {
+		// MetalRenderer 视频区初始尺寸：定尺寸投屏优先用 -winw/-winh（扣掉侧边栏），
+		// 与窗口初始尺寸一致、无 fit 前的黑边比例偏差；0 用各模式默认值。
+		var initW, initH int32
+		switch {
+		case *flagWinW > 0 && *flagWinH > 0:
+			initW, initH = int32(*flagWinW-ui.sideW), int32(*flagWinH-darwinNavBarH)
+		case app.Controlled:
 			initW, initH = int32(ui.baseW), int32(ui.baseH)
-		} else if app.Landscape {
+		case app.Landscape:
 			initW, initH = 900, 600
+		default:
+			initW, initH = 412, 732
 		}
 		ren, err := NewMetalRenderer(viewPtr, int(initW), int(initH), rotated, *flagFill)
 		if err != nil {
@@ -760,12 +922,24 @@ func (ui *DarwinUI) Run() {
 		}
 	}
 
-	app.OnFirstFrame = func() { go ui.onFirstFrame() }
+	// 首帧适配串行化：解码线程只向 firstFrameCh 投递标记（cap 1，重复触发自动
+	// 合并），真正的 onFirstFrame 由 renderLoop 在同一 tick 内、Present 之前串行
+	// 执行。裸 go ui.onFirstFrame() 会与 renderLoop 的 16ms tick 并发——首帧可能
+	// 在 fit 完成前就被以旧窗口几何 Present 上屏（拉长 + 黑边 1~2 帧后才对齐）。
+	app.OnFirstFrame = func() {
+		select {
+		case ui.firstFrameCh <- struct{}{}:
+		default:
+		}
+	}
 	app.ClipboardWriter = func(text string) {
 		darwinWriteClipboard(text)
 	}
 	app.OnConnStateChange = func(state, retry int) {
-		ui.updateConnOverlay(state, retry)
+		select {
+		case ui.overlayDirtyCh <- struct{}{}:
+		default:
+		}
 		ui.syncSidebarState()
 	}
 	app.OnScreenshot = func() { ui.onScreenshot() }
@@ -797,7 +971,8 @@ func (ui *DarwinUI) Run() {
 	}
 
 	C.runAppLoop()
-	app.Disconnect()
+	// runAppLoop 返回即 NSApp run 退出（windowWillClose 已触发清理收尾，
+	// 见 ui_darwin_close.go）——此处原有一行死代码 app.Disconnect() 已移除。
 }
 
 // ─── Render loop ────────────────────────────────────────────────────────
@@ -832,6 +1007,21 @@ func (ui *DarwinUI) processEvents() {
 			ui.baseH = int(ev.height)
 			ui.mu.Unlock()
 			ui.layoutChildren()
+		case C.EV_WIN_CLOSE:
+			// 红点关闭：C 侧 windowWillClose 已先 orderOut（窗口立即消失），
+			// 这里接清理收尾——与信号路径（OnSignalShutdown）统一收敛到
+			// beginCloseCleanup：Shutdown 级清理 + Disconnect + 完成即退
+			// （3s 超时兜底），见 ui_darwin_close.go。此处非阻塞，直接调用。
+			ui.beginCloseCleanup()
+		case C.EV_KEY_TEXT:
+			// IME 确认文本（中文选字上屏等）：从暂存区取 UTF-8 文本走 SendText
+			// （链路见 ui_darwin_textinput.go）
+			ui.handleTextInput()
+		case C.EV_SIDEBAR_LOADED:
+			// 侧栏页面加载完成：补推状态（启动时首次 syncSidebarState 早于
+			// 异步 load 完成会被丢弃，cam 等新功能图标依赖这次补推）。
+			// 此处渲染线程上下文，evalSidebarJS 内部已 dispatch 到主线程。
+			ui.syncSidebarState()
 		case C.EV_NAV_BACK:
 			ui.app.SendCmd(CmdAndroidKey, KeyBack)
 		case C.EV_NAV_HOME:

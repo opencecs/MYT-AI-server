@@ -41,6 +41,22 @@ func TestQueryDevicePublicViaGateway(t *testing.T) {
 	}
 }
 
+// TestQueryDevicePublicHostEqualsDeviceID 公网 WS 回调 host==deviceID 时同样走网关补拉。
+func TestQueryDevicePublicHostEqualsDeviceID(t *testing.T) {
+	s, notifyCount := newServiceForQueryTest(t)
+	s.SetPublicListAndroids(func(deviceID string) ([]config.AndroidInfo, error) {
+		return []config.AndroidInfo{{ID: "c2", Name: "myt-2", Status: "running", IndexNum: 2, DeviceID: deviceID, IP: deviceID}}, nil
+	})
+	s.QueryDevice("pub2", "pub2")
+	got := s.configManager.GetAndroidsByDevice("pub2")
+	if len(got) != 1 || got[0].ID != "c2" {
+		t.Fatalf("公网 WS host==deviceID 补拉结果应落缓存，实际 %v", got)
+	}
+	if *notifyCount == 0 {
+		t.Fatal("补拉成功后应触发 onUpdated 通知")
+	}
+}
+
 // TestQueryDevicePublicNoInjector 未注入网关查询（本地模式形态）时维持 no-op。
 func TestQueryDevicePublicNoInjector(t *testing.T) {
 	s, notifyCount := newServiceForQueryTest(t)

@@ -1,12 +1,15 @@
-import { useState } from 'react'
+// VPC 授权规则面板。
+
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link2, Ban } from 'lucide-react'
+import { Link2, Ban, Search } from 'lucide-react'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcGroup, VpcNodeRule, AndroidInfo } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import TooltipCell from '../../../components/TooltipCell'
-import { useConfirm } from '../../../hooks/useConfirm'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import { showToast } from '../../../components/ui/Toast'
+import TooltipCell from '../../../components/device/TooltipCell'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
 import SectionCard from '../shared/SectionCard'
 import EmptyState from '../shared/EmptyState'
 import AssignVpcModal from './AssignVpcModal'
@@ -18,11 +21,24 @@ interface Props {
   onRefresh: () => void
 }
 
+/** VPC 授权规则面板：容器 ↔ VPC 的分配规则管理。 */
 function VpcRulesSection({ selectedIP, groups, rules, onRefresh }: Props) {
   const { t } = useTranslation()
   const [selectedRules, setSelectedRules] = useState<VpcNodeRule[]>([])
   const [showAssign, setShowAssign] = useState(false)
   const [assignLoading, setAssignLoading] = useState(false)
+  // 规则表搜索：匹配云机名 / 云机IP / 节点别名 / 容器备注，大小写不敏感；只收窄可见列表
+  const [rulesSearch, setRulesSearch] = useState('')
+  const { notes: androidNotes } = useAndroidNotes()
+  const filteredRules = useMemo(() => {
+    const kw = rulesSearch.trim().toLowerCase()
+    if (!kw) return rules
+    return rules.filter(r =>
+      r.containerName.toLowerCase().includes(kw) ||
+      r.containerIP.toLowerCase().includes(kw) ||
+      r.vpcRemarks.toLowerCase().includes(kw) ||
+      (androidNotes[r.containerID] || '').toLowerCase().includes(kw))
+  }, [rules, rulesSearch, androidNotes])
   const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const openAssign = () => setShowAssign(true)
@@ -127,6 +143,12 @@ function VpcRulesSection({ selectedIP, groups, rules, onRefresh }: Props) {
             <span className="text-[11px] text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full">{t('vpc:rule.selected', { count: selectedRules.length })}</span>
           </>
         )}
+        <div className="relative ml-auto w-56">
+          <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+          <input type="text" value={rulesSearch} onChange={e => setRulesSearch(e.target.value)}
+            placeholder={t('vpc:rule.searchRule')}
+            className="w-full text-xs pl-7 pr-2 py-1.5 bg-gray-50 border border-gray-200 rounded-lg outline-none focus:border-blue-400 placeholder:text-gray-300" />
+        </div>
       </div>
 
       {rules.length === 0 ? (
@@ -142,7 +164,9 @@ function VpcRulesSection({ selectedIP, groups, rules, onRefresh }: Props) {
           <div className="grid grid-cols-[30px_1fr_110px_1fr_1fr_230px] gap-x-3 px-4 py-2 text-[11px] text-gray-400 bg-gray-50/70 font-medium text-center border-b border-gray-100">
             <span></span><span>{t('vpc:rule.colMachineName')}</span><span>{t('vpc:rule.colMachineIP')}</span><span>{t('vpc:rule.colSourceGroup')}</span><span>{t('vpc:rule.colNodeAlias')}</span><span>{t('table.action')}</span>
           </div>
-          {rules.map(r => (
+          {filteredRules.length === 0 ? (
+            <div className="text-xs text-gray-300 text-center py-6">{t('vpc:rule.noMatch')}</div>
+          ) : filteredRules.map(r => (
             <div key={r.id} className={`grid grid-cols-[30px_1fr_110px_1fr_1fr_230px] gap-x-3 px-4 py-2 border-t border-gray-50 hover:bg-gray-50/60 transition-colors items-center text-center ${r.enabled === false ? 'opacity-60' : ''}`}>
               <input type="checkbox" checked={selectedRules.some(s => s.id === r.id)} onChange={() => toggleRule(r)} className="w-3 h-3" />
               <div className="flex items-center justify-center gap-1.5 min-w-0">

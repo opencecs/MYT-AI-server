@@ -54,10 +54,11 @@ static const char psSource[] =
     "  return tex.Sample(samp, i.uv);"
     "}";
 
-/* NV12 pixel shader：业界做法——GPU 硬解零拷贝直渲染，不做逐帧 CPU 回读检测
-   （mpv/VLC 同款；frameClassify 的 Map stall 是 GPU 优势元凶，已删）。
-   UV=0 中性修复：D3D11VA 偶发吐 UV=0 半帧时，逐像素视为中性色度（灰度显示）
-   而非纯绿。limited-range NV12 合法 UV 不为 0，正常帧零误伤。零 CPU 开销。 */
+/* NV12 pixel shader（BT.601 limited-range YUV → RGB，与 ffdecode sws_scale 及 nv12ToBGRA 一致）：
+   UV=0 中性修复：D3D11VA 偶发吐 UV=0 半帧时，逐像素视为中性色度（灰度显示）而非纯绿。
+   注：DXGI B8G8R8A8_UNORM RTV 的 SV_TARGET 始终接收标准 (R,G,B,A) 顺序，硬件自动按格式排布字节；
+   旧版误把 d=V / e=U 颠倒并反写 float4(b,g,r,1)，导致 R 通道 V 增益偏大 +26%、G 通道 U/V 系数互换
+   （肤色/暖色明显泛黄）、B 通道发暗。此处修正为标准 BT.601 limited 公式并 saturate 限幅。 */
 static const char nv12PsSource[] =
     "Texture2DArray<float> yPlane : register(t0);"
     "Texture2DArray<float2> uvPlane : register(t1);"
@@ -66,17 +67,40 @@ static const char nv12PsSource[] =
     "float4 main(PSInput i) : SV_TARGET {"
     "  float y = yPlane.Sample(samp, float3(i.uv, 0));"
     "  float2 uv = uvPlane.Sample(samp, float3(i.uv, 0));"
-    "  if (uv.x < 0.01 && uv.y < 0.01) { uv = float2(0.50196, 0.50196); }"
-    "  float c = (y - 0.0627) * 1.164383;"
-    "  float d = uv.y - 0.50196;"
-    "  float e = uv.x - 0.50196;"
-    "  float r = c + 1.596027 * e;"
-    "  float g = c - 0.391762 * d - 0.812968 * e;"
-    "  float b = c + 2.017232 * d;"
-    "  return float4(b, g, r, 1.0);"
+    "  if (uv.x < 0.01 && uv.y < 0.01) { uv = float2(0.501961, 0.501961); }"
+    "  float c = (y - 0.062745) * 1.164383;"
+    "  float u = uv.x - 0.501961;"
+    "  float v = uv.y - 0.501961;"
+    "  float r = c + 1.596027 * v;"
+    "  float g = c - 0.391762 * u - 0.812968 * v;"
+    "  float b = c + 2.017232 * u;"
+    "  return float4(saturate(r), saturate(g), saturate(b), 1.0);"
+    "}";
+
+/* NV12 pixel shader（BT.709 limited-range YUV → RGB）：匹配设备端 720p/1080p BT.709 RTSP 流。 */
+static const char nv12PsSource709[] =
+    "Texture2DArray<float> yPlane : register(t0);"
+    "Texture2DArray<float2> uvPlane : register(t1);"
+    "SamplerState samp : register(s0);"
+    "struct PSInput { float4 pos : SV_POSITION; float2 uv : TEXCOORD; };"
+    "float4 main(PSInput i) : SV_TARGET {"
+    "  float y = yPlane.Sample(samp, float3(i.uv, 0));"
+    "  float2 uv = uvPlane.Sample(samp, float3(i.uv, 0));"
+    "  if (uv.x < 0.01 && uv.y < 0.01) { uv = float2(0.501961, 0.501961); }"
+    "  float c = (y - 0.062745) * 1.164383;"
+    "  float u = uv.x - 0.501961;"
+    "  float v = uv.y - 0.501961;"
+    "  float r = c + 1.792741 * v;"
+    "  float g = c - 0.213249 * u - 0.532909 * v;"
+    "  float b = c + 2.112402 * u;"
+    "  return float4(saturate(r), saturate(g), saturate(b), 1.0);"
     "}";
 
 /* ─── Renderer State ──────────────────────────────────────────────────────── */
+
+/* 三槽 copyTex：解码线程拷入、UI 线程绘制，选槽避开 drawnSlot 与最近 copySlot
+   （防止覆写正在显示的画面或坏帧丢弃后污染 Represent/Resize 重绘源）。 */
+#define COPY_SLOT_COUNT 3
 
 typedef struct {
     CRITICAL_SECTION         cs;       /* protects all D3D11 operations */
@@ -89,6 +113,8 @@ typedef struct {
     ID3D11VertexShader*      vs;
     ID3D11PixelShader*       ps;
     ID3D11PixelShader*       nv12ps;
+    ID3D11PixelShader*       nv12ps709;
+    int                      colorMatrix; /* 0=BT.601 limited（默认）, 1=BT.709 limited */
     ID3D11InputLayout*       inputLayout;
     ID3D11SamplerState*      sampler;
     ID3D11Buffer*            vertexBuf;
@@ -109,13 +135,12 @@ typedef struct {
     int                      drawW, drawH, offX, offY;
     volatile long            pendingFrame;   /* 1 = new frame ready to present */
     volatile long            hasEverRendered;/* 1 = at least one frame has been drawn successfully */
-    /* 双槽 copyTex：解码线程拷入、UI 线程绘制，轮换使用（mpv copy_tex 模式）
-       每槽独立记录尺寸（分辨率变化时两槽都要重建，共用全局尺寸会导致第二槽
-       尺寸不匹配时误判“已匹配”不重建 → 拷贝失败 → 黑屏/花屏） */
-    ID3D11Texture2D*         copyTex[2];
-    ID3D11ShaderResourceView* srvCopyY[2];
-    ID3D11ShaderResourceView* srvCopyUV[2];
-    int                      copyTexW[2], copyTexH[2];
+    /* 三槽 copyTex：解码线程拷入、UI 线程绘制，选槽避开 drawnSlot 与 copySlot
+       每槽独立记录尺寸（分辨率变化时各槽分别重建，互不干扰） */
+    ID3D11Texture2D*         copyTex[COPY_SLOT_COUNT];
+    ID3D11ShaderResourceView* srvCopyY[COPY_SLOT_COUNT];
+    ID3D11ShaderResourceView* srvCopyUV[COPY_SLOT_COUNT];
+    int                      copyTexW[COPY_SLOT_COUNT], copyTexH[COPY_SLOT_COUNT];
     int                      copySlot;       /* 最近一次拷入的槽位（-1=尚无） */
     /* 纹理回读 staging：单例惰性重建（NV12，D3D11_USAGE_STAGING + CPU_ACCESS_READ，
        BindFlags=0，mpv ra_d3d11.c:492-505 同款）。screenshot 控制接口
@@ -132,6 +157,7 @@ typedef struct {
        惰性创建一次复用。 */
     ID3D11Texture2D*         lumaProbeTex;
     int                      drawnSlot;      /* 最近一次绘制的槽位（-1=尚无） */
+    int                      useVSync;       /* 0=Present(0,0) FLIP_DISCARD 不长持锁；1=MYT_VSYNC=1 回退 Present(1,0) */
     volatile ULONGLONG       lastDrawTick;   /* 最近一次 Draw 的 tick（Represent 节流） */
 } D3D11Renderer;
 
@@ -157,7 +183,10 @@ static void computeLetterbox(D3D11Renderer* r) {
         return;
     }
     int effW = r->srcW, effH = r->srcH;
-    if (r->rotated && r->srcW >= r->srcH) { effW = r->srcH; effH = r->srcW; }
+    /* rotated 字段存 RotMode 三态（0=不转 1=横帧转 2=竖帧转，与 Go 侧
+       rotation_mode.go 对齐；旧调用 0/1 语义不变）。 */
+    if ((r->rotated == 1 && r->srcW >= r->srcH) ||
+        (r->rotated == 2 && r->srcW < r->srcH)) { effW = r->srcH; effH = r->srcW; }
 
     r->drawW = 0; r->drawH = 0; r->offX = 0; r->offY = 0;
     if (effW <= 0 || effH <= 0) return;
@@ -206,15 +235,28 @@ static void updateVertices(D3D11Renderer* r) {
     float b = -(offY + drawH) / winH * 2.0f + 1.0f;
 
     Vertex verts[6];
-    if (!r->rotated || r->srcW < r->srcH) {
+    if (!(r->rotated == 1 && r->srcW >= r->srcH) && !(r->rotated == 2 && r->srcW < r->srcH)) {
         verts[0] = {l, t, 0, 0};
         verts[1] = {ri, t, 1, 0};
         verts[2] = {l, b, 0, 1};
         verts[3] = {ri, t, 1, 0};
         verts[4] = {ri, b, 1, 1};
         verts[5] = {l, b, 0, 1};
+    } else if (r->rotated == 2 && r->srcW < r->srcH) {
+        /* RotMode 2 (tebox portrait-frame upright): 90 deg counter-clockwise.
+           2026-11-14 user-tested: CW direction was wrong, flipped to CCW.
+           UV mapping: TL->(1,0) TR->(1,1) BL->(0,0) BR->(0,1) - source
+           frame top edge lands on the display left edge. */
+        verts[0] = {l, t, 1, 0};
+        verts[1] = {ri, t, 1, 1};
+        verts[2] = {l, b, 0, 0};
+        verts[3] = {ri, t, 1, 1};
+        verts[4] = {ri, b, 0, 1};
+        verts[5] = {l, b, 0, 0};
     } else {
-        /* 90° clockwise rotation: landscape → portrait */
+        /* RotMode 1 (V3 landscape-frame upright): 90 deg clockwise rotation:
+           landscape -> portrait. Unchanged (inverse of GDI rotateBGRA90CW
+           and the rotated branch of scaleMouseCoords). */
         verts[0] = {l, t, 0, 1};
         verts[1] = {ri, t, 0, 0};
         verts[2] = {l, b, 1, 1};
@@ -336,6 +378,13 @@ static int initRenderer(D3D11Renderer* r) {
             logMsg("[initRenderer] nv12ps=0x%p\n", (void*)r->nv12ps);
             nv12Blob->Release();
         }
+        ID3DBlob* nv12Blob709 = NULL;
+        D3DCompile(nv12PsSource709, sizeof(nv12PsSource709)-1, NULL, NULL, NULL, "main", "ps_5_0", 0, 0, &nv12Blob709, NULL);
+        if (nv12Blob709) {
+            r->device->CreatePixelShader(nv12Blob709->GetBufferPointer(), nv12Blob709->GetBufferSize(), NULL, &r->nv12ps709);
+            logMsg("[initRenderer] nv12ps709=0x%p\n", (void*)r->nv12ps709);
+            nv12Blob709->Release();
+        }
     }
 
     D3D11_INPUT_ELEMENT_DESC ied[] = {
@@ -449,6 +498,13 @@ R_API void* D3D11R_CreateWithDevice(void* hWnd, void* existingDevice) {
     r->lbStale = 1;
     r->copySlot = -1;
     r->drawnSlot = -1;
+    {
+        char vsyncEnv[16] = {0};
+        DWORD n = GetEnvironmentVariableA("MYT_VSYNC", vsyncEnv, sizeof(vsyncEnv));
+        if (n > 0 && (strcmp(vsyncEnv, "1") == 0 || strcmp(vsyncEnv, "true") == 0)) {
+            r->useVSync = 1;
+        }
+    }
 
     RECT rc;
     GetClientRect(r->hWnd, &rc);
@@ -538,7 +594,7 @@ R_API void* D3D11R_CreateWithDevice(void* hWnd, void* existingDevice) {
     if (r->rtv && r->ctx) {
         float black[4] = {0, 0, 0, 1};
         r->ctx->ClearRenderTargetView(r->rtv, black);
-        HRESULT pr = r->swapChain->Present(1, 0);
+        HRESULT pr = r->swapChain->Present(r->useVSync ? 1 : 0, 0);
         if (FAILED(pr)) {
             logMsg("[D3D11R_CreateWithDevice] initial Present failed: hr=0x%08X\n", (unsigned)pr);
         }
@@ -563,7 +619,7 @@ R_API void D3D11R_Destroy(void* handle) {
        Destroy 用 Enter（可等），Present 用 TryEnter（不可等，跳过本帧），
        保证 Destroy 不会在 Present 中途释放资源。 */
     EnterCriticalSection(&r->cs);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < COPY_SLOT_COUNT; i++) {
         if (r->srvCopyY[i]) r->srvCopyY[i]->Release();
         if (r->srvCopyUV[i]) r->srvCopyUV[i]->Release();
         if (r->copyTex[i]) r->copyTex[i]->Release();
@@ -579,6 +635,7 @@ R_API void D3D11R_Destroy(void* handle) {
     if (r->vs) r->vs->Release();
     if (r->ps) r->ps->Release();
     if (r->nv12ps) r->nv12ps->Release();
+    if (r->nv12ps709) r->nv12ps709->Release();
     if (r->rtv) r->rtv->Release();
     if (r->swapChain) r->swapChain->Release();
     if (r->ctx1) r->ctx1->Release();
@@ -703,7 +760,7 @@ R_API void D3D11R_Resize(void* handle, int w, int h) {
             r->ctx->RSSetViewports(1, &vp);
             r->ctx->IASetInputLayout(r->inputLayout);
             r->ctx->VSSetShader(r->vs, NULL, 0);
-            r->ctx->PSSetShader(r->nv12ps, NULL, 0);
+            r->ctx->PSSetShader((r->colorMatrix == 1 && r->nv12ps709) ? r->nv12ps709 : r->nv12ps, NULL, 0);
             ID3D11ShaderResourceView* srvs[2] = { r->srvCopyY[r->drawnSlot], r->srvCopyUV[r->drawnSlot] };
             r->ctx->PSSetShaderResources(0, 2, srvs);
             r->ctx->PSSetSamplers(0, 1, &r->sampler);
@@ -740,7 +797,7 @@ R_API void D3D11R_Resize(void* handle, int w, int h) {
     } else if (r->rtv && r->ctx) {
         /* Redraw failed or no frame to redraw — present the black buffer immediately
            so no uninitialized (green) content is ever shown. */
-        HRESULT pr = r->swapChain->Present(1, 0);
+        HRESULT pr = r->swapChain->Present(r->useVSync ? 1 : 0, 0);
         if (FAILED(pr)) {
             logMsg("[DLL Resize] Present(black) failed: hr=0x%08X\n", (unsigned)pr);
         }
@@ -754,7 +811,7 @@ R_API void D3D11R_Resize(void* handle, int w, int h) {
 /* ensureCopySlot 创建/重建指定槽位的 NV12 copyTex + 双 SRV（D3D11.3 PlaneSlice）
    尺寸检查按槽位独立进行（转屏时两个槽位分别重建，互不干扰）。 */
 static int ensureCopySlot(D3D11Renderer* r, int slot, int frameW, int frameH) {
-    if (slot < 0 || slot > 1) return -1;
+    if (slot < 0 || slot >= COPY_SLOT_COUNT) return -1;
 
     if (r->copyTex[slot] && r->copyTexW[slot] == frameW && r->copyTexH[slot] == frameH &&
         r->srvCopyY[slot] && r->srvCopyUV[slot]) {
@@ -809,7 +866,7 @@ static int ensureCopySlot(D3D11Renderer* r, int slot, int frameW, int frameH) {
 /* drawSlotInternal 绘制指定槽位（调用方必须持有 cs）。 */
 static int drawSlotInternal(D3D11Renderer* r, int slot, int frameW, int frameH) {
     if (!r->rtv || !r->ctx) return -1;
-    if (slot < 0 || slot > 1) return -1;
+    if (slot < 0 || slot >= COPY_SLOT_COUNT) return -1;
     if (!r->srvCopyY[slot] || !r->srvCopyUV[slot]) return -1;
 
     if (r->srcW != frameW || r->srcH != frameH) {
@@ -828,7 +885,7 @@ static int drawSlotInternal(D3D11Renderer* r, int slot, int frameW, int frameH) 
 
     r->ctx->IASetInputLayout(r->inputLayout);
     r->ctx->VSSetShader(r->vs, NULL, 0);
-    r->ctx->PSSetShader(r->nv12ps, NULL, 0);
+    r->ctx->PSSetShader((r->colorMatrix == 1 && r->nv12ps709) ? r->nv12ps709 : r->nv12ps, NULL, 0);
     /* t0=当前帧 Y, t1=当前帧 UV。shader 逐像素 UV<0.01 视为中性 128（D3D11VA
        偶发半帧 → 灰度显示），零 CPU Map 回读，GPU 硬解优势释放。 */
     ID3D11ShaderResourceView* srvs[2] = { r->srvCopyY[slot], r->srvCopyUV[slot] };
@@ -870,8 +927,16 @@ R_API int D3D11R_CopyTexture(void* handle, void* texture, int subIdx, int frameW
     }
     if (texDevice) texDevice->Release();
 
-    /* 双槽轮换：下一次写入与最近绘制的槽位错开，避免与 UI 线程 Draw 竞争同一纹理 */
-    int slot = (r->copySlot + 1) % 2;
+    /* 三槽轮换：跳过当前已展示/重绘源 drawnSlot 以及刚写入可能仍在 pending 的 copySlot，
+       确保既不覆写 UI 正在读取的槽位，也不在坏帧/黑帧丢弃后污染 drawnSlot。 */
+    int slot = (r->copySlot + 1) % COPY_SLOT_COUNT;
+    for (int i = 0; i < COPY_SLOT_COUNT; i++) {
+        int cand = (r->copySlot + 1 + i) % COPY_SLOT_COUNT;
+        if (cand != r->drawnSlot && cand != r->copySlot) {
+            slot = cand;
+            break;
+        }
+    }
     if (ensureCopySlot(r, slot, frameW, frameH) != 0) {
         LeaveCriticalSection(&r->cs);
         return -1;
@@ -934,7 +999,7 @@ R_API int D3D11R_ReadSlot(void* handle, int slot, int frameW, int frameH,
                           int* outW, int* outH, int* outRowPitch) {
     D3D11Renderer* r = (D3D11Renderer*)handle;
     if (!r || !r->device || !r->ctx) return -1;
-    if (slot < 0 || slot > 1 || frameW <= 0 || frameH <= 0 || !outBuf) return -1;
+    if (slot < 0 || slot >= COPY_SLOT_COUNT || frameW <= 0 || frameH <= 0 || !outBuf) return -1;
     if (outBufSize < frameW * frameH * 3 / 2) return -1;
 
     EnterCriticalSection(&r->cs);
@@ -1008,7 +1073,7 @@ static int uvProbeStaging(D3D11Renderer* r) {
 R_API int D3D11R_UvProbeSlot(void* handle, int slot, int frameW, int frameH) {
     D3D11Renderer* r = (D3D11Renderer*)handle;
     if (!r || !r->device || !r->ctx) return -1;
-    if (slot < 0 || slot > 1 || frameW <= 0 || frameH <= 0) return -1;
+    if (slot < 0 || slot >= COPY_SLOT_COUNT || frameW <= 0 || frameH <= 0) return -1;
 
     EnterCriticalSection(&r->cs);
     if (!r->copyTex[slot] || r->copyTexW[slot] != frameW || r->copyTexH[slot] != frameH) {
@@ -1092,7 +1157,7 @@ static int lumaProbeStaging(D3D11Renderer* r) {
 R_API int D3D11R_LumaProbeSlot(void* handle, int slot, int frameW, int frameH) {
     D3D11Renderer* r = (D3D11Renderer*)handle;
     if (!r || !r->device || !r->ctx) return -1;
-    if (slot < 0 || slot > 1 || frameW <= 0 || frameH <= 0) return -1;
+    if (slot < 0 || slot >= COPY_SLOT_COUNT || frameW <= 0 || frameH <= 0) return -1;
 
     EnterCriticalSection(&r->cs);
     if (!r->copyTex[slot] || r->copyTexW[slot] != frameW || r->copyTexH[slot] != frameH) {
@@ -1228,7 +1293,7 @@ R_API int D3D11R_Represent(void* handle) {
         }
         if (ret == 0) {
             InterlockedExchange(&r->pendingFrame, 0);
-            HRESULT pr = r->swapChain->Present(1, 0);
+            HRESULT pr = r->swapChain->Present(r->useVSync ? 1 : 0, 0);
             if (pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) {
                 ret = 1;
             } else if (FAILED(pr)) {
@@ -1270,7 +1335,7 @@ R_API int D3D11R_Present(void* handle) {
         if (r->rtv && r->ctx) {
             float black[4] = {0, 0, 0, 1};
             r->ctx->ClearRenderTargetView(r->rtv, black);
-            pr = r->swapChain->Present(1, 0);
+            pr = r->swapChain->Present(r->useVSync ? 1 : 0, 0);
         }
         LeaveCriticalSection(&r->cs);
         if (pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) return 1;
@@ -1290,7 +1355,9 @@ R_API int D3D11R_Present(void* handle) {
         return -1;
     }
 
-    HRESULT pr = r->swapChain->Present(1, 0);
+    /* FLIP_DISCARD 下 DWM 负责无撕裂合成：默认 Present(0,0) 避免等待 VSync 16ms
+       期间长持 r->cs 阻塞解码线程 CopyTexture；设 MYT_VSYNC=1 可回退 Present(1,0)。 */
+    HRESULT pr = r->swapChain->Present(r->useVSync ? 1 : 0, 0);
 
     /* FLIP_DISCARD + BufferCount=2: double-buffered. After Present, back buffer
        content is undefined (discarded). The next RenderBGRA/RenderSlot will
@@ -1335,6 +1402,15 @@ R_API void D3D11R_SetFill(void* handle, int fill) {
         r->fill = fill;
         r->lbStale = 1;
     }
+    LeaveCriticalSection(&r->cs);
+}
+
+/* Set NV12 YUV->RGB color matrix: 0=BT.601 limited (default), 1=BT.709 limited. */
+R_API void D3D11R_SetColorMatrix(void* handle, int matrix) {
+    D3D11Renderer* r = (D3D11Renderer*)handle;
+    if (!r) return;
+    EnterCriticalSection(&r->cs);
+    r->colorMatrix = (matrix == 1) ? 1 : 0;
     LeaveCriticalSection(&r->cs);
 }
 

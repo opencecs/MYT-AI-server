@@ -15,8 +15,10 @@ export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"
 # 确保 Windows Go 工具链和 Go 工具在 PATH 中（Git Bash/sh 模式下可能缺失）：
 # - $HOME/go/bin（wails3 等 Go 工具）
 # - C:/Program Files/Go/bin（go 工具链本体）
+# - /usr/local/bin（macOS 上非 homebrew 安装的 npm/node 可能在此）
 for d in "$HOME/go/bin" \
-         "/c/Program Files/Go/bin" "/mnt/c/Program Files/Go/bin" "C:/Program Files/Go/bin"; do
+         "/c/Program Files/Go/bin" "/mnt/c/Program Files/Go/bin" "C:/Program Files/Go/bin" \
+         "/usr/local/bin"; do
   [ -d "$d" ] && export PATH="$PATH:$d"
 done
 
@@ -30,17 +32,16 @@ fi
 cd "$PROJECT_DIR"
 
 # 构建投屏播放器子模块 go_legacy 并复制到 embedded/（保证子模块改动生效）
-# macOS 走 build_macos.sh（含 dylib）；子模块不存在时跳过（需自备 embedded/ 产物）
+# macOS 走 build_macos.sh（含 dylib），Windows 走 build_player_windows.sh（纯 Go）；
+# 子模块不存在时跳过（需自备 embedded/ 产物）
 mkdir -p "${PROJECT_DIR}/embedded"
 if [ -d "${PROJECT_DIR}/../myt-client-player" ]; then
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*|Windows_NT)
-      # Windows：编译 go_legacy.exe 并复制到 embedded/（wails3 dev embed 依赖）
-      (cd "${PROJECT_DIR}/../myt-client-player" && go build -tags production -trimpath -ldflags="-w -s -H windowsgui" -o go_legacy.exe .)
-      cp -f "${PROJECT_DIR}/../myt-client-player/go_legacy.exe" "${PROJECT_DIR}/embedded/go_legacy.exe"
-      ;;
     Darwin)
       bash "${PROJECT_DIR}/../myt-client-player/scripts/build_macos.sh"
+      ;;
+    *)
+      bash "${SCRIPT_DIR}/build_player_windows.sh"
       ;;
   esac
 fi
@@ -93,6 +94,8 @@ case "$PLATFORM" in
   Darwin|darwin|macos|mac|*)
     # 杀掉旧客户端进程
     pkill -f "myt.dev.app/Contents/MacOS/myt" 2>/dev/null || true
+    # 连坐：杀掉上次投屏残留的播放器进程（进程名 go_legacy 为本播放器专属，不会误伤）
+    pkill -f go_legacy 2>/dev/null || true
 
     # 释放 vite 开发服务器端口
     VITE_PORT=9245

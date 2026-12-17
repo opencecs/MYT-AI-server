@@ -1,3 +1,5 @@
+// 容器网络概览区（VPC 弹窗内嵌）。
+
 import { useTranslation } from 'react-i18next'
 import { VpcNodeRule } from '../../../types/index'
 

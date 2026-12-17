@@ -4,8 +4,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -14,53 +12,19 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// camEncoder 自研推流器（推流唯一路径，WindowsPusher 已退役）。
-// 数据流：ffmpeg(dshow MJPEG 1280x720 采集 → full-range 数值直通 → libx264)
-//
-//	→ Annex-B stdout → AU 拆分 → TLV 组帧 → 设备 camera TCP 口
-//
-// 协议时序按真实抓包复刻（2026-08-28 假设备 5MB dump）：
-//
-//	hello(seq=1, 等 ack 'f' 5s) → ffmpeg 启动 → SPS/PPS 消息(seq=2) →
-//	设备 RPC100 应答(真实分辨率)+补发 SPS/PPS(seq=3) → 帧消息(seq≥4)
-//
-// 色彩（WP 复刻结论）：WP 的 sws_getContext(dst=yuv420p) 因 yuvj420p→yuv420p
-// 同布局走直通、不压缩 range（高亮直铺到 255，直方图实证），输出 = full 数值
-// + yuv420p 编码 + 无色彩 VUI；legacy 模式用 format=yuv420p 复刻同行为，
-// 并在 Go 侧剥掉 x264 传播的 full-range VUI（stripSpsVui）。
-type camEncoder struct {
-	cp      *CameraPusher
-	conn    net.Conn
-	writeMu sync.Mutex
-	seq     int32 // 我方消息 seq 计数器（hello 占 1，SPS/PPS 起从 2）
-
-	helloCh chan struct{} // hello ack 校验通过后 close
-	sizeCh  chan struct{} // 从 stderr 解析到摄像头真实分辨率后 close
-
-	mu     sync.Mutex
-	spsPPS []byte // 缓存 Annex-B SPS+PPS（RPC100 应答时补发）
-	camW   int32
-	camH   int32
-
-	// chromaMode 色彩模式，默认 legacy（= WindowsPusher 真实复刻，全量对齐基准）：
-	// legacy  = 1280x720 + full-range 数值直通（不压缩）+ 剥掉色彩 VUI——
-	//           抓包实证的 WP 原始输出（旧"limited 压缩"结论有误）；
-	// full    = full-range 直通 + full VUI（读 VUI 的镜像按 full 解释）；
-	// limited = 混合流（Y full + UV 压 16-240）——个别镜像的逃生门。
-	// 可经 %TEMP%/myt-cam/chroma_<ip>_<port>.txt 按坑位覆盖，见 loadChromaMode。
-	chromaMode string
-}
+// camEncoder 结构体 → 已移至 camera_push_encoder_proto.go（平台共享）
 
 // loadChromaMode 读色彩模式覆盖，优先级：
-// %TEMP%/myt-cam/chroma_<ip>_<port>.txt（按坑位） > chroma_<ip>.txt > chroma.txt > 默认 legacy。
+// %TEMP%/myt-cam/chroma_<ip>_<port>.txt（按坑位） > chroma_<ip>.txt > chroma.txt > 默认 tv。
+// 默认 tv（Limited Range BT.601，Y 16-235 + UV 16-240）：匹配设备端 TLV 解码管线
+// （无视 VUI、按 Android 默认 limited BT.601 解释），避免 legacy 全范围直通被按
+// limited 解码导致暗部死黑发暗与色度过饱和发黄。
 // 必须带端口：一台宿主机多个坑位共享同一 IP，仅按 IP 区分不了坑位。
 func (e *camEncoder) loadChromaMode(deviceIP string, tcpPort int) {
-	e.chromaMode = "legacy"
+	e.chromaMode = "tv"
 	base := filepath.Join(os.TempDir(), "myt-cam")
 	port := strconv.Itoa(tcpPort)
 	for _, name := range []string{
@@ -70,7 +34,7 @@ func (e *camEncoder) loadChromaMode(deviceIP string, tcpPort int) {
 	} {
 		if b, err := os.ReadFile(filepath.Join(base, name)); err == nil {
 			m := strings.TrimSpace(string(b))
-			if m == "legacy" || m == "full" || m == "limited" {
+			if m == "legacy" || m == "full" || m == "limited" || m == "tv" {
 				e.chromaMode = m
 				break
 			}
@@ -88,13 +52,20 @@ func (e *camEncoder) loadChromaMode(deviceIP string, tcpPort int) {
 // （实测踩坑；WP 内嵌 ffmpeg 3.4 对帧率协商宽松所以当年没炸）。
 // 真实分辨率从 stderr 解析后经 RPC100 回报设备（WP 同款行为）。
 // chromaMode=limited 时经 lut 滤镜把色度压到 16-240（混合流）。
-func (e *camEncoder) encoderFFmpegArgs(camName string, bitrate int) []string {
+// dshowFFmpegArgs 构造 dshow 采集 + libx264 编码参数（chromaMode 由调用方传入：
+// TLV 路经 camEncoder 的 loadChromaMode 解析覆盖默认 "tv"；WHIP 路统一 "tv"）。
+// 其余参数语义见下方原注释（与 TLV 路逐字节同构）。
+func dshowFFmpegArgs(camName string, bitrate int, chromaMode string) []string {
 	in := "video=0"
 	if camName != "" {
 		in = "video=" + camName
 	}
 	args := []string{
 		"-hide_banner", "-loglevel", "info", "-nostats",
+		// rtbufsize: dshow 默认 100MB 缓冲，发送阻塞时可积 30s+ 延迟；
+		// 2M≈0.7s 封顶，dshow 满时自动丢帧保实时；-fflags nobuffer 消除解复用输入缓冲
+		"-fflags", "nobuffer",
+		"-rtbufsize", "2M",
 		"-f", "dshow",
 		"-vcodec", "mjpeg",
 		"-video_size", "1280x720",
@@ -102,10 +73,12 @@ func (e *camEncoder) encoderFFmpegArgs(camName string, bitrate int) []string {
 		"-an",
 		"-c:v", "libx264",
 		"-profile:v", "baseline",
-		"-preset", "ultrafast", "-tune", "zerolatency",
+		// veryfast 保留去块滤波（deblock）与 AQ 自适应量化，画质显著优于 ultrafast，
+		// 配合 tune=zerolatency + threads=2 + slices=1 仍保持 ~1 帧极低延迟。
+		"-preset", "veryfast", "-tune", "zerolatency",
 	}
 	// 色彩模式（ffmpeg 7.1 的 colorspace 枚举名是 smpte170m，bt601 别名不被接受）：
-	switch e.chromaMode {
+	switch chromaMode {
 	case "full":
 		// full-range 直通 + full VUI
 		args = append(args, "-pix_fmt", "yuv420p", "-color_range", "pc",
@@ -113,6 +86,13 @@ func (e *camEncoder) encoderFFmpegArgs(camName string, bitrate int) []string {
 	case "limited":
 		// 混合流：亮度 full 直通 + 色度压到 16-240，标 full VUI
 		args = append(args, "-pix_fmt", "yuv420p", "-color_range", "pc",
+			"-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m")
+	case "tv":
+		// 真 limited（BT.601 Limited）：Y 16-235 + UV 16-240 全部压缩，匹配设备端 TLV
+		// 解码管线（RenderNative 固定按 BT.601 Limited 解释），并显式写入标准 BT.601
+		// Limited VUI（不再剥离），同时兼容读取 VUI 的镜像。
+		args = append(args, "-vf", "scale=in_range=pc:out_range=tv:out_color_matrix=smpte170m,format=yuv420p",
+			"-pix_fmt", "yuv420p", "-color_range", "tv",
 			"-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m")
 	default:
 		// legacy（WP 复刻）：数值保持 full 直通——format 滤镜做同布局 yuvj420p→yuv420p
@@ -128,20 +108,16 @@ func (e *camEncoder) encoderFFmpegArgs(camName string, bitrate int) []string {
 		// repeat-headers: 每个 IDR 前重发 SPS/PPS（对齐原程序）
 		// slices=1 + sliced_threads=0: 每帧仅 1 个 slice NAL（ultrafast 默认
 		// sliced_threads=1 会把一帧切成 3 个 slice NAL 且覆盖 slices 值）
-		// threads=2: 显式限制 x264 frame-level 线程数。不设则 threads=auto
-		// （12 核开到 18 线程），x264 流水线里每帧要等前面 threads-1 帧编码完
-		// 才出流，33ms/帧 × 17 帧缓冲 ≈ 640ms 恒定滞后（实测）；threads=2
-		// 时流水线深度仅 1 帧（33ms）。单线程编码仅耗 0.23 核，吞吐余量充足。
-		// zerolatency 里 sliced_threads 关不掉这个滞后——threads 是 ffmpeg
-		// 层传给 x264 的参数，sliced_threads 只影响 x264 内部。也不能改回
-		// sliced_threads=1 来"用多线程"：auSplitter 会把 slice NAL 当独立帧，
-		// 多 slice 会成残帧。
-		"-x264-params", "repeat-headers=1:slices=1:sliced_threads=0:threads=2",
+		// threads=1: 显式关闭 x264 帧级多线程流水线滞后（threads=N 会多积 N-1 帧缓冲，
+		// threads=2 固定多 1 帧 ~35ms；实测 720p 单线程编码仅耗 0.23 核，吞吐余量充足）。
+		"-x264-params", "repeat-headers=1:slices=1:sliced_threads=0:threads=1",
 		"-b:v", fmt.Sprintf("%dk", bitrate),
+		"-maxrate", fmt.Sprintf("%dk", bitrate+bitrate/8),
+		"-bufsize", fmt.Sprintf("%dk", bitrate/4),
 	)
 	// 混合流（chromaMode=limited）：亮度保持 full 直通，色度压到 16-240。
 	// -vf 是输出选项，须位于 "-f h264 pipe:1" 之前。
-	if e.chromaMode == "limited" {
+	if chromaMode == "limited" {
 		lut := "lut=y='val':u='clip((val-128)*224/255+128,16,240)':v='clip((val-128)*224/255+128,16,240)'"
 		args = append(args, "-vf", lut)
 	}
@@ -149,124 +125,225 @@ func (e *camEncoder) encoderFFmpegArgs(camName string, bitrate int) []string {
 	return args
 }
 
-// videoLoopEncoder 自研 ffmpeg 推流路：直连设备（无代理）。
-func (cp *CameraPusher) videoLoopEncoder(h *runHandle, target camTarget, intentional *bool) {
+// serveDevice/handleRPC/writeRPCReply → 已拆至 camera_push_encoder_proto.go（平台共享，darwin 复用）
+
+// videoLoopEncoderTLV TLV 传输路：支持非主动断连时按 1s→2s→4s 指数退避自动重连
+// （连续失败 3 次退出并由 reapVideo 处理降级）；主动停推/切源立即退出不重连。
+func (cp *CameraPusher) videoLoopEncoderTLV(h *runHandle, target camTarget, intentional *bool) {
+	defer pushStats.EndSession()
+
+	const maxConsecFails = 3
+	backoff := time.Second
+	consecFails := 0
+
+	for {
+		select {
+		case <-h.stop:
+			*intentional = true
+			return
+		default:
+		}
+
+		startAt := time.Now()
+		cp.videoLoopEncoderTLVOnce(h, target)
+
+		select {
+		case <-h.stop:
+			*intentional = true
+			return
+		default:
+		}
+
+		// 若已稳定推流超过 5s，视为偶发网络/设备瞬断，重置退避并快速重连
+		if time.Since(startAt) >= 5*time.Second {
+			consecFails = 0
+			backoff = time.Second
+		} else {
+			consecFails++
+			if consecFails >= maxConsecFails {
+				logf("[enc] TLV reconnect failed %d times, stopping video loop", consecFails)
+				return
+			}
+		}
+		pushStats.Reconnects.Add(1)
+		logf("[enc] TLV video loop reconnecting in %v (attempt %d/%d)", backoff, consecFails+1, maxConsecFails)
+		t := time.NewTimer(backoff)
+		select {
+		case <-h.stop:
+			t.Stop()
+			*intentional = true
+			return
+		case <-t.C:
+		}
+		if backoff < 4*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+// videoLoopEncoderTLVOnce 单次 TLV 推流会话：使用独立 subH 隔离本轮所有协程与子进程，
+// 会话结束时 100% 收尾（视频 ffmpeg + 音频 ffmpeg + 帧泵 + RPC 读协程 + TCP 连接）。
+func (cp *CameraPusher) videoLoopEncoderTLVOnce(parentH *runHandle, target camTarget) {
 	addr := net.JoinHostPort(cp.deviceIP, strconv.Itoa(cp.tcpPort))
 	logf("[enc] connecting to %s (src=%s cam=%s mic=%s)", addr, srcLabel(target.src), target.cam, target.mic)
+	// TLV 推流前复位 fkcam 源模式（自愈 WHIP/媒体播放器残留）
+	if sigHost, sigPort, _, _, ok := cp.whipAddrs(); ok {
+		resetTcpPushSource(sigHost, sigPort)
+	}
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		logf("[enc] device connect failed: %v", err)
+		pushStats.VideoErrors.Add(1)
+		pushStats.SetError("connect: " + err.Error())
 		return
 	}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		tcp.SetNoDelay(true)
 	}
-	e := &camEncoder{cp: cp, conn: conn, seq: 1}
+
+	subH := newRunHandle()
+	defer func() {
+		subH.requestStop()
+		_ = conn.Close()
+		if target.src == camSrcWindowRect || target.src == camSrcWindow {
+			winRectStop()
+		}
+	}()
+	// 父 handle 停止时立刻联动本轮 subH 与连接关闭，打断任何阻塞 I/O
+	go func() {
+		select {
+		case <-parentH.stop:
+			subH.requestStop()
+			_ = conn.Close()
+		case <-subH.stop:
+		}
+	}()
+
+	e := &camEncoder{cp: cp, h: subH, conn: conn, seq: 1}
 	e.helloCh = make(chan struct{})
 	e.sizeCh = make(chan struct{})
 	e.loadChromaMode(cp.deviceIP, cp.tcpPort)
-	go e.serveDevice(h.stop)
+	pushStats.BeginSession(srcLabel(target.src), e.chromaMode)
+	go e.serveDevice(subH.stop)
 
 	// hello（[1,1,seq=1,2] + "hello"）+ 等 ack（首字节 'f'）
 	if err := cp.sendHandshake(conn); err != nil {
 		logf("[enc] handshake failed: %v", err)
-		conn.Close()
+		pushStats.VideoErrors.Add(1)
+		pushStats.SetError("handshake: " + err.Error())
 		return
 	}
 	select {
 	case <-e.helloCh:
+	case <-subH.stop:
+		return
 	case <-time.After(5 * time.Second):
 		logf("[enc] hello ack timeout")
-		conn.Close()
+		pushStats.VideoErrors.Add(1)
+		pushStats.SetError("hello ack timeout")
 		return
 	}
 
 	ffPath := cp.ffmpegExe()
 	if _, err := os.Stat(ffPath); err != nil {
 		logf("[enc] no ffmpeg for video: %v", err)
-		conn.Close()
+		pushStats.VideoErrors.Add(1)
+		pushStats.SetError("no ffmpeg: " + err.Error())
 		return
 	}
-	bitrate := 2000
+	// 720p@30fps 实拍摄像头给 4000k（配合 veryfast + VBV），避免 2000k 压糊纹理与细节
+	bitrate := 4000
 	if target.src == camSrcWindowRect {
-		// screenWindowRect：按窗口矩形裁剪桌面后归一化到 1280x720 推流。
-		// ⚠️ 不能按窗口矩形定格分辨率：设备端相机注入管线固定按 1280x720 建
-		// ImageReader/HAL 流（native_startTcpPush 1280x720），非标准分辨率
-		// （实测 796x940）解码帧进不了相机队列，readCameraStream 一次都不触发
-		// → 相机应用无画面（2026-11-02 设备 logcat 实证）。故与 screenDevice
-		// 等伪源同口径：RPC100 回报 1280x720，帧泵归一化补边。
-		// ffmpeg rawvideo 的 -s 恒 1280x720；窗口 resize 只影响裁剪矩形（帧泵
-		// 自适应），仍保留 restartVideo 以重定格裁剪会话（<1s 闪断可接受）。
-		if winRectStart(cp.app.PlayerHwnd()) == nil {
+		if winRectStart(cp.app.PlayerHwnd(), cp.app.VideoHwnd()) == nil {
 			logf("[enc] winrect session start failed")
-			conn.Close()
+			pushStats.VideoErrors.Add(1)
+			pushStats.SetError("winrect start failed")
 			return
 		}
+		var ww, wh int
+		if s := wrSessionPtr.Load(); s != nil {
+			ww, wh = int(s.outW), int(s.outH)
+		}
+		if ww <= 0 || wh <= 0 {
+			ww, wh = rawPushW, rawPushH
+		}
 		e.mu.Lock()
-		e.camW, e.camH = rawPushW, rawPushH
+		e.camW, e.camH = int32(ww), int32(wh)
 		e.mu.Unlock()
-		close(e.sizeCh)
-		bitrate = 3500 // 保 QR 码锐度（伪源画面复杂，2000k 会糊掉二维码）
-		args := rawvideoFFmpegArgs(rawPushW, rawPushH, bitrate, e.chromaMode)
-		if err := startRawvideoFFmpeg(cp, ffPath, args, h); err != nil {
+		pushStats.CamW.Store(int32(ww))
+		pushStats.CamH.Store(int32(wh))
+		e.markSizeReady()
+		bitrate = 5000 // 15fps 桌面/扫码文字高码率保锐度
+		args := rawvideoFFmpegArgs(ww, wh, bitrate, e.chromaMode)
+		if err := startRawvideoFFmpeg(cp, ffPath, args, subH); err != nil {
 			logf("[enc] winrect ffmpeg start failed: %v", err)
-			conn.Close()
+			pushStats.VideoErrors.Add(1)
+			pushStats.SetError("winrect ffmpeg start: " + err.Error())
 			return
 		}
 		wrCh := make(chan struct{}, 1)
-		go cp.winRectFramePump(h.stop, h.stdin, wrCh)
-		go cp.watchWinRectResize(h.stop, h, wrCh)
+		go cp.winRectFramePump(subH.stop, subH.stdin, wrCh)
+		go cp.watchWinRectResize(subH.stop, parentH, wrCh)
 	} else if isPseudoSrc(target.src) {
-		// 伪源：rawvideo 管线。尺寸已知，先置 camW/camH 再启动 ffmpeg，
-		// RPC100 无需等 stderr 解析即可应答真实分辨率。
 		w, hh := screenPushSize(target.src)
 		e.mu.Lock()
 		e.camW, e.camH = int32(w), int32(hh)
 		e.mu.Unlock()
-		close(e.sizeCh)
-		bitrate = 3500 // 保 QR 码锐度（伪源画面复杂，2000k 会糊掉二维码）
+		pushStats.CamW.Store(int32(w))
+		pushStats.CamH.Store(int32(hh))
+		e.markSizeReady()
+		bitrate = 5000 // 15fps 桌面/窗口文字高码率保锐度
 		args := rawvideoFFmpegArgs(w, hh, bitrate, e.chromaMode)
-		if err := startRawvideoFFmpeg(cp, ffPath, args, h); err != nil {
+		if err := startRawvideoFFmpeg(cp, ffPath, args, subH); err != nil {
 			logf("[enc] rawvideo ffmpeg start failed: %v", err)
-			conn.Close()
+			pushStats.VideoErrors.Add(1)
+			pushStats.SetError("rawvideo ffmpeg start: " + err.Error())
 			return
 		}
-		// 直接传 stdin 管道：不读 cp.video（stop 通道由 runHandle 统一管理），
-		// 帧泵不再无锁读共享字段，消除竞态。
-		go cp.screenFramePump(h.stop, h.stdin, target.src, w, hh)
-	} else if err := startDshowFFmpeg(cp, ffPath, e.encoderFFmpegArgs(target.cam, bitrate), e, h); err != nil {
-		conn.Close()
+		go cp.screenFramePump(subH.stop, subH.stdin, target.src, w, hh)
+	} else if err := startDshowFFmpeg(cp, ffPath, dshowFFmpegArgs(target.cam, bitrate, e.chromaMode), e, subH); err != nil {
+		pushStats.VideoErrors.Add(1)
+		pushStats.SetError("dshow ffmpeg start: " + err.Error())
 		return
 	}
-	logf("[enc] ffmpeg PID=%d src=%s bitrate=%dk", h.cmd.Process.Pid, srcLabel(target.src), bitrate)
+	logf("[enc] ffmpeg PID=%d src=%s bitrate=%dk", subH.cmd.Process.Pid, srcLabel(target.src), bitrate)
+
+	audioDone := make(chan struct{})
 	if target.mic != "" {
-		go cp.injectAudio(conn, &e.writeMu, target.mic, h.stop)
+		go func() {
+			defer close(audioDone)
+			cp.injectAudio(conn, &e.writeMu, e.nextSeq, target.mic, subH.stop)
+		}()
+	} else {
+		close(audioDone)
 	}
 
-	// 主循环：Annex-B → AU 拆分 → TLV 发送（h.stdout 由两种启动分支填充）
+	// 主循环：Annex-B → AU 拆分 → TLV 发送
 	sp := &auSplitter{}
 	buf := make([]byte, 1<<16)
 	for {
-		n, rerr := h.stdout.Read(buf)
+		n, rerr := subH.stdout.Read(buf)
 		if n > 0 {
 			sp.feed(buf[:n], e.sendSPSPPS, e.sendFrame)
 		}
 		if rerr != nil {
 			if rerr != io.EOF {
-				logf("[enc] ffmpeg stdout read: %v", rerr)
+				select {
+				case <-subH.stop:
+				default:
+					logf("[enc] ffmpeg stdout read: %v", rerr)
+					pushStats.VideoErrors.Add(1)
+					pushStats.SetError("stdout read: " + rerr.Error())
+				}
 			}
 			sp.flush(e.sendSPSPPS, e.sendFrame) // EOF：发出残留的最后一个 NAL
 			break
 		}
 	}
-	h.cmd.Wait()
-	conn.Close()
-	select {
-	case <-h.stop:
-		*intentional = true
-	default:
-		logf("[enc] ffmpeg exited unexpectedly")
-	}
+	subH.requestStop()
+	_ = subH.cmd.Wait()
+	_ = conn.Close()
+	<-audioDone // 等待本轮音频 ffmpeg 彻底退出再允许重连或收尾
 }
 
 // watchWinRectResize screenWindowRect 的 resize 联动：帧泵向 wrCh 发请求时，
@@ -305,117 +382,11 @@ func (cp *CameraPusher) watchWinRectResize(stop <-chan struct{}, h *runHandle, w
 	}()
 }
 
-// serveDevice 设备消息唯一读协程：hello ack 校验 + RPC 请求应答。
-// 报文：[4B BE len][payload]，payload = magic + 4×TLVInt + TLVData。
-// int1=2 是设备对我方同步消息的应答；int1=1 是设备主动 RPC 请求。
-func (e *camEncoder) serveDevice(stopCh <-chan struct{}) {
-	br := bufio.NewReaderSize(e.conn, 4096)
-	for {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-		hdr := make([]byte, 4)
-		if _, err := io.ReadFull(br, hdr); err != nil {
-			return
-		}
-		n := binary.BigEndian.Uint32(hdr)
-		if n == 0 {
-			continue // 空心跳
-		}
-		if n > 65536 {
-			logf("[enc] rpc bad frame len=%d, abort reader", n)
-			return
-		}
-		payload := make([]byte, n)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return
-		}
-		field1, seq, method, ok := parseTLVFields(payload)
-		if !ok {
-			continue
-		}
-		switch {
-		case field1 == 2 && method == 2:
-			// hello ack：只校验 data 首字节 'f'（原程序同款逻辑）
-			if j := extractJSON(payload); j != "" && j[0] == 'f' {
-				logf("[enc] hello ack ok")
-				close(e.helloCh)
-			} else {
-				logf("[enc] hello ack invalid: %q", j)
-			}
-		case field1 == 2 && method == 1:
-			// SPS/PPS 消息的设备应答（原程序以 f2=1 同步等待此应答，设备必回）
-			logf("[enc] sps/pps device ack seq=%d", seq)
-		case field1 == 1:
-			e.handleRPC(seq, method)
-		}
-	}
-}
-
-// handleRPC 应答设备 RPC 请求。
-// 100=开摄像头：应答摄像头真实分辨率（rot 恒 0）+ 补发缓存 SPS/PPS
-// （原程序行为，抓包中 seq=3 的 SPS/PPS 即来源于此）。
-// 101/102：应答 {"code":200}。注：原程序 102 落空串分支不应答，
-// 我方保留应答以 arm 设备音频注入通道（纯音频路既有修复，风险低）。
-func (e *camEncoder) handleRPC(seq, method uint32) {
-	logf("[enc] device rpc method=%d seq=%d", method, seq)
-	switch method {
-	case 100:
-		e.waitForSize(2 * time.Second)
-		e.mu.Lock()
-		w, hh := e.camW, e.camH
-		cached := make([]byte, len(e.spsPPS))
-		copy(cached, e.spsPPS)
-		e.mu.Unlock()
-		if w <= 0 || hh <= 0 {
-			w, hh = 1280, 720 // dshow 未回报时的兜底（请求值）
-		}
-		e.writeRPCReply(seq, method, fmt.Sprintf(`{"code":200,"w":%d,"h":%d,"rot":0}`, w, hh))
-		if len(cached) > 8 {
-			e.sendSPSPPS(cached)
-		}
-	case 101, 102:
-		e.writeRPCReply(seq, method, `{"code":200}`)
-	}
-}
-
-func (e *camEncoder) waitForSize(dur time.Duration) {
-	select {
-	case <-e.sizeCh:
-	case <-time.After(dur):
-	}
-}
-
-// writeRPCReply 构造 RPC 应答：[4B BE len] + magic + [2,1,seq,method] + JSON。
-func (e *camEncoder) writeRPCReply(seq uint32, method uint32, jsonStr string) {
-	payload := make([]byte, 0, 64+len(jsonStr))
-	payload = append(payload, camMagic...)
-	payload = appendTLVInt(payload, 2) // int1=2 → 应答
-	payload = appendTLVInt(payload, 1)
-	payload = appendTLVInt(payload, seq)
-	payload = appendTLVInt(payload, method)
-	payload = appendTLVData(payload, []byte(jsonStr))
-	out := make([]byte, 4+len(payload))
-	binary.BigEndian.PutUint32(out[:4], uint32(len(payload)))
-	copy(out[4:], payload)
-	e.writeMu.Lock()
-	_, err := e.conn.Write(out)
-	e.writeMu.Unlock()
-	if err != nil {
-		logf("[enc] rpc reply write: %v", err)
-	}
-}
-
-// watchStderr 从 ffmpeg stderr 解析摄像头真实分辨率（Stream #0:0 行的 WxH），
+// watchStderr 从 ffmpeg stderr 解析摄像头真实分辨率（Stream #0:0: Video: ..., 1280x720, ...），
 // 供 RPC100 应答使用（原程序 w/h = codecpar 真实分辨率，非 --width）。
-//
-// 解析到分辨率后必须持续消费到 EOF，不能提前 return：Windows 管道缓冲
-// 约 64KB，info 级 stderr 流量虽小但长会话必满，管道一满 ffmpeg 写入
-// 阻塞、整个推流卡死。提前 return 还会丢失 ffmpeg 崩溃时的错误原因。
-// 已加 -nostats 消掉 -stats 的 \r 进度行流量，stderr 流量降到接近零。
-var streamSizeRe = regexp.MustCompile(`Stream #\d+:\d+[^0-9]*?(\d{3,4})x(\d{3,4})`)
+// 注意：不能用 [^0-9]*?——ffmpeg 7.1 输出含 yuvj420p/bt470bg 等带数字字段，会提前截断匹配，
+// 导致 RPC100 每次白等 2s 超时；改为限定 Video 流并匹配逗号后的 WxH 分辨率段。
+var streamSizeRe = regexp.MustCompile(`Stream #\d+:\d+.*Video:.*?,\s*(\d{3,4})x(\d{3,4})\b`)
 
 func (e *camEncoder) watchStderr(r io.Reader) {
 	sc := bufio.NewScanner(r)
@@ -430,8 +401,10 @@ func (e *camEncoder) watchStderr(r io.Reader) {
 				e.mu.Lock()
 				e.camW, e.camH = int32(w), int32(hh)
 				e.mu.Unlock()
+				pushStats.CamW.Store(int32(w))
+				pushStats.CamH.Store(int32(hh))
 				logf("[enc] camera real size %dx%d", w, hh)
-				close(e.sizeCh)
+				e.markSizeReady()
 				sizeFound = true
 			}
 		}
@@ -441,91 +414,4 @@ func (e *camEncoder) watchStderr(r io.Reader) {
 	}
 }
 
-// sendMessage 发一条我方数据消息：[4B BE len] + magic + [1, f2, seq, f4] + TLVData(inner)。
-// f2=0（数据消息，不等应答），f4=1。
-func (e *camEncoder) sendMessage(f2, f4 uint32, inner []byte) {
-	seq := uint32(atomic.AddInt32(&e.seq, 1))
-	payload := make([]byte, 0, 44+len(inner))
-	payload = append(payload, camMagic...)
-	payload = appendTLVInt(payload, 1)
-	payload = appendTLVInt(payload, f2)
-	payload = appendTLVInt(payload, seq)
-	payload = appendTLVInt(payload, f4)
-	payload = appendTLVData(payload, inner)
-	out := make([]byte, 4+len(payload))
-	binary.BigEndian.PutUint32(out[:4], uint32(len(payload)))
-	copy(out[4:], payload)
-	e.writeMu.Lock()
-	_, err := e.conn.Write(out)
-	e.writeMu.Unlock()
-	if err != nil {
-		logf("[enc] send seq=%d failed: %v", seq, err)
-	}
-}
-
-// sendInner 构造 inner = magic + [1, kind] + blockLen(LE) + block 并发送。
-// kind: 1=SPS/PPS 消息, 0=帧消息（与抓包一致）。
-// 外层 f2 恒 0——WP 真实抓包（2026-08-28 假设备 5MB dump）实证 SPS/PPS 外层也是
-// [1,0,seq,1] 异步，RE 文档 §3.5 的 f2=1 推断有误；设备对两种都接受。
-func (e *camEncoder) sendInner(kind uint32, block []byte) {
-	inner := make([]byte, 0, 24+len(block))
-	inner = append(inner, camMagic...)
-	inner = appendTLVInt(inner, 1)
-	inner = appendTLVInt(inner, kind)
-	var bl [4]byte
-	binary.LittleEndian.PutUint32(bl[:], uint32(len(block)))
-	inner = append(inner, bl[:]...)
-	inner = append(inner, block...)
-	e.sendMessage(0, 1, inner)
-}
-
-func (e *camEncoder) sendSPSPPS(block []byte) {
-	if e.chromaMode == "legacy" {
-		// WP 复刻：剥掉 ffmpeg 7.1 wrapper 从 yuvj 输入传播进来的 full-range VUI，
-		// 使 SPS 与 WP 的 x264 输出一致（无任何色彩 VUI）
-		if nb := stripSpsVuiBlock(block); len(nb) != 0 && !bytes.Equal(nb, block) {
-			block = nb
-		}
-	}
-	e.mu.Lock()
-	if len(e.spsPPS) == 0 {
-		e.spsPPS = append([]byte(nil), block...)
-	}
-	e.mu.Unlock()
-	e.sendInner(1, block)
-}
-
-// stripSpsVuiBlock 把 SPS/PPS block 里 SPS NAL 的色彩 VUI 剥掉（其余原样）。
-func stripSpsVuiBlock(block []byte) []byte {
-	if len(block) < 8 {
-		return block
-	}
-	sc := 3 // 000001
-	if block[2] != 1 {
-		if len(block) < 9 || block[3] != 1 {
-			return block
-		}
-		sc = 4 // 00000001
-	}
-	if block[sc]&0x1f != 7 {
-		return block
-	}
-	pos, _ := findStartCode(block, sc+1)
-	if pos < 0 {
-		return block
-	}
-	orig := block[sc+1 : pos]
-	newSPS := stripSpsVui(orig)
-	if len(newSPS) == 0 || bytes.Equal(newSPS, orig) {
-		return block
-	}
-	out := make([]byte, 0, len(block)+8)
-	out = append(out, block[:sc+1]...)
-	out = append(out, newSPS...)
-	out = append(out, block[pos:]...)
-	return out
-}
-
-func (e *camEncoder) sendFrame(block []byte) {
-	e.sendInner(0, block)
-}
+// sendMessage/sendInner/sendSPSPPS/stripSpsVuiBlock/sendFrame → 已拆至 camera_push_encoder_proto.go（平台共享）

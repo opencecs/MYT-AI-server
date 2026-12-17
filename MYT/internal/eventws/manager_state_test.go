@@ -5,6 +5,7 @@ package eventws
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -197,14 +198,17 @@ func TestOnlineHealsAfterExternalOverwrite(t *testing.T) {
 
 	rec := &reportRecord{}
 	svc.SetStateReporter(rec.add)
-	configState := stateOnline
-	svc.SetStateQueryer(func(id string) int { return configState })
+	// configState 由后台 goroutine 的 StateQueryer 闭包读取、测试主 goroutine 写，
+	// 用 atomic 同步（裸 int 读写会被 race detector 拦下）
+	var configState atomic.Int32
+	configState.Store(stateOnline)
+	svc.SetStateQueryer(func(id string) int { return int(configState.Load()) })
 
 	svc.Connect("dev1", "127.0.0.1")
 	waitFor(t, 5*time.Second, func() bool { return rec.countOf("dev1", stateOnline) >= 1 })
 
 	// 模拟外部把 config 状态写歪为离线，广播一帧 system/stats（心跳）
-	configState = stateOffline
+	configState.Store(stateOffline)
 	m.broadcast(`{"type":"event","seq":11,"event":"system","action":"stats","data":{"cputemp":40}}`)
 	waitFor(t, 5*time.Second, func() bool { return rec.countOf("dev1", stateOnline) >= 2 })
 }

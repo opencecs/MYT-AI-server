@@ -315,6 +315,24 @@ func (e *Chromium) Eval(script string) {
 	}
 }
 
+// Reload reloads the current document via the native ICoreWebView2.Reload COM
+// method.
+//
+// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。渲染进程失败
+// （RENDER_PROCESS_*）后 WebView2 自动新建渲染进程并显示错误页，宿主按微软
+// 官方建议调用本方法重载当前文档（application 层的 execJS location.reload
+// 在错误页上不可靠）。防御：webview 未初始化 / 关停中 / 控制器未就绪时直接
+// 跳过——此时 COM 调用可能失败并触发 errorCallback → os.Exit(1)，反而把宿
+// 主进程带崩。
+func (e *Chromium) Reload() {
+	if e.webview == nil || e.shuttingDown || !e.IsReady() {
+		return
+	}
+	if err := e.webview.Reload(); err != nil {
+		log.Printf("[WebView2] Reload failed: %v", err)
+	}
+}
+
 func (e *Chromium) Show() error {
 	return e.controller.PutIsVisible(true)
 }

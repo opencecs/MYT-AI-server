@@ -23,13 +23,19 @@ type D3D11Renderer struct {
 	width   int32
 	height  int32
 	rotated atomic.Bool
+	// rotPortrait tebox 元数据形态竖帧转正开关（tebox 专属，RTSP 恒 false）。
+	rotPortrait atomic.Bool
 	// fill 用户显式填满（deprecated -fill，恒 false）。受限填满由
 	// thresholdFill 按 decideThresholdFill 纯几何判定，每次几何重算时同步
 	// 到 C 侧 D3D11R_SetFill（预编译 DLL 已有的运行时开关，不依赖重编）。
 	fill          atomic.Bool
 	thresholdFill atomic.Bool
+	// forceFill tebox 强制覆盖专属：覆盖生效时拉伸填满（SetForceFill 驱动，
+	// syncThresholdFill 纳入 want 判定同步 C 侧 D3D11R_SetFill）。
+	forceFill     atomic.Bool
 	srcW          atomic.Int32
 	srcH          atomic.Int32
+	colorMatrix   atomic.Int32 // 0=BT.601 limited（默认）, 1=BT.709 limited
 	input         InputHandler
 	lbGeo         atomic.Pointer[letterboxGeo]
 	lbStale       atomic.Bool
@@ -83,9 +89,13 @@ type D3D11Renderer struct {
 	// 黑帧检测（SendFrame 纹理路径 LumaProbe 探针，与 C 侧 BGRA 路径同策略）：
 	//   lumaProbeOn 亮度探针开关（DLL 无 D3D11R_LumaProbeSlot 导出时自动关闭）
 	//   blackWin 滑动窗口占比判定（300ms 内黑覆盖 ≥25% 丢弃，低频黑放行）
-	lumaProbeOn  atomic.Bool
-	blackWin     BlackFrameWindow // 黑帧滑动窗口（SendFrame 渲染线程串行调用，无锁）
-	blackDropped atomic.Int32     // 累计丢弃的黑帧数（诊断日志用）
+	//   probeFullUntil / probeFrameSeq 自适应降频：冷启动/重连/切清晰度/检出异常后的
+	//   3s 内逐帧探针；稳定出画后每 15 帧抽检 1 次，大幅降低多窗口 GPU-CPU Map(READ) stall。
+	lumaProbeOn    atomic.Bool
+	blackWin       BlackFrameWindow // 黑帧滑动窗口（SendFrame 渲染线程串行调用，无锁）
+	blackDropped   atomic.Int32     // 累计丢弃的黑帧数（诊断日志用）
+	probeFullUntil atomic.Int64     // 逐帧探针截止时间戳（UnixNano）
+	probeFrameSeq  atomic.Uint64    // 稳态抽检帧计数
 }
 
 var (
@@ -108,6 +118,7 @@ var (
 	renderProcResize           uintptr
 	renderProcRotate           uintptr
 	renderProcFill             uintptr
+	renderProcSetColorMatrix   uintptr
 	renderProcPresent          uintptr
 )
 
@@ -174,6 +185,10 @@ func loadD3D11Render() error {
 				*p.dst = uintptr(addr)
 			}
 			if !procErr {
+				// 可选导出：动态切换 NV12 BT.709/BT.601 矩阵（旧版 DLL 缺失时静默回退 BT.601）
+				if addr, err := windows.GetProcAddress(handle, "D3D11R_SetColorMatrix"); err == nil {
+					renderProcSetColorMatrix = uintptr(addr)
+				}
 				renderDLLLoad = nil
 				return
 			}
@@ -242,20 +257,31 @@ func NewD3D11RendererWithDevice(hwnd uintptr, width, height int, rotated, fill b
 		height: int32(height),
 	}
 	r.lastTexSlot.Store(-1) // 尚无纹理帧（0 是合法槽位，用 -1 作哨兵）
-	// D3D11R_UvProbeSlot 是新版 dll 才有的导出：存在即开启 UV=0 坏帧探针
-	// （旧 dll 时 auto-disable，兼容嵌入的旧产物，行为退回旧版）。
-	r.uvProbeOn.Store(renderProcUvProbe != 0)
-	if r.uvProbeOn.Load() {
-		logf("[render] UV=0 bad-frame probe enabled (d3d11render.dll supports UvProbeSlot)\n")
-	}
-	// D3D11R_LumaProbeSlot 是新版 dll 才有的导出：存在即开启黑帧亮度探针
-	// （旧 dll 时 auto-disable，兼容嵌入的旧产物，行为退回旧版）。
-	r.lumaProbeOn.Store(renderProcLumaProbe != 0)
-	if r.lumaProbeOn.Load() {
-		logf("[render] black-frame luma probe enabled (d3d11render.dll supports LumaProbeSlot)\n")
+	r.ResetProbeWindow()    // 冷启动前 3s 逐帧探针，稳定后自动降频抽检
+	// D3D11R_UvProbeSlot / D3D11R_LumaProbeSlot：仅在未传 -no-frame-probe 时按原逻辑启用。
+	if disableFrameProbeAtBuild {
+		r.uvProbeOn.Store(false)
+		r.lumaProbeOn.Store(false)
+		logf("[render] UV/luma frame probes disabled by -no-frame-probe\n")
+	} else {
+		// D3D11R_UvProbeSlot 是新版 dll 才有的导出：存在即开启 UV=0 坏帧探针
+		// （旧 dll 时 auto-disable，兼容嵌入的旧产物，行为退回旧版）。
+		r.uvProbeOn.Store(renderProcUvProbe != 0)
+		if r.uvProbeOn.Load() {
+			logf("[render] UV=0 bad-frame probe enabled (d3d11render.dll supports UvProbeSlot)\n")
+		}
+		// D3D11R_LumaProbeSlot 是新版 dll 才有的导出：存在即开启黑帧亮度探针
+		// （旧 dll 时 auto-disable，兼容嵌入的旧产物，行为退回旧版）。
+		r.lumaProbeOn.Store(renderProcLumaProbe != 0)
+		if r.lumaProbeOn.Load() {
+			logf("[render] black-frame luma probe enabled (d3d11render.dll supports LumaProbeSlot)\n")
+		}
 	}
 	r.SetRotation(rotated)
 	r.SetFill(fill)
+	// tebox：渲染器重建（设备丢失/窗口重建）后恢复元数据形态竖帧转正。
+	// RTSP/V3 路径 rotPortrait 恒 false → no-op（SetRotationPortrait 幂等短路）。
+	r.SetRotationPortrait(rotPortraitAtBuild)
 	return r, nil
 }
 
@@ -279,6 +305,24 @@ func (r *D3D11Renderer) SetOnDeviceLost(fn func()) {
 
 // TexBroken 返回 true 表示纹理拷贝管线已损坏（应降级 BGRA 输出）。
 func (r *D3D11Renderer) TexBroken() bool { return r.texBroken.Load() }
+
+// SetColorMatrix 切换 GPU NV12 Shader 色彩矩阵（bt709=true → BT.709 limited，false → BT.601 limited）。
+// 仅在矩阵变化时调用 DLL，零每帧开销。
+func (r *D3D11Renderer) SetColorMatrix(bt709 bool) {
+	want := int32(0)
+	if bt709 {
+		want = 1
+	}
+	if r.colorMatrix.Swap(want) == want {
+		return
+	}
+	r.mu.Lock()
+	handle := r.handle
+	r.mu.Unlock()
+	if handle != 0 && renderProcSetColorMatrix != 0 {
+		purego.SyscallN(renderProcSetColorMatrix, handle, uintptr(want))
+	}
+}
 
 // SetSourceSize updates video source dimensions (for letterbox/mouse scaling).
 func (r *D3D11Renderer) SetSourceSize(w, h int32) {
@@ -313,7 +357,10 @@ func (r *D3D11Renderer) recomputeLetterbox() {
 			winH = rc.Bottom - rc.Top
 		}
 	}
-	geo := computeLetterbox(winW, winH, r.srcW.Load(), r.srcH.Load(), r.rotated.Load(), r.fill.Load())
+	// rotated 参数传 dispRotated 结论：与 C 侧三态守卫（rotated==2 && srcW<srcH）
+	// 同一判定，RotMode 2 下横帧直通时几何不转置（Go/C 两侧一致）。
+	rot := dispRotated(r.rotated.Load(), r.rotPortrait.Load(), r.srcW.Load(), r.srcH.Load())
+	geo := computeLetterbox(winW, winH, r.srcW.Load(), r.srcH.Load(), rot, r.fill.Load() || r.forceFill.Load())
 	debugLog(fmt.Sprintf("[lb] win=%dx%d src=%dx%d draw=%dx%d off=%d,%d", winW, winH, r.srcW.Load(), r.srcH.Load(), geo.drawW, geo.drawH, geo.offX, geo.offY))
 	r.lbGeo.Store(&geo)
 	r.lbStale.Store(false)
@@ -325,11 +372,11 @@ func (r *D3D11Renderer) recomputeLetterbox() {
 	r.syncThresholdFill(winW, winH)
 }
 
-// syncThresholdFill 将受限填满判定同步到 C 侧（阈值内 SetFill(true)，
-// 超阈值 SetFill(false)）。判定是纯几何计算，每次 recomputeLetterbox
-// 重算（窗口恢复接近流比例时自动切回填满），无状态。
+// syncThresholdFill 将显式填满开关（fill / tebox forceFill）同步到 C 侧 D3D11R_SetFill。
+// 常规路径恒 SetFill(false)，由 C 侧 computeLetterbox 严格等比居中（仅吸收 ≤2px 像素取整），
+// 彻底避免非等比拉伸导致的双线性发虚。
 func (r *D3D11Renderer) syncThresholdFill(winW, winH int32) {
-	want := r.fill.Load() || decideThresholdFill(winW, winH, r.srcW.Load(), r.srcH.Load(), r.rotated.Load())
+	want := r.fill.Load() || r.forceFill.Load()
 	if r.thresholdFill.Swap(want) == want {
 		return
 	}
@@ -382,21 +429,70 @@ func (r *D3D11Renderer) updateSize(w, h int32, fullResize bool) {
 	}
 }
 
-// SetRotation updates the rotation state.
+// SetRotation updates the rotation state（mode 0/1：不转/横帧转）。
 func (r *D3D11Renderer) SetRotation(rotated bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.rotated.Load() != rotated {
-		r.rotated.Store(rotated)
-		r.lbStale.Store(true)
-		if r.handle != 0 {
-			rot := uintptr(0)
-			if rotated {
-				rot = 1
-			}
-			purego.SyscallN(renderProcRotate, r.handle, rot)
-		}
+	if r.rotated.Load() == rotated {
+		r.mu.Unlock()
+		return
 	}
+	r.rotated.Store(rotated)
+	r.lbStale.Store(true)
+	if r.handle != 0 {
+		rot := uintptr(0)
+		if rotated {
+			rot = 1
+		}
+		purego.SyscallN(renderProcRotate, r.handle, rot)
+	}
+	r.mu.Unlock()
+	// 旋转落地立即重算 Go 侧 lbGeo 并同步 C 侧 D3D11R_SetFill，再重绘缓存的最后一帧，
+	// 避免静止画面或未触发 WM_SIZE 时残留旧填满状态出现瞬间黑边。
+	r.recomputeLetterbox()
+	r.Represent()
+}
+
+// SetRotationPortrait tebox 元数据形态专属：竖帧转正开关（true=宽<高的帧
+// 旋转显示）。与 SetRotation 正交：rotated 负责横帧转正（RTSP/V3 与 tebox
+// 旧形态共用），rotPortrait 负责竖帧转正（仅 tebox 元数据形态）。RTSP 路径
+// 恒 false → C 侧三态守卫退化为旧布尔行为，逐位一致。渲染器重建（设备丢失/
+// 窗口重建）时从 App.teboxPortrait 恢复，避免 tebox 横屏态丢失旋转。
+func (r *D3D11Renderer) SetRotationPortrait(portrait bool) {
+	r.mu.Lock()
+	if r.rotPortrait.Swap(portrait) == portrait {
+		r.mu.Unlock()
+		return
+	}
+	r.lbStale.Store(true)
+	if r.handle != 0 {
+		mode := uintptr(0)
+		if portrait {
+			mode = 2
+		} else if r.rotated.Load() {
+			mode = 1
+		}
+		purego.SyscallN(renderProcRotate, r.handle, mode)
+	}
+	r.mu.Unlock()
+	// 同 SetRotation：旋转落地先重算 letterbox 同步填满态，再重绘缓存的最后一帧。
+	r.recomputeLetterbox()
+	r.Represent()
+}
+
+// SetForceFill tebox 强制覆盖专属：覆盖生效时拉伸填满（true）/ 解除覆盖
+// 恢复阈值 letterbox（false）。与 SetFill 同机制驱动 C 侧 D3D11R_SetFill
+// 运行时开关，几何重算走 recomputeLetterbox。
+func (r *D3D11Renderer) SetForceFill(fill bool) {
+	r.mu.Lock()
+	if r.forceFill.Swap(fill) == fill {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	r.lbStale.Store(true)
+	r.recomputeLetterbox()
+	// 填满切换只改几何不推帧（tebox 强制覆盖开/关），立即重绘上屏。
+	r.Represent()
 }
 
 // SetFill 设置画面拉伸填满模式（跳过 letterbox 比例，SDL 区满幅渲染）。
@@ -411,6 +507,8 @@ func (r *D3D11Renderer) SetFill(fill bool) {
 		purego.SyscallN(renderProcFill, r.handle, f)
 	}
 	r.recomputeLetterbox()
+	// 同 SetForceFill：受限填满切换（窗口比例跨越 10% 阈值）立即重绘。
+	r.Represent()
 }
 
 // SetOverlay is a no-op for D3D11 renderer.
@@ -421,6 +519,7 @@ func (r *D3D11Renderer) Close() {
 	// Release any held pending/deferred frames before destroying the renderer.
 	releasePendingFrame(r.pending.Swap(nil))
 	releasePendingFrame(r.lastRendered.Swap(nil))
+	r.releaseDeferredBad()
 	r.mu.Lock()
 	handle := r.handle
 	r.handle = 0

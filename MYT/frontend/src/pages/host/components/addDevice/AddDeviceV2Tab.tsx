@@ -1,7 +1,9 @@
+// 添加设备-V2 主机 Tab（v2 通道发现与接入）。
+
 import { useMemo, useState, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as V2Service from '../../../../../bindings/github.com/moyunteng/myt/v2servicewrapper'
-import { showToast } from '../../../../components/Toast'
+import * as V2Service from '../../../../../bindings/github.com/moyunteng/myt/services/v2hostsvc/v2servicewrapper'
+import { showToast } from '../../../../components/ui/Toast'
 
 interface Chip {
   text: string
@@ -50,10 +52,6 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
   const [addResult, setAddResult] = useState<AddResult | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const validCount = useMemo(() => chips.filter(c => c.valid).length, [chips])
-  const okProbes = useMemo(() => (probed ?? []).filter(p => p.ok), [probed])
-  const failProbes = useMemo(() => (probed ?? []).filter(p => !p.ok), [probed])
-
   const commitText = useCallback((str: string, prev: Chip[]): Chip[] => {
     const parts = str.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean)
     const next = [...prev]
@@ -63,6 +61,13 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
     }
     return next
   }, [])
+  // 把输入框当前内容视作已提交后，可探测的合法 IP 数。
+  // 用于「探测」按钮的禁用与计数：未回车的 buffer 也算数（点探测时自动入列）。
+  const effectiveValidCount = useMemo(
+    () => commitText(buffer, chips).filter(c => c.valid).length,
+    [buffer, chips, commitText],
+  )
+  const okProbes = useMemo(() => (probed ?? []).filter(p => p.ok), [probed])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -95,13 +100,26 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
   // 输入变化后作废上一次探测结果（芯片与结果不再对应）
   const invalidateProbe = () => { setProbed(null); setAddResult(null) }
 
-  const runProbe = async () => {
-    const ips = chips.filter(c => c.valid).map(c => c.text)
-    if (ips.length === 0 || loading) return
+  // 「探测」= 自动补一次回车：先把输入框未回车的内容入列（复用 commitText，
+  // 自带拆分/去重/非法标记），再按「入列后全部合法 IP」走探测流程。
+  // 与 V3 手动添加 Tab 的 handleAdd 同款交互：不强制用户按回车。
+  // buffer 为空时 commitText 返回原 chips，行为不变。
+  const handleProbe = () => {
+    const committed = commitText(buffer, chips)
+    if (buffer.trim()) {
+      setChips(committed)
+      setBuffer('')
+    }
+    runProbe(committed.filter(c => c.valid).map(c => c.text))
+  }
+
+  const runProbe = async (ips?: string[]) => {
+    const list = ips ?? chips.filter(c => c.valid).map(c => c.text)
+    if (list.length === 0 || loading) return
     setLoading(true)
     setAddResult(null)
     try {
-      const results = await V2Service.ProbeV2Hosts(ips.join(', '))
+      const results = await V2Service.ProbeV2Hosts(list.join(', '))
       setProbed(results || [])
     } catch {
       setProbed([])
@@ -170,7 +188,7 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
           aria-label={t('host:addDevice.v2.hostIpLabel')}
           onKeyDown={e => { handleKeyDown(e); if (e.key === 'Enter') invalidateProbe() }}
           onChange={e => { handleInput(e.target.value); invalidateProbe() }}
-          onPaste={handlePaste}
+          onPaste={e => { handlePaste(e); invalidateProbe() }}
         />
       </div>
 
@@ -218,8 +236,8 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
         </button>
         {probed === null || okProbes.length === 0 ? (
           <button
-            onClick={runProbe}
-            disabled={loading || validCount === 0}
+            onClick={handleProbe}
+            disabled={loading || effectiveValidCount === 0}
             className="flex-1 h-9 rounded-lg bg-blue-600 text-white text-sm font-medium
               hover:bg-blue-700 active:translate-y-px transition-all disabled:opacity-40 disabled:cursor-not-allowed
               inline-flex items-center justify-center gap-2"
@@ -232,8 +250,8 @@ function AddDeviceV2Tab({ onClose }: { onClose: () => void }) {
             )}
             {loading
               ? t('host:addDevice.v2.probing')
-              : validCount > 0
-                ? `${t('host:addDevice.v2.probe')} (${validCount})`
+              : effectiveValidCount > 0
+                ? `${t('host:addDevice.v2.probe')} (${effectiveValidCount})`
                 : t('host:addDevice.v2.probe')}
           </button>
         ) : (

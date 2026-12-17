@@ -33,6 +33,7 @@ const (
 	tbScanDelete = 76
 	tbScanF1     = 58
 	tbScanF2     = 59
+	tbScanF3     = 60
 	tbScanF5     = 62
 	tbScanA      = 4 // 字母 A（4..29 = A..Z）
 )
@@ -205,6 +206,9 @@ func (t *TeboxInput) onKeyboard(msg []byte) {
 		// 无菜单栏应用中无反应）；实测 keycode 187（APP_SWITCH）弹出最近任务
 		// （与侧边栏 KeyRecent 同语义），改发 keycode。
 		t.ctrl.Keycode(kcAppSwitch, 0)
+	case tbScanF3:
+		// recent（cast_view.c:1236 同款）：key:"recent" = overview/APP_SWITCH。
+		t.ctrl.Key("recent")
 	case tbScanF5:
 		t.ctrl.Key("power")
 	case tbScanPgUp:
@@ -251,13 +255,42 @@ func keycodeForScan(sc uint16) (int, bool) {
 	return 0, false
 }
 
-// onText legacy 文本消息 → tebox text 事件（SendText 已按 rune 边界分段）。
+// onText legacy 文本消息 → tebox text 事件。
+//
+// 部署版 tebox-input（guest 侧 /vendor/bin/tebox-input，2026-11 实测）对 text 的
+// 实现是「逐字节映射 keycode+SHIFT 注入」：ASCII 可正常上屏（XYZK 实测），但
+// UTF-8 多字节字符（中文等）被逐字节当字符注入 → 必然乱码（"中"实测变成 "x"）。
+// 上游参考实现（agent.go isInjectableText）的语义是：纯 ASCII 直注入，含非 ASCII
+// （CJK/emoji）走剪贴板粘贴。而部署版的 clipboard(paste=true) 事件是
+// 真剪贴板+粘贴（实测 PASTE-OK 上屏）——因此在客户端分路，对齐参考实现语义：
+//   - 纯可打印 ASCII（0x20..0x7e，含换行/制表）→ text 事件（keycode 注入路径）；
+//   - 含任何非 ASCII 字符 → clipboard(paste=true) 事件（剪贴板粘贴路径）。
+// 剪贴板路径会覆盖 guest 剪贴板（与参考实现 a.Text() 的 fallback 行为一致）。
+// 待 SDK 侧 tebox-input 修好 UTF-8 后可整体回归 text 事件（见 discuss 报告）。
 func (t *TeboxInput) onText(msg []byte) {
 	n := int(binary.BigEndian.Uint16(msg[4:]))
 	if n <= 0 || 6+n > len(msg) {
 		return
 	}
-	t.ctrl.Text(string(msg[6 : 6+n]))
+	text := string(msg[6 : 6+n])
+	if asciiInjectable(text) {
+		t.ctrl.Text(text)
+		return
+	}
+	// 非 ASCII（中文等）：部署版 text 事件逐字节 keycode 必乱码，改走剪贴板粘贴。
+	t.ctrl.Clipboard(text, true)
+}
+
+// asciiInjectable 与参考实现 isInjectableText 同语义：全部字符为可打印 ASCII
+// （0x20..0x7e）或换行/制表时可经 keycode 路径注入；含其他字符（CJK/emoji/控制符）
+// 需走剪贴板粘贴。
+func asciiInjectable(s string) bool {
+	for _, r := range s {
+		if (r < 0x20 || r > 0x7e) && r != '\n' && r != '\t' {
+			return false
+		}
+	}
+	return true
 }
 
 // onKeyCmd legacy 命令消息（侧边栏按钮/功能键）→ tebox key/keycode。

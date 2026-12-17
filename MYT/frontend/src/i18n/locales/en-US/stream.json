@@ -93,7 +93,9 @@
     "portConflict": "P2P port conflict, please change",
     "missingListenPort": "Missing P2P port",
     "startBtn": "Start P2P",
-    "addSuccess": "P2P distribution started"
+    "addSuccess": "P2P distribution started",
+    "macUnsupported": "P2P streaming (SRT) is not supported on macOS yet. Please use the Windows client or switch to Forwarded streams.",
+    "startBlocked": "P2P streaming is not supported on macOS. Please use Forwarded streams instead."
   },
   "camera": {
     "available": "Available cameras: {{list}}",
@@ -127,6 +129,8 @@
     "start": "Start",
     "stop": "Stop",
     "started": "Camera streaming started",
+    "macUnsupported": "PC camera streaming is not supported on macOS yet. Please use the camera feature in the screencast window's sidebar (Audio/Video streaming).",
+    "startBlocked": "PC camera streaming is not supported on macOS.",
     "deleted": "Deleted",
     "deleteTitle": "Delete Camera Stream",
     "deleteConfirm": "Delete this camera stream?",

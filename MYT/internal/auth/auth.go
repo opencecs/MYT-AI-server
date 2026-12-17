@@ -1,3 +1,5 @@
+// Package auth 授权同步：把当前登录账号的授权 token 经 UDP 推给在线设备。
+// 本包不持有账号凭证——token 由上层注入（SetTokenGetter），未登录返回 ErrNotLoggedIn。
 package auth
 
 import (
@@ -8,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moyunteng/myt/internal/consts"
 	"github.com/moyunteng/myt/internal/device/protocol"
 )
 
@@ -15,7 +18,9 @@ import (
 //
 // 授权必须来自**用户自己的账号**——本包不再内置固定账号兜底（旧版移植时曾硬编码
 // syncUsername/syncPassword，与旧客户端行为不一致：旧客户端始终由用户登录后才有 token）。
-var ErrNotLoggedIn = errors.New("未登录魔云腾账号")
+// 错误消息带 [NOT_LOGGED_IN] 码前缀：前端 isLoginRequiredError 按码机器识别
+// （约定见 internal/consts/errcode.go）。
+var ErrNotLoggedIn = errors.New(consts.ErrCodeNotLoggedIn + " 未登录魔云腾账号")
 
 const syncInterval = 60 * time.Second
 
@@ -36,10 +41,12 @@ type AuthService struct {
 	wg      sync.WaitGroup
 }
 
+// NewAuthService 创建授权同步服务。
 func NewAuthService() *AuthService {
 	return &AuthService{}
 }
 
+// SyncTokenToDevices 把 token 推送给指定设备列表。
 func (a *AuthService) SyncTokenToDevices(token string, deviceIPs []string) error {
 	conn, err := net.ListenPacket("udp4", "0.0.0.0:0")
 	if err != nil {
@@ -66,6 +73,7 @@ func (a *AuthService) SyncTokenToDevices(token string, deviceIPs []string) error
 	return nil
 }
 
+// SetDeviceIPsGetter 注入在线设备 IP 来源。
 func (a *AuthService) SetDeviceIPsGetter(getter func() []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -80,6 +88,7 @@ func (a *AuthService) SetTokenGetter(getter func() (string, error)) {
 	a.tokenGetter = getter
 }
 
+// StartAutoSync 启动 60s 周期自动同步。
 func (a *AuthService) StartAutoSync() {
 	a.mu.Lock()
 	if a.running {
@@ -94,6 +103,7 @@ func (a *AuthService) StartAutoSync() {
 	go a.syncAuth()
 }
 
+// StopAutoSync 停止自动同步。
 func (a *AuthService) StopAutoSync() {
 	a.mu.Lock()
 	if !a.running {

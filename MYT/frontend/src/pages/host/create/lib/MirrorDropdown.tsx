@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { formatOsVer, type DisplayMirror } from './CreateInstanceConstants'
-import { useDropdownEnter } from '../../../../hooks/useModalAnimation'
+import { useDropdownEnter } from '../../../../hooks/ui/anim/useModalAnimation'
 
 // 镜像下拉选择器（更新云机用；创建云机用 CreateInstanceModal 内的增强版）。
-// allowCustom：列表底部追加「自定义镜像」项（哨兵值 '__custom__'），选中后在下方展开路径输入框。
+// allowCustom：列表顶部置顶「自定义镜像」项（哨兵值 '__custom__'），选中后在下方展开路径输入框。
 export function MirrorDropdown({ value, onChange, mirrors, hasLoadError, allowCustom, customUrl, onCustomUrlChange }: {
   value: string
   onChange: (url: string) => void
@@ -43,6 +43,13 @@ export function MirrorDropdown({ value, onChange, mirrors, hasLoadError, allowCu
       </button>
       {open && (
         <div ref={panelRef} className="absolute z-50 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-60 overflow-y-auto">
+          {allowCustom && (
+            <button type="button"
+              onClick={() => { onChange('__custom__'); setOpen(false) }}
+              className={`w-full px-3 py-2 text-left text-sm border-b border-gray-100 hover:bg-blue-50 ${isCustom ? 'bg-blue-50 text-blue-600 font-medium' : 'text-gray-600'}`}>
+              {t('host:create.customImage')}
+            </button>
+          )}
           {mirrors.map(m => (
             <button key={m.id} type="button"
               onClick={() => { onChange(m.url); setOpen(false) }}
@@ -55,13 +62,6 @@ export function MirrorDropdown({ value, onChange, mirrors, hasLoadError, allowCu
           ))}
           {mirrors.length === 0 && hasLoadError && <div className="px-3 py-2 text-xs text-gray-400">{t('host:create.imageLoadFailed')}</div>}
           {mirrors.length === 0 && !hasLoadError && <div className="px-3 py-2 text-xs text-gray-400">{t('host:create.noCompatibleImage')}</div>}
-          {allowCustom && (
-            <button type="button"
-              onClick={() => { onChange('__custom__'); setOpen(false) }}
-              className={`w-full px-3 py-1.5 text-left text-sm border-t border-gray-100 hover:bg-blue-50 ${isCustom ? 'bg-blue-50 text-blue-600' : 'text-gray-500'}`}>
-              {t('host:create.customImage')}
-            </button>
-          )}
         </div>
       )}
       {allowCustom && isCustom && (

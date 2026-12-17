@@ -1,3 +1,5 @@
+// 镜像下载进度行。
+
 import { memo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -7,6 +9,7 @@ interface Props {
   onCancel: () => void
 }
 
+/** 镜像下载进度行（进度条 + 百分比 + 阶段文案）。 */
 export const DownloadProgress = memo(function DownloadProgress({ progress, stage, onCancel }: Props) {
   const { t } = useTranslation()
   const label = stage === 'extracting' ? t('mirror:download.extract') : t('mirror:download.download')

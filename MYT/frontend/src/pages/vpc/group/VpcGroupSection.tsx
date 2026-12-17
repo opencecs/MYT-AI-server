@@ -1,9 +1,11 @@
+// VPC 分组面板。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FolderPlus, Pencil, RefreshCw, Trash2, Gauge, Loader2, FolderOpen } from 'lucide-react'
 import { VpcGroup } from '../../../types/index'
-import ConfirmDialog from '../../../components/ConfirmDialog'
-import TooltipCell from '../../../components/TooltipCell'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import TooltipCell from '../../../components/device/TooltipCell'
 import CreateGroupModal from './CreateGroupModal'
 import EditNodeModal from './EditNodeModal'
 import { useVpcGroupSection } from '../hooks/useVpcGroupSection'
@@ -19,6 +21,7 @@ interface Props {
 const iconBtn = 'p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-md transition-colors disabled:opacity-40 cursor-pointer'
 const iconBtnDanger = 'p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors cursor-pointer'
 
+/** VPC 分组面板：分组列表 + 节点管理（新建/编辑/删除分组与节点）。 */
 function VpcGroupSection({ selectedIP, groups, onRefresh }: Props) {
   const { t } = useTranslation()
   const [showCreate, setShowCreate] = useState(false)

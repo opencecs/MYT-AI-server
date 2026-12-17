@@ -26,13 +26,21 @@ import (
 
 const sidebarInitTimeout = 8 * time.Second
 
-// scheduleSidebarInit 在首帧上屏（或超时）后把侧边栏初始化投递到 UI 线程。
-// 调用点必须在 app.Connect() 已经启动之后。
+// scheduleSidebarInit 初始化侧边栏。
+// 优先使用原生 Win32/GDI+ 侧边栏（<1ms 同步就绪、0 WebView2、不阻塞首帧）；
+// 仅当极老系统缺失 gdiplus.dll 时才回退原有延迟 WebView2 初始化路径。
 func (ui *WindowsUI) scheduleSidebarInit(app *App) {
 	if app.NoSidebar {
-		logf("[ui] sidebar disabled (nosidebar mode), skipping WebView2\n")
+		logf("[ui] sidebar disabled (nosidebar mode), skipping sidebar\n")
 		return
 	}
+	if ns := NewNativeSidebar(ui); ns != nil {
+		ui.nativeSide = ns
+		ui.sidebarInited = true
+		ui.camPollOnce.Do(func() { ui.pollCameraPushState() })
+		return
+	}
+	logf("[ui] native GDI+ sidebar unavailable, falling back to delayed WebView2 sidebar\n")
 	go func() {
 		deadline := time.Now().Add(sidebarInitTimeout)
 		tick := time.NewTicker(50 * time.Millisecond)

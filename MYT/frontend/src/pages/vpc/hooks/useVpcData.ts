@@ -1,11 +1,13 @@
+// VPC 页数据 hook（分组/节点/规则加载）。
+
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { Events } from '@wailsio/runtime'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcGroup, VpcNodeRule } from '../../../types/index'
-import { useActiveTab } from '../../../hooks/useNavigation'
-import { useOnlineDevices } from '../../../hooks/useOnlineDevices'
-import { useDeployMode } from '../../../hooks/useDeployMode'
-import { getDeviceId } from '../../../utils/deviceId'
+import { useActiveTab } from '../../../hooks/ui/useNavigation'
+import { useOnlineDevices } from '../../../hooks/device/list/useOnlineDevices'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../../utils/device/deviceId'
 
 export interface UseVpcDataResult {
   selectedIP: string
@@ -40,10 +42,21 @@ export function useVpcData(): UseVpcDataResult {
   const staleRef = useRef(0)
   const activeTab = useActiveTab()
 
-  // 默认选中第一台设备（公网模式设备无局域网 IP，用 device_id 作为操作标识）
+  // 切换部署模式或在线设备集合变化时收敛选中设备：
+  // 若当前 selectedIP 已不在新模式设备列表中（如 local → v2 残留旧 IP），自动切到新列表第一台并清旧数据。
   useEffect(() => {
-    if (devices.length > 0 && !selectedIP) {
-      setSelectedIP(getDeviceId(devices[0], mode))
+    const ids = devices.map(d => getDeviceId(d, mode)).filter(Boolean)
+    if (ids.length === 0) {
+      if (selectedIP) {
+        staleRef.current++
+        setSelectedIP('')
+        setGroups([])
+        setRules([])
+      }
+      return
+    }
+    if (!selectedIP || !ids.includes(selectedIP)) {
+      setSelectedIP(ids[0])
     }
   }, [devices, selectedIP, mode])
 

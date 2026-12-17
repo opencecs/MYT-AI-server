@@ -50,6 +50,7 @@ func (w *RotatingWriter) Close() error {
 	return err
 }
 
+// Write 追加日志并在超限时轮转。
 func (w *RotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

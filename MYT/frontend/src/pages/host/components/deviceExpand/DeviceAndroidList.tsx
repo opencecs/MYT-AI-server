@@ -1,9 +1,11 @@
+// 设备行展开的容器子列表（运行中容器概览）。
+
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AndroidInfo } from '../../../../types/index'
-import { useDropdownEnter } from '../../../../hooks/useModalAnimation'
-import { containerDisplayName } from '../../../../utils/containerName'
-import { isStatusVisible } from '../../../../utils/containerStatus'
+import { useDropdownEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { containerDisplayName } from '../../../../utils/device/containerName'
+import { isStatusVisible } from '../../../../utils/device/containerStatus'
 
 interface DeviceAndroidListProps {
   /** 该设备下的云机列表（androidGroups[deviceId]，已按坑位号排序） */

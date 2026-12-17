@@ -156,34 +156,35 @@ func (ui *WindowsUI) createWindows() {
 	}(), hInst, hCursor, darkBrush, 0, 0)
 	if !ui.app.NoSidebar {
 		sph := createWnd(0, "LgPlayerLegacySide",
-			WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS,
+			WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,
 			uintptr(leftW), 0, uintptr(ui.sideCollapsedW), uintptr(ui.baseWinH), uintptr(ui.hParent), hInst)
 		ui.hSidePanel = windows.HWND(sph)
 	}
+
+	// 提前持有 GDI+ 引用：确保启动首帧状态胶囊、消息 Toast、键位覆盖层以及 -nosidebar 模式均可用 GDI+
+	ui.gdipHeld = acquireGdip()
 
 	registerClass("LgPlayerLegacyOverlay", func() uintptr {
 		overlayWndProcCB = windows.NewCallback(ui.overlayWndProc)
 		return overlayWndProcCB
 	}(), hInst, hCursor, 0, 0, 0)
 	oh, _, _ := procCreateWindowExW.Call(
-		WS_EX_TOOLWINDOW|WS_EX_LAYERED,
+		WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_NOACTIVATE,
 		uintptr(unsafe.Pointer(func() *uint16 {
 			p, _ := windows.UTF16PtrFromString("LgPlayerLegacyOverlay"); return p
-		}())), 0, WS_POPUP, 0, 0, 400, 80, uintptr(ui.hParent), 0, hInst, 0)
+		}())), 0, WS_POPUP, 0, 0, 200, 56, uintptr(ui.hParent), 0, hInst, 0)
 	ui.hOverlay = windows.HWND(oh)
-	procSetLayeredWindowAttributes.Call(oh, 0, 210, LWA_ALPHA)
 
 	registerClass("LgPlayerToast", func() uintptr {
 		toastWndProcCB = windows.NewCallback(ui.toastWndProc)
 		return toastWndProcCB
 	}(), hInst, hCursor, 0, 0, 0)
 	th, _, _ := procCreateWindowExW.Call(
-		WS_EX_TOOLWINDOW|WS_EX_LAYERED,
+		WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_NOACTIVATE,
 		uintptr(unsafe.Pointer(func() *uint16 {
 			p, _ := windows.UTF16PtrFromString("LgPlayerToast"); return p
-		}())), 0, WS_POPUP, 0, 0, 380, 110, uintptr(ui.hParent), 0, hInst, 0)
+		}())), 0, WS_POPUP, 0, 0, 320, 80, uintptr(ui.hParent), 0, hInst, 0)
 	ui.hToast = windows.HWND(th)
-	procSetLayeredWindowAttributes.Call(th, 0, 255, LWA_ALPHA)
 
 	// 键位映射编辑覆盖层(色键透明,默认隐藏)
 	ui.createKeymapOverlay(hInst, hCursor)
@@ -196,8 +197,43 @@ func (ui *WindowsUI) createWindows() {
 		}
 		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_KM_TOGGLE, w, 0)
 	}
+	// FPS 准星锁鼠回调:转 UI 线程控制 ClipCursor/隐藏光标与覆盖层 HUD
+	ui.app.Keymap.OnAimLock = func(locked bool) {
+		w := uintptr(0)
+		if locked {
+			w = 1
+		}
+		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_KM_AIMLOCK, w, 0)
+	}
+	// 运行态键帽高亮重绘回调
+	ui.app.Keymap.OnVisualChange = func() {
+		if ui.hParent != 0 {
+			procPostMessageW.Call(uintptr(ui.hParent), WM_APP_KM_REPAINT, 0, 0)
+		}
+	}
 
-	procDragAcceptFiles.Call(uintptr(ui.hParent), 1)
+	// 全部主/子窗口均开启文件拖放并放行 UIPI 过滤，确保高权限进程也能接收资源管理器拖入
+	enableFileDrop(ui.hParent)
+	enableFileDrop(ui.hSdlArea)
+	enableFileDrop(ui.hNavBar)
+	if ui.hSidePanel != 0 {
+		enableFileDrop(ui.hSidePanel)
+	}
+}
+
+// enableFileDrop 启用窗口文件拖放并放行 Windows UIPI 消息过滤：
+// 客户端以管理员身份运行时（高完整性），Windows 默认拦截普通资源管理器（中完整性）的
+// WM_DROPFILES / WM_COPYGLOBALDATA / WM_COPYDATA，导致拖拽显示禁止图标或毫无反应。
+func enableFileDrop(hwnd windows.HWND) {
+	if hwnd == 0 {
+		return
+	}
+	procDragAcceptFiles.Call(uintptr(hwnd), 1)
+	if procChangeWindowMessageFilterEx.Find() == nil {
+		procChangeWindowMessageFilterEx.Call(uintptr(hwnd), WM_DROPFILES, MSGFLT_ALLOW, 0)
+		procChangeWindowMessageFilterEx.Call(uintptr(hwnd), WM_COPYGLOBALDATA, MSGFLT_ALLOW, 0)
+		procChangeWindowMessageFilterEx.Call(uintptr(hwnd), WM_COPYDATA, MSGFLT_ALLOW, 0)
+	}
 }
 
 func (ui *WindowsUI) initGDICache() {
@@ -227,6 +263,9 @@ func (ui *WindowsUI) initGDICache() {
 }
 
 func (ui *WindowsUI) sideWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	if ui.nativeSide != nil {
+		return ui.nativeSide.WndProc(hwnd, msg, wParam, lParam)
+	}
 	if uint32(msg) == WM_SIZE {
 		if ui.chromium != nil {
 			ui.chromium.Resize()

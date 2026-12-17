@@ -1,4 +1,4 @@
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { formatBytes } from './CreateInstanceConstants'
 import i18n from '../../../../i18n'
 

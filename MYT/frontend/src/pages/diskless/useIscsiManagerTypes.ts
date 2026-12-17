@@ -1,3 +1,5 @@
+// iSCSI 管理的类型定义。
+
 import type { DiskInfo } from './useIscsiTarget'
 
 export type { DiskInfo }
@@ -54,7 +56,9 @@ export interface IscsiManager {
   loading: boolean
   refreshSessions: () => Promise<void>
   refreshDisks: () => Promise<void>
+  refreshLocalDisks: () => Promise<void>
   refreshStorageMode: () => Promise<StorageStatus | null>
+  stopMountPolling: () => void
   discoverTargets: () => Promise<void>
   /** 提交挂载任务（任务队列）；返回任务是否提交成功 */
   mountIscsi: (iqn: string, portal: string, autoInit?: boolean) => Promise<boolean>
@@ -62,7 +66,7 @@ export interface IscsiManager {
   umountIscsi: (portal: string, iqn: string) => Promise<boolean>
   /** 提交远程卸载任务（磁盘被其他设备占用时）；返回任务是否提交成功 */
   remoteUmountIscsi: (targetDeviceIp: string, portal: string, iqn: string) => Promise<boolean>
-  createDisk: (name: string, size: number, storageDir: string) => Promise<void>
+  createDisk: (name: string, size: number, storageDir: string, diskType?: string) => Promise<void>
   deleteDisk: (name: string, force?: boolean) => Promise<void>
   partitionDevice: string
   setPartitionDevice: (d: string) => void

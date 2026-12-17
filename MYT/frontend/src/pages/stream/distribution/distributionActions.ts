@@ -2,8 +2,8 @@
 // 设备侧 modifydev 配置链、P2P 启停、状态检查、投屏。
 // 行为对齐 pc-android-client StreamManagement.vue（confirmDistribute / startP2PDistribution /
 // stopP2PDistribution / checkSingleDistributionStatus / openProjectionForDistribution）。
-import * as StreamService from '../../../../bindings/github.com/moyunteng/myt/streamservicewrapper'
-import * as ScreencastService from '../../../../bindings/github.com/moyunteng/myt/screencastservicewrapper'
+import * as StreamService from '../../../../bindings/github.com/moyunteng/myt/services/streamsvc/streamservicewrapper'
+import * as ScreencastService from '../../../../bindings/github.com/moyunteng/myt/services/screencastsvc/screencastservicewrapper'
 import type { AndroidInfo, DeviceState } from '../../../types/index'
 import type { Distribution } from '../streamTypes'
 
@@ -39,10 +39,12 @@ function resolveMappedPort(m: AndroidInfo | null | undefined, containerPort: num
   return null
 }
 
+/** 解析 MYTOS 推流端口（配置缺省回落默认端口）。 */
 export function resolveMytosPort(m: AndroidInfo | null | undefined): number | null {
   return resolveMappedPort(m, PORT_MYTOS)
 }
 
+/** 解析摄像头取流端口（配置缺省回落默认端口）。 */
 export function resolveCameraPort(m: AndroidInfo | null | undefined): number | null {
   return resolveMappedPort(m, PORT_CAMERA)
 }
@@ -54,6 +56,7 @@ export function buildStreamPath(localIP: string, protocol: string, streamName: s
   return `http://${localIP}:8083/live/${streamName}.flv`
 }
 
+/** 组装分发的协议类型参数（按目标类型映射 RTMP/RTSP 等）。 */
 export function buildProtocolType(protocol: string): string {
   return protocol === 'rtmp' ? 'rtmp' : 'webrtc'
 }
@@ -239,6 +242,7 @@ export async function projectDistribution(record: Distribution, androids: Androi
 
 type TFunc = (key: string, opts?: Record<string, unknown>) => string
 
+/** 分发错误转可读文案（网络/端口冲突/参数缺失分档）。 */
 export function distErrorText(e: unknown, t: TFunc): string {
   const msg = e instanceof Error ? e.message : String(e || '')
   switch (msg) {

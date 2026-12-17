@@ -33,13 +33,10 @@ func TestUpdateErrorKeepsVersion(t *testing.T) {
 		t.Error("失败不应清空旧截图")
 	}
 	if item.Status != "offline" {
-		t.Errorf("连续失败应进入 offline 退避，实际 %q", item.Status)
+		t.Errorf("连续失败应标为 offline（仅状态标签）: got %q", item.Status)
 	}
 	if item.FailCount != maxFailCount+2 {
 		t.Errorf("失败计数应累计: got %d want %d", item.FailCount, maxFailCount+2)
-	}
-	if item.SkipUntil.IsZero() {
-		t.Error("offline 应设置退避 SkipUntil")
 	}
 }
 
@@ -86,9 +83,7 @@ func TestFetchFailureVersionUnchangedEndToEnd(t *testing.T) {
 	}
 
 	fail.Store(true)
-	svc.ResetBackoff()
 	svc.RefreshNow()
-	svc.ResetBackoff()
 	svc.RefreshNow()
 
 	if got := svc.GetScreenshotVersions()["127.0.0.1_1"]; got != first {
@@ -102,7 +97,6 @@ func TestFetchFailureVersionUnchangedEndToEnd(t *testing.T) {
 	// 毫秒级完成，可能与首轮落在同一毫秒——先跨过毫秒边界保证确定性。
 	fail.Store(false)
 	time.Sleep(2 * time.Millisecond)
-	svc.ResetBackoff()
 	svc.RefreshNow()
 	if got := svc.GetScreenshotVersions()["127.0.0.1_1"]; got == first {
 		t.Error("恢复成功后版本号应前进")

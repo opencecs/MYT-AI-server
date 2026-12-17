@@ -1,10 +1,12 @@
-import { useState, useEffect, useMemo,  useRef} from 'react'
+// 容器复制弹窗（跨设备复制）。
+
+import { useState, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as SlotService from '../../../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as SlotService from '../../../../../bindings/github.com/moyunteng/myt/services/paymentauth/slotservicewrapper'
 import { AndroidInfo, SlotExpiry } from '../../../../types/index'
 import { useTaskQueue } from '../../../../hooks/taskQueue/useTaskQueue'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
+import Modal from '../../../../components/ui/Modal'
 
 interface Props {
   deviceIP: string
@@ -15,6 +17,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 容器复制弹窗：跨设备复制容器镜像到目标坑位（任务队列化）。 */
 function CopyModal({ deviceIP, deviceID, android, slotExpiry, androids, onClose }: Props) {
   const { t } = useTranslation()
   const [slotCount, setSlotCount] = useState(12)
@@ -62,20 +65,25 @@ function CopyModal({ deviceIP, deviceID, android, slotExpiry, androids, onClose 
     }, 0)
   }
 
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[500px] max-h-[80vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-6 py-3 border-b border-gray-100 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-medium text-gray-700">{t('host:copy.title', { name: android.name })}</h3>
-            <p className="text-xs text-gray-400 mt-0.5">{t('host:copy.subtitle', { slot: android.indexNum })}</p>
-          </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-5">
+    <Modal
+      onClose={onClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[500px] max-h-[80vh]"
+      bodyClass="p-5"
+      titleClass="text-sm font-medium text-gray-700"
+      title={t('host:copy.title', { name: android.name })}
+      subtitle={t('host:copy.subtitle', { slot: android.indexNum })}
+      subtitleClass="text-xs"
+      footer={
+        <>
+          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.cancel')}</button>
+          <button onClick={handleCopy} disabled={!targetSlot}
+            className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50">
+            {t('host:copy.confirmCopy')}
+          </button>
+        </>
+      }
+    >
           <div className="text-xs text-gray-500 bg-blue-50/60 p-2 rounded-lg mb-3 space-y-0.5">
             <p>{t('host:copy.hint')}</p>
             <p className="text-gray-400">{t('host:copy.occupiedHint')}</p>
@@ -114,17 +122,7 @@ function CopyModal({ deviceIP, deviceID, android, slotExpiry, androids, onClose 
               className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-400"
             />
           </div>
-        </div>
-
-        <div className="flex justify-end gap-2 px-6 py-3 border-t border-gray-100">
-          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.cancel')}</button>
-          <button onClick={handleCopy} disabled={!targetSlot}
-            className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50">
-            {t('host:copy.confirmCopy')}
-          </button>
-        </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
 

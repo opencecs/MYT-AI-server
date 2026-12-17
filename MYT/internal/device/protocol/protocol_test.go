@@ -65,7 +65,7 @@ func TestParseReply(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			addr := &net.UDPAddr{IP: net.ParseIP("10.10.0.237"), Port: 7678}
+			addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.237"), Port: 7678}
 			got := ParseReply([]byte(tt.data), addr)
 
 			if tt.wantNil {
@@ -84,8 +84,8 @@ func TestParseReply(t *testing.T) {
 			if got.DeviceID != tt.wantID {
 				t.Errorf("DeviceID = %q, want %q", got.DeviceID, tt.wantID)
 			}
-			if got.IP != "10.10.0.237" {
-				t.Errorf("IP = %q, want %q", got.IP, "10.10.0.237")
+			if got.IP != "192.0.2.237" {
+				t.Errorf("IP = %q, want %q", got.IP, "192.0.2.237")
 			}
 		})
 	}
@@ -93,7 +93,7 @@ func TestParseReply(t *testing.T) {
 
 func TestParseReplyNonUDPAddr(t *testing.T) {
 	// 非UDPAddr应该返回nil
-	addr := &net.TCPAddr{IP: net.ParseIP("10.10.0.237"), Port: 8000}
+	addr := &net.TCPAddr{IP: net.ParseIP("192.0.2.237"), Port: 8000}
 	got := ParseReply([]byte("lgcloud:dev1:r1s_v3"), addr)
 	if got != nil {
 		t.Errorf("ParseReply with non-UDP addr = %+v, want nil", got)
@@ -101,7 +101,7 @@ func TestParseReplyNonUDPAddr(t *testing.T) {
 }
 
 func TestParseReplyV3Truncation(t *testing.T) {
-	addr := &net.UDPAddr{IP: net.ParseIP("10.10.0.1"), Port: 7678}
+	addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 7678}
 
 	// _v3 后面的内容应被截断
 	got := ParseReply([]byte("type:id:p1_v3_cecs_extra"), addr)
@@ -115,7 +115,7 @@ func TestParseReplyV3Truncation(t *testing.T) {
 
 func TestParseReplyBareNameVersion(t *testing.T) {
 	// 裸名设备（如 C1、q1_10）解析后应拿到 Device，且 ParseVersion 判为 v0
-	addr := &net.UDPAddr{IP: net.ParseIP("10.10.0.5"), Port: 7678}
+	addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.5"), Port: 7678}
 	got := ParseReply([]byte("lgcloudpro:SN123:C1"), addr)
 	if got == nil {
 		t.Fatal("ParseReply(lgcloudpro:SN123:C1) = nil, want non-nil")

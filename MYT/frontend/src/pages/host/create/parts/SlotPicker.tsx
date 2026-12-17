@@ -1,3 +1,5 @@
+// 坑位选择右栏（网格多选 + 记忆回填）。
+
 import { useTranslation } from 'react-i18next'
 import type { useCreateInstanceForm } from '../useCreateInstanceForm'
 import type { useDerivedState } from '../lib/useCreateInstanceDerived'
@@ -5,6 +7,7 @@ import type { useDerivedState } from '../lib/useCreateInstanceDerived'
 type F = ReturnType<typeof useCreateInstanceForm>
 type D = ReturnType<typeof useDerivedState>
 
+/** 坑位选择右栏：按设备坑位网格多选（含占用态/授权态标识与坑位记忆回填）。 */
 export function SlotPicker({ form, derived }: { form: F; derived: D }) {
   const { t } = useTranslation()
   return (

@@ -1,3 +1,5 @@
+// 机型编辑器字段定义与标签映射（手动/AI 编辑共用）。
+
 export interface FieldDef { key: string; label: string; placeholder?: string }
 
 export const OVERLAY_LABELS: Record<string, string> = {

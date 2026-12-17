@@ -94,6 +94,7 @@ func (s *Service) forwardLog(fn func(host, line string), host, line string) {
 
 // --- Handlers 路由实现（conn 只与本接口打交道）---
 
+// OnHello 处理 hello 帧。
 func (s *Service) OnHello(host string, h *HelloFrame) {
 	s.mu.Lock()
 	fn := s.handlers
@@ -103,6 +104,7 @@ func (s *Service) OnHello(host string, h *HelloFrame) {
 	}
 }
 
+// OnSnapshot 处理实例快照帧。
 func (s *Service) OnSnapshot(host string, snap *SnapshotFrame) {
 	s.mu.Lock()
 	fn := s.handlers
@@ -112,6 +114,7 @@ func (s *Service) OnSnapshot(host string, snap *SnapshotFrame) {
 	}
 }
 
+// OnInstanceState 处理实例状态事件。
 func (s *Service) OnInstanceState(host string, ev *EventFrame, item InstanceItem) {
 	s.mu.Lock()
 	fn := s.handlers
@@ -121,6 +124,7 @@ func (s *Service) OnInstanceState(host string, ev *EventFrame, item InstanceItem
 	}
 }
 
+// OnClipboard 处理剪贴板推送。
 func (s *Service) OnClipboard(host string, ev *EventFrame, data ClipboardEventData) {
 	s.mu.Lock()
 	fn := s.handlers
@@ -130,6 +134,7 @@ func (s *Service) OnClipboard(host string, ev *EventFrame, data ClipboardEventDa
 	}
 }
 
+// OnSystemResync 处理后端集合变化事件。
 func (s *Service) OnSystemResync(host string, ev *EventFrame) {
 	s.mu.Lock()
 	fn := s.handlers
@@ -142,7 +147,7 @@ func (s *Service) OnSystemResync(host string, ev *EventFrame) {
 // Connect 为主机建连（幂等）：已有连接直接复用（V4 主机的拨号目标 = IP，
 // IP 变了就是另一台设备，由 Sync 负责停旧建新）。
 //
-// host 形如 "10.10.2.142"（无端口时补 DefaultPort）或 "10.10.2.142:8088"。
+// host 形如 "192.0.2.142"（无端口时补 DefaultPort）或 "192.0.2.142:9000"。
 func (s *Service) Connect(host string) {
 	if host == "" {
 		return
@@ -282,7 +287,7 @@ func (s *Service) ConnCount() int {
 	return len(s.conns)
 }
 
-// normalizeHost 补默认端口（V4 SDK 监听 8088，与 /health 同端口）。
+// normalizeHost 补默认端口（V4 经 admin-server 9000 管理入口，SDK 8088 已不再暴露）。
 func normalizeHost(host string) string {
 	return v4host.NormalizeHost(host)
 }

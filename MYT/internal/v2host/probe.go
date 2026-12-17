@@ -40,6 +40,11 @@ func (c *Client) AdmissionProbe(parent context.Context, ip string) ProbeResult {
 		result.SdkErr = sdkErr.Error()
 		return result
 	}
+	if hasPorts, perr := c.hasSuperSdkPortRange(ctx, ip); perr == nil && !hasPorts {
+		result.SdkErr = "超级 SDK 容器缺 20000-20050 端口段，需重建"
+		result.Containers = len(entries)
+		return result
+	}
 	result.SuperSdkReady = true
 	result.Containers = len(entries) // 81 加工视图只含云机容器，口径与 81 探测语义一致
 	return result

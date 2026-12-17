@@ -183,8 +183,8 @@ func (c *Client) readFull(buf []byte) (int, error) {
 }
 
 // handleResponse 处理响应数据
-// 响应格式: Magic + WrapInt(type) + WrapInt(needRet) + WrapInt(session) + WrapInt(method) + WrapData(data)
-// 即: Magic(4) + len(4)+type(4) + len(4)+needRet(4) + len(4)+session(4) + len(4)+method(4) + len(4)+data
+// 服务端响应格式: Magic + WrapInt(type) + WrapInt(needRet) + WrapInt(session) + WrapInt(method) + [WrapData(data)]
+// 注意: WrapData字段是可选的，服务端在数据为空时不写此字段(C++ WrapData在len<=0时不写)
 // type=1: 服务器主动推送（SysCall），需要路由到回调
 // type=2: 请求响应（SysCallRet），匹配session返回给请求者
 func (c *Client) handleResponse(data []byte) {

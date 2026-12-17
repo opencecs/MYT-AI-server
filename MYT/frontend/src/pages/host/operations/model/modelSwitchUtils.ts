@@ -1,5 +1,7 @@
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import type { MirrorItem } from '../../../../types/index'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as PhoneModelService from '../../../../../bindings/github.com/moyunteng/myt/services/phonemodel/phonemodelservice'
+import type { MirrorItem, PhoneModel } from '../../../../types/index'
+import { cast } from '../../../../utils/screencast/cast'
 import { isEmulatorMirrorType } from '../../../mirror/constants'
 
 /** 设备 API 请求封装 */
@@ -34,4 +36,37 @@ export function isContainerImage(imageUrl: string, mirrors: MirrorItem[]): boole
   const m = mirrors.find(it => it.url === imageUrl)
   if (!m) return false
   return !isEmulatorMirrorType(m)
+}
+
+/** 单台/批量共用的模拟器机型三源数据（线上=设备 API / 本地=PhoneModelService / 备份=设备端备份列表） */
+export interface ModelSourceData {
+  onlineModels: PhoneModel[]
+  localModelNames: string[]
+  backupModelNames: string[]
+}
+
+/** 加载模拟器方向切换机型的三源机型数据；单台场景用 deviceId 定位设备，静默失败保持空数组 */
+export async function loadModelSourceData(deviceId: string): Promise<ModelSourceData> {
+  let onlineModels: PhoneModel[] = []
+  let localModelNames: string[] = []
+  let backupModelNames: string[] = []
+  try {
+    const m = await deviceFetch(deviceId, '/android/phoneModel?page=0')
+    const list = Array.isArray(m) ? m : (m?.list ?? [])
+    onlineModels = cast<PhoneModel[]>(list)
+  } catch {}
+  try {
+    const names = await PhoneModelService.GetLocalModelNames() as string[]
+    if (Array.isArray(names)) localModelNames = names
+  } catch {}
+  try {
+    const backups = cast<{ name: string }[]>(await SdkApiService.ListPhoneModelBackups(deviceId))
+    backupModelNames = backups.map(b => b.name)
+  } catch {}
+  return { onlineModels, localModelNames, backupModelNames }
+}
+
+/** 按实例镜像解析出的 Android 版本过滤线上机型（版本未知时不过滤） */
+export function filterOnlineModelsByVersions(models: PhoneModel[], versions: string[]): PhoneModel[] {
+  return versions.length > 0 ? models.filter(m => versions.includes(m.android_version)) : models
 }

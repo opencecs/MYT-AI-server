@@ -1,13 +1,15 @@
+// 实例切换弹窗（同坑位多容器切换）。
+
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Loader2, Search, X } from 'lucide-react'
 import { AndroidInfo } from '../../../../types/index'
-import { showToast } from '../../../../components/Toast'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../../hooks/useNoteSync'
-import { containerDisplayName } from '../../../../utils/containerName'
-import { statusLabel, statusTagCls } from '../../../../utils/containerStatus'
+import { showToast } from '../../../../components/ui/Toast'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { useAndroidNotes } from '../../../../hooks/device/useNoteSync'
+import { containerDisplayName } from '../../../../utils/device/containerName'
+import { statusLabel, statusTagCls } from '../../../../utils/device/containerStatus'
 import { useTaskQueue } from '../../../../hooks/taskQueue/useTaskQueue'
 import { runSwitchOrStartTask } from './slotActions'
 

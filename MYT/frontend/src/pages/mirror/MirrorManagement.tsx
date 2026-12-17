@@ -1,16 +1,18 @@
 import { useState, useEffect, useCallback, memo } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/mirrorservicewrapper'
-import * as ImageService from '../../../bindings/github.com/moyunteng/myt/imageservicewrapper'
+import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/mirrorservicewrapper'
+import * as ImageService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/imageservicewrapper'
 import { MirrorItem, SavedMirror } from '../../types/index'
-import { useDownloadProgress, useUploadProgress, onDownloadComplete } from '../../hooks/useImageProgress'
+import { useDownloadProgress, useUploadProgress, onDownloadComplete } from '../../hooks/device/useImageProgress'
 import { TabType, OsFilter, SeriesFilter, MirrorTypeFilter, SERIES_OPTIONS, MIRROR_TYPE_OPTIONS, OS_VERSIONS, formatOsVer, OS_VER_ORDER, parseVersion, isPSeries, isPSeriesSaved, isEmulatorMirror, isEmulatorMirrorSaved, isContainerMirror, isContainerMirrorSaved } from './constants'
 import { DownloadProgress } from './DownloadProgress'
 import PushMirrorModal from './PushMirrorModal'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import { showToast } from '../../components/Toast'
-import { cast } from '../../utils/cast'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import { showToast } from '../../components/ui/Toast'
+import { cast } from '../../utils/screencast/cast'
 
+/** 镜像管理页（V3）：在线镜像列表 + 本地镜像上传/推送/删除。 */
 function MirrorManagement() {
   const { t } = useTranslation()
   const [tab, setTab] = useState<TabType>('online')
@@ -21,7 +23,9 @@ function MirrorManagement() {
   const [seriesFilter, setSeriesFilter] = useState<SeriesFilter>('qrc')
   const [mirrorType, setMirrorType] = useState<MirrorTypeFilter>('emulator')
   const [pushTarget, setPushTarget] = useState<MirrorItem | SavedMirror | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  // 删除二次确认（useConfirm 收编；确认按钮语义为「删除」）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askDelete = (id: string) => ask(t('confirm.deleteTitle'), t('mirror:confirm.deleteMessage'), () => handleDelete(id))
 
   const { downloads, startDownload, cancelDownload } = useDownloadProgress()
   const { uploads, clearUpload } = useUploadProgress()
@@ -100,15 +104,12 @@ function MirrorManagement() {
 
   const savedIdSet = new Set(savedMirrors.map(m => m.id))
 
-  const handleDelete = async () => {
-    if (!deleteTarget) return
+  const handleDelete = async (id: string) => {
     try {
-      await ImageService.DeleteSavedMirror(deleteTarget)
-      setDeleteTarget(null)
+      await ImageService.DeleteSavedMirror(id)
       await fetchSavedMirrors()
     } catch (err) {
       console.error('Failed to delete mirror record:', err)
-      setDeleteTarget(null)
     }
   }
 
@@ -178,7 +179,7 @@ function MirrorManagement() {
                           ) : isSaved ? (
                             <>
                               <button onClick={() => setPushTarget(m)} className="px-3 py-1 text-xs bg-blue-500 text-white rounded hover:bg-blue-600">{t('button.push')}</button>
-                              <button onClick={() => setDeleteTarget(m.id)} className="px-3 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
+                              <button onClick={() => askDelete(m.id)} className="px-3 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
                             </>
                           ) : (
                             <button onClick={() => handleDownload(m)} className="px-3 py-1 text-xs bg-green-500 text-white rounded hover:bg-green-600">{t('button.download')}</button>
@@ -222,7 +223,7 @@ function MirrorManagement() {
                               className={`px-3 py-1 text-xs rounded ${isUploading ? 'bg-blue-300 text-white' : 'bg-blue-500 text-white hover:bg-blue-600'}`}>
                               {isUploading ? t('status.pushing') : t('button.push')}
                             </button>
-                            <button onClick={() => setDeleteTarget(m.id)} className="px-3 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
+                            <button onClick={() => askDelete(m.id)} className="px-3 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
                           </div>
                         </td>
                       </tr>
@@ -236,7 +237,7 @@ function MirrorManagement() {
       )}
 
       {pushTarget && <PushMirrorModal mirror={pushTarget} onClose={() => { setPushTarget(null); clearUpload(pushTarget.id) }} />}
-      {deleteTarget && <ConfirmDialog title={t('confirm.deleteTitle')} message={t('mirror:confirm.deleteMessage')} confirmLabel={t('button.delete')} onConfirm={handleDelete} onCancel={() => setDeleteTarget(null)} />}
+      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('button.delete')} onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }} onCancel={() => setConfirmAction(null)} />}
     </div>
   )
 }

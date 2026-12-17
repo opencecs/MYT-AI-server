@@ -1,11 +1,13 @@
+// 路由规则表。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeftRight, ChevronUp, ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react'
 import * as VpcApi from '../../../api/vpcApi'
 import { DomainRouteEntry, VpcGroup, VpcNodeRule } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import { useConfirm } from '../../../hooks/useConfirm'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import { showToast } from '../../../components/ui/Toast'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
 import EmptyState from '../shared/EmptyState'
 import SectionCard from '../shared/SectionCard'
 import VpcModal from '../shared/VpcModal'
@@ -13,7 +15,7 @@ import { ContainerBadge } from '../shared/VpcDomainShared'
 import DomainRuleEditor, { RuleChip } from '../shared/DomainRuleEditor'
 import { DomainRule, parseDomainRule, buildDomains } from '../shared/VpcDomainShared'
 import AddRouteModal from './AddRouteModal'
-import { RouteRow } from './useRouteOverview'
+import { RouteRow } from './hooks/useRouteOverview'
 
 interface Props {
   selectedIP: string
@@ -32,6 +34,7 @@ const COLORS = ['text-blue-600 bg-blue-50', 'text-emerald-600 bg-emerald-50', 't
 
 const btnIcon = 'w-6 h-6 flex items-center justify-center rounded transition-colors disabled:opacity-30 disabled:hover:bg-transparent'
 
+/** 把路由规则行转换为编辑表单初值（协议/端口/目标节点拆分）。 */
 function parseRouteToEdit(entry: DomainRouteEntry): RouteEdit {
   const domainRules = entry.domains.map(parseDomainRule)
   return { domainRules: domainRules.length > 0 ? domainRules : [{ prefix: 'domain:', value: '' }], vpcID: String(entry.vpcID) }
@@ -47,6 +50,7 @@ interface EditTarget {
   index: number
 }
 
+/** 路由规则表：规则列表 + 新增/编辑/删除。 */
 function VpcRouteTable({ selectedIP, groups, rules: allRules, overview, onChanged }: Props) {
   const { t } = useTranslation()
   // 新增走 AddRouteModal（同款左右布局弹窗）；编辑保持容器只读 VpcModal，杜绝弹窗内切容器覆盖事故

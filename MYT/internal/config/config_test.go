@@ -117,7 +117,7 @@ func TestFlushDirty(t *testing.T) {
 
 	// 设置数据但不启动 flush loop
 	m.SetDeviceList([]DeviceCache{
-		{DeviceID: "dev1", IP: "10.10.0.1"},
+		{DeviceID: "dev1", IP: "192.0.2.1"},
 	})
 	m.SetDeviceNote("dev1", "note1")
 
@@ -157,7 +157,7 @@ func TestFlushLoop(t *testing.T) {
 	defer m.StopFlushLoop()
 
 	m.SetDeviceList([]DeviceCache{
-		{DeviceID: "dev1", IP: "10.10.0.1"},
+		{DeviceID: "dev1", IP: "192.0.2.1"},
 	})
 
 	// 等待 flush loop 写入（最多等 6 秒）
@@ -192,7 +192,7 @@ func TestLoadAll(t *testing.T) {
 	m := tempManager(t)
 
 	// 先写入数据
-	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "10.10.0.1"}})
+	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "192.0.2.1"}})
 	m.SetDeviceNote("dev1", "note1")
 	m.SetAndroidList([]AndroidInfo{{Name: "c1", Status: "running"}})
 	m.SetAndroidNote("c1", "android-note")
@@ -229,7 +229,7 @@ func TestMigrateDeviceCache(t *testing.T) {
 	// 写入旧格式的 config.json
 	oldConfig := map[string]interface{}{
 		"device_cache": []map[string]interface{}{
-			{"device_id": "old1", "ip": "10.10.0.100", "device_type": "P1", "device_name": "p1_v3", "state": 0, "order": 1},
+			{"device_id": "old1", "ip": "192.0.2.100", "device_type": "P1", "device_name": "p1_v3", "state": 0, "order": 1},
 		},
 	}
 	data, _ := json.MarshalIndent(oldConfig, "", "  ")

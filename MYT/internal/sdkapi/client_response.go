@@ -38,8 +38,8 @@ type ListResponse struct {
 	List  json.RawMessage `json:"list"`
 }
 
-// isSuccessCode 检查 API 返回的 code 是否表示成功
-// code 可能是数值(0)或字符串("0", "200")
+// isSuccessCode 检查 API 返回的 code 是否表示成功（数字 0/200 或字符串双兼容）。
+// 判定逻辑统一收敛到 util 信封层（apienvelope.go），本包装饰为包内惯用形态。
 func isSuccessCode(raw json.RawMessage) bool {
 	var code any
 	if err := json.Unmarshal(raw, &code); err != nil {
@@ -48,7 +48,7 @@ func isSuccessCode(raw json.RawMessage) bool {
 	return util.IsSuccessCode(code)
 }
 
-// codeFromRaw 从 json.RawMessage 提取 code 值
+// codeFromRaw 从 json.RawMessage 提取 code 值（未解析部分为 nil）。
 func codeFromRaw(raw json.RawMessage) any {
 	var code any
 	_ = json.Unmarshal(raw, &code)
@@ -56,33 +56,34 @@ func codeFromRaw(raw json.RawMessage) any {
 }
 
 func parseAPIResponse(body []byte) (*APIResponse, error) {
-	// 空响应容错：部分设备接口返回空 body 表示成功
-	if len(body) == 0 {
-		return &APIResponse{}, nil
-	}
-	var resp APIResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		preview := string(body)
-		if len(preview) > 200 {
-			preview = preview[:200] + "..."
+	env, err := util.ParseEnvelope(body, util.EnvelopeOpts{EmptyBodyOK: true})
+	if err != nil {
+		// code=61 认证失败特判（登录码联动：前端按 [NOT_LOGGED_IN] 引导登录）
+		if env != nil && util.IsAuthCode(env.Code) {
+			return nil, &AuthError{Code: fmt.Sprintf("%v", env.Code), Message: env.Msg}
 		}
-		return nil, fmt.Errorf("解析API响应失败: %w (body: %s)", err, preview)
+		return nil, err
 	}
-	if !isSuccessCode(resp.Code) {
-		if util.IsAuthCode(codeFromRaw(resp.Code)) {
-			return nil, &AuthError{Code: string(resp.Code), Message: resp.ErrorMsg()}
-		}
-		return nil, fmt.Errorf("API error: code=%s msg=%s", string(resp.Code), resp.ErrorMsg())
-	}
-	return &resp, nil
+	return &APIResponse{
+		Code:    codeToRaw(env.Code),
+		Msg:     env.Msg,
+		Message: env.Msg,
+		Data:    env.Data,
+	}, nil
+}
+
+// codeToRaw 把解析后的 code 值转回 RawMessage（APIResponse 兼容旧字段形态）。
+func codeToRaw(code any) json.RawMessage {
+	b, _ := json.Marshal(code)
+	return b
 }
 
 func parseListData(data json.RawMessage, v any) error {
 	var lr ListResponse
-	if err := json.Unmarshal(data, &lr); err != nil {
-		return json.Unmarshal(data, v)
+	if err := json.Unmarshal(data, &lr); err == nil && len(lr.List) > 0 {
+		return json.Unmarshal(lr.List, v)
 	}
-	return json.Unmarshal(lr.List, v)
+	return json.Unmarshal(data, v)
 }
 
 // parseSSEResponse 解析 SSE 流式响应，检查最终结果
@@ -135,12 +136,18 @@ func (c *Client) SetDevicePassword(newPassword, confirmPassword string) error {
 		"newPassword":     newPassword,
 		"confirmPassword": confirmPassword,
 	}
-	_, err := c.postJSON("/auth/password", payload)
-	return err
+	body, err := c.postJSON("/auth/password", payload)
+	if err != nil {
+		return err
+	}
+	return c.parseMutationResponse(body)
 }
 
 // CloseAuth 调用设备 /auth/close 接口关闭密码认证
 func (c *Client) CloseAuth() error {
-	_, err := c.postJSON("/auth/close", nil)
-	return err
+	body, err := c.postJSON("/auth/close", map[string]any{})
+	if err != nil {
+		return err
+	}
+	return c.parseMutationResponse(body)
 }

@@ -6,22 +6,28 @@ package main
 import (
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 )
 
 // KeymapEntry 单条映射。dpad 的 Keys 固定为 [上,左,下,右] 四键。
 type KeymapEntry struct {
-	ID      string   `json:"id"`
-	Type    string   `json:"type"`              // tap|dpad|swipe|android
-	Keys    []string `json:"keys"`              // dpad 4 键;单键类型取 [0]
-	X       float64  `json:"x"`                 // 万分比 0~10000
-	Y       float64  `json:"y"`                 // 万分比 0~10000
-	X2      float64  `json:"x2,omitempty"`      // swipe 终点
-	Y2      float64  `json:"y2,omitempty"`      // swipe 终点
-	R       float64  `json:"r,omitempty"`       // dpad 半径(万分比,相对 min(srcW,srcH))
-	Android string   `json:"android,omitempty"` // back|home|recent|volup|voldown
-	TapMode string   `json:"tapMode,omitempty"` // hold|click
-	Scale   float64  `json:"scale,omitempty"`   // 标记缩放(0.6~3.0,缺省 1;滚轮调整)
+	ID        string   `json:"id"`
+	Type      string   `json:"type"`                // tap|dpad|swipe|android|aim|fire|skill
+	Keys      []string `json:"keys"`                // dpad 4 键;fire 无按键;其余取 [0]
+	X         float64  `json:"x"`                   // 万分比 0~10000
+	Y         float64  `json:"y"`                   // 万分比 0~10000
+	X2        float64  `json:"x2,omitempty"`        // swipe 终点
+	Y2        float64  `json:"y2,omitempty"`        // swipe 终点
+	R         float64  `json:"r,omitempty"`         // dpad/skill 半径(万分比,相对 min(srcW,srcH))
+	Android   string   `json:"android,omitempty"`   // back|home|recent|volup|voldown
+	TapMode   string   `json:"tapMode,omitempty"`   // hold|click
+	Sens      float64  `json:"sens,omitempty"`      // aim 准星灵敏度(0.2~3.0,缺省 1.0)
+	SkillMode string   `json:"skillMode,omitempty"` // skill 施法方式: aim(指向松开)|instant(瞬发指向)
+	CancelX   float64  `json:"cancelX,omitempty"`   // skill 取消施法区 X(万分比,0=默认 8800)
+	CancelY   float64  `json:"cancelY,omitempty"`   // skill 取消施法区 Y(万分比,0=默认 1500)
+	Scale     float64  `json:"scale,omitempty"`     // 标记缩放(0.6~3.0,缺省 1;滚轮调整)
 }
 
 // KeymapProfile 一个可保存的键位方案(预设)。
@@ -36,20 +42,42 @@ type KeymapProfile struct {
 // DeviceBinding 设备↔预设激活关系 + 开关状态。
 // Hints 运行态按键提醒(雷电「在游戏中显示按键提醒」同款):零值文件(旧版无此字段)
 // 默认开启——JSON 反序列化零值 false 会关掉提醒,loadBinding 后需归一化。
+// Opacity 运行态键位提醒透明度(20~100 百分比,0 视为默认 75)。
 type DeviceBinding struct {
 	PresetID string `json:"presetId"`
 	Enabled  bool   `json:"enabled"`
 	Hints    *bool  `json:"hints,omitempty"`
+	Opacity  int    `json:"opacity,omitempty"`
 }
 
 // HintsOn 运行态按键提醒是否开启(缺省 true)。
 func (b DeviceBinding) HintsOn() bool { return b.Hints == nil || *b.Hints }
+
+// HintOpacity 运行态键位提醒不透明度(20~100,缺省 75)。
+func (b DeviceBinding) HintOpacity() int {
+	if b.Opacity < 20 || b.Opacity > 100 {
+		return 75
+	}
+	return b.Opacity
+}
 
 const (
 	kmTypeTap     = "tap"
 	kmTypeDpad    = "dpad"
 	kmTypeSwipe   = "swipe"
 	kmTypeAndroid = "android"
+	kmTypeAim     = "aim"   // FPS 准星视角（锁定鼠标转动镜头，吃鸡核心）
+	kmTypeFire    = "fire"  // FPS 左键开火（视角锁定时左键触发此处）
+	kmTypeSkill   = "skill" // MOBA 指向施法（跟随鼠标方向拖动技能轮盘，右键取消）
+)
+
+// 鼠标按键虚拟键码名（可绑定到 tap/swipe/skill 等条目）。
+const (
+	kmMouseLeft   = "MouseLeft"
+	kmMouseRight  = "MouseRight"
+	kmMouseMiddle = "MouseMiddle"
+	kmMouseX1     = "MouseX1"
+	kmMouseX2     = "MouseX2"
 )
 
 var kmAndroidKeys = []string{"back", "home", "recent", "volup", "voldown"}
@@ -65,8 +93,8 @@ func validateEntry(e *KeymapEntry) bool {
 		if e.TapMode != "click" {
 			e.TapMode = "hold"
 		}
-		e.X2, e.Y2, e.R = 0, 0, 0
-		e.Android = ""
+		e.X2, e.Y2, e.R, e.Sens, e.CancelX, e.CancelY = 0, 0, 0, 0, 0, 0
+		e.Android, e.SkillMode = "", ""
 	case kmTypeDpad:
 		if len(e.Keys) != 4 {
 			return false
@@ -77,15 +105,17 @@ func validateEntry(e *KeymapEntry) bool {
 			}
 		}
 		if e.R <= 0 {
-			e.R = 700
+			e.R = 900
 		}
-		e.X2, e.Y2, e.Android, e.TapMode = 0, 0, "", ""
+		e.X2, e.Y2, e.Sens, e.CancelX, e.CancelY = 0, 0, 0, 0, 0
+		e.Android, e.TapMode, e.SkillMode = "", "", ""
 	case kmTypeSwipe:
 		if len(e.Keys) < 1 || e.Keys[0] == "" {
 			return false
 		}
 		e.Keys = e.Keys[:1]
-		e.R, e.Android, e.TapMode = 0, "", ""
+		e.R, e.Sens, e.CancelX, e.CancelY = 0, 0, 0, 0
+		e.Android, e.TapMode, e.SkillMode = "", "", ""
 	case kmTypeAndroid:
 		if len(e.Keys) < 1 || e.Keys[0] == "" {
 			return false
@@ -100,7 +130,52 @@ func validateEntry(e *KeymapEntry) bool {
 			return false
 		}
 		e.Keys = e.Keys[:1]
-		e.X2, e.Y2, e.R, e.TapMode = 0, 0, 0, ""
+		e.X2, e.Y2, e.R, e.Sens, e.CancelX, e.CancelY = 0, 0, 0, 0, 0, 0
+		e.TapMode, e.SkillMode = "", ""
+	case kmTypeAim:
+		if len(e.Keys) < 1 || e.Keys[0] == "" {
+			e.Keys = []string{"Backquote"}
+		} else {
+			e.Keys = e.Keys[:1]
+		}
+		if e.Sens <= 0 {
+			e.Sens = 1.0
+		} else if e.Sens < 0.2 {
+			e.Sens = 0.2
+		} else if e.Sens > 3.0 {
+			e.Sens = 3.0
+		}
+		e.X2, e.Y2, e.R, e.CancelX, e.CancelY = 0, 0, 0, 0, 0
+		e.Android, e.TapMode, e.SkillMode = "", "", ""
+	case kmTypeFire:
+		e.Keys = nil
+		e.X2, e.Y2, e.R, e.Sens, e.CancelX, e.CancelY = 0, 0, 0, 0, 0, 0
+		e.Android, e.TapMode, e.SkillMode = "", "", ""
+	case kmTypeSkill:
+		if len(e.Keys) < 1 || e.Keys[0] == "" {
+			return false
+		}
+		e.Keys = e.Keys[:1]
+		if e.R <= 0 {
+			e.R = 1100
+		} else if e.R < 300 {
+			e.R = 300
+		} else if e.R > 3000 {
+			e.R = 3000
+		}
+		if e.SkillMode != "instant" {
+			e.SkillMode = "aim"
+		}
+		if e.CancelX <= 0 {
+			e.CancelX = 8800
+		}
+		if e.CancelY <= 0 {
+			e.CancelY = 1500
+		}
+		clampPct(&e.CancelX)
+		clampPct(&e.CancelY)
+		e.X2, e.Y2, e.Sens = 0, 0, 0
+		e.Android, e.TapMode = "", ""
 	default:
 		return false
 	}
@@ -141,7 +216,33 @@ func keyDisplayName(code string) string {
 	case "Space":
 		return "空格"
 	case "Backquote":
-		return "`"
+		return "~"
+	case "ShiftLeft", "ShiftRight":
+		return "Shift"
+	case "ControlLeft", "ControlRight":
+		return "Ctrl"
+	case "AltLeft", "AltRight":
+		return "Alt"
+	case kmMouseLeft:
+		return "左键"
+	case kmMouseRight:
+		return "右键"
+	case kmMouseMiddle:
+		return "中键"
+	case kmMouseX1:
+		return "侧键1"
+	case kmMouseX2:
+		return "侧键2"
+	case "ArrowUp":
+		return "↑"
+	case "ArrowDown":
+		return "↓"
+	case "ArrowLeft":
+		return "←"
+	case "ArrowRight":
+		return "→"
+	case "Backspace":
+		return "退格"
 	case "Minus":
 		return "-"
 	case "Equal":
@@ -197,6 +298,9 @@ func buildVKToJSCode() map[int]string {
 	named := map[int]string{
 		0x20: "Space", 0x0D: "Enter", 0x1B: "Escape", 0x08: "Backspace",
 		0x09: "Tab", 0x2E: "Delete", 0x2D: "Insert", 0x14: "CapsLock",
+		0x10: "ShiftLeft", 0xA0: "ShiftLeft", 0xA1: "ShiftRight",
+		0x11: "ControlLeft", 0xA2: "ControlLeft", 0xA3: "ControlRight",
+		0x12: "AltLeft", 0xA4: "AltLeft", 0xA5: "AltRight",
 		0x21: "PageUp", 0x22: "PageDown", 0x23: "End", 0x24: "Home",
 		0x25: "ArrowLeft", 0x26: "ArrowUp", 0x27: "ArrowRight", 0x28: "ArrowDown",
 		0xBA: "Semicolon", 0xBB: "Equal", 0xBD: "Minus", 0xBE: "Period",
@@ -236,7 +340,15 @@ func buildScanToCode() map[uint16]string {
 // ─── 存储路径 ────────────────────────────────────────────────────────────────
 
 // kmBaseDir 键位配置根目录:%LOCALAPPDATA%\MYT\player\keymap
+// windows = %LOCALAPPDATA%（缺省退 TEMP）；darwin = os.UserConfigDir()
+// （~/Library/Application Support，配置语义的正规位置）。
 func kmBaseDir() string {
+	if runtime.GOOS == "darwin" {
+		if base, err := os.UserConfigDir(); err == nil && base != "" {
+			return filepath.Join(base, "MYT", "player", "keymap")
+		}
+		return filepath.Join(os.TempDir(), "MYT", "player", "keymap")
+	}
 	base := ""
 	if v, ok := os.LookupEnv("LOCALAPPDATA"); ok && v != "" {
 		base = v

@@ -1,13 +1,13 @@
 import { useState, useEffect, useCallback, memo } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import { useOnlineDevices } from '../../hooks/useOnlineDevices'
-import { useConfirm } from '../../hooks/useConfirm'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import Select from '../../components/Select'
-import { showToast } from '../../components/Toast'
-import { useTaskQueue } from '../../hooks/taskQueue/useTaskQueue'
-import { getErrorMessage } from '../../utils/error'
+import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import { useOnlineDevices } from '../../hooks/device/list/useOnlineDevices'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import Select from '../../components/ui/Select'
+import { showToast } from '../../components/ui/Toast'
+import { useTaskQueue, registerTaskAbort, unregisterTaskAbort } from '../../hooks/taskQueue/useTaskQueue'
+import { getErrorMessage } from '../../utils/ui/error'
 
 // 设备端本地机型条目（GET /phoneModel，设备端扫描 /mmc/phoneModel/ 目录）
 interface DeviceModelEntry {
@@ -85,41 +85,70 @@ function DeviceModelPanel({ search, reloadSignal }: { search: string; reloadSign
       deviceIps: [ip],
       total: names.length,
     })
+    const ac = new AbortController()
+    registerTaskAbort(taskId, ac)
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     setBatchDeleting(true)
     let completed = 0
     const failedTargets: Array<{ deviceIp: string; machineName: string; error: string }> = []
-    for (const name of names) {
-      try {
-        await SdkApiService.DeleteLocalPhoneModel(ip, name)
-        completed++
-      } catch (err) {
-        failedTargets.push({ deviceIp: ip, machineName: name, error: getErrorMessage(err) })
+    const targetProgress: Record<string, { status: 'pending' | 'running' | 'done' | 'failed'; progress: number; error?: string }> = {}
+    try {
+      for (const [idx, name] of names.entries()) {
+        if (ac.signal.aborted) break
+        targetProgress[String(idx)] = { status: 'running', progress: 20 }
+        updateTask(taskId, { targetProgress: { ...targetProgress } })
+        try {
+          await SdkApiService.DeleteLocalPhoneModel(ip, name)
+          completed++
+          targetProgress[String(idx)] = { status: 'done', progress: 100 }
+        } catch (err) {
+          if (ac.signal.aborted) break
+          const msg = getErrorMessage(err)
+          failedTargets.push({ deviceIp: ip, machineName: name, error: msg })
+          targetProgress[String(idx)] = { status: 'failed', progress: 0, error: msg }
+        }
+        if (completed + failedTargets.length < names.length) {
+          updateTask(taskId, {
+            completed,
+            failed: failedTargets.length,
+            progress: Math.min(99, Math.round(((completed + failedTargets.length) / names.length) * 100)),
+            failedTargets: [...failedTargets],
+            targetProgress: { ...targetProgress },
+          })
+        }
       }
-      updateTask(taskId, {
-        completed,
-        failed: failedTargets.length,
-        progress: Math.round(((completed + failedTargets.length) / names.length) * 100),
-        failedTargets: [...failedTargets],
-      })
-    }
-    setBatchDeleting(false)
-    setSelected(new Set())
-    load(ip)
-    if (failedTargets.length > 0) {
-      updateTask(taskId, {
-        status: completed > 0 ? 'completed' : 'failed',
-        progress: 100,
-        endTime: Date.now(),
-        error: completed > 0 ? undefined : t('model:device.batchDeletePartial', { ok: 0, failed: failedTargets.length }),
-      })
-    } else {
-      updateTask(taskId, { status: 'completed', progress: 100, endTime: Date.now() })
-    }
-    if (failedTargets.length > 0) {
-      showToast(t('model:device.batchDeletePartial', { ok: completed, failed: failedTargets.length }), 'error')
-    } else {
-      showToast(t('model:device.batchDeleteSuccess', { count: names.length }))
+      if (ac.signal.aborted) return
+      if (failedTargets.length > 0) {
+        updateTask(taskId, {
+          status: completed > 0 ? 'completed' : 'failed',
+          completed,
+          failed: failedTargets.length,
+          progress: 100,
+          failedTargets: [...failedTargets],
+          targetProgress: { ...targetProgress },
+          endTime: Date.now(),
+          error: completed > 0 ? undefined : t('model:device.batchDeletePartial', { ok: 0, failed: failedTargets.length }),
+        })
+      } else {
+        updateTask(taskId, { status: 'completed', completed, failed: 0, progress: 100, targetProgress: { ...targetProgress }, endTime: Date.now() })
+      }
+      if (failedTargets.length > 0) {
+        showToast(t('model:device.batchDeletePartial', { ok: completed, failed: failedTargets.length }), 'error')
+      } else {
+        showToast(t('model:device.batchDeleteSuccess', { count: names.length }))
+      }
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now() })
+      }
+    } finally {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', completed, failed: failedTargets.length, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, endTime: Date.now() })
+      }
+      unregisterTaskAbort(taskId)
+      setBatchDeleting(false)
+      setSelected(new Set())
+      load(ip)
     }
   }
 

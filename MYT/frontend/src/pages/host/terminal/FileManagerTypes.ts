@@ -1,3 +1,5 @@
+
+// FileManagerTypes（terminal）：模块文件。
 // 跨栏复制/粘贴的统一条目载荷（FileManagerModal + useFileManagerTransfer 共用）
 export interface ClipboardItem {
   name: string

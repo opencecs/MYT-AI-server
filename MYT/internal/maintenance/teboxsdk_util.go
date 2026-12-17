@@ -31,7 +31,7 @@ func httpGetFast(url string) (*httpResp, error) {
 	client := &http.Client{
 		Timeout: 2 * time.Second,
 		Transport: &http.Transport{
-			Proxy: nil,
+			Proxy:       nil,
 			DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
 		},
 	}

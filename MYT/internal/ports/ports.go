@@ -14,8 +14,8 @@ const (
 	PortRPA       = 9083  // RPA
 	PortVideo     = 10000 // 投屏视频
 	PortControl   = 10001 // 投屏控制
-	PortCameraTCP = 10006 // 摄像头TCP
-	PortCameraUDP = 10007 // 摄像头UDP
+	PortCameraTCP = 10006 // 摄像头TCP（兼 WHIP HTTP 控制与信令复用口）
+	PortCameraUDP = 10007 // 摄像头UDP（WHIP 媒体固定端口）
 	PortWebRTC    = 10008 // WebRTC
 )
 
@@ -35,12 +35,22 @@ const (
 // BasePort 非桥接端口计算基数
 const BasePort = 30000
 
+// IsMacvlanNetworkName 判断网络名是否属于 macvlan 独立 IP 网络（精确匹配 "myt" 或 "macvlan*"，
+// 显式排除私有桥接网卡 "myt_bridge_*"，避免把私有网卡误判为独立 IP 直连）。
+func IsMacvlanNetworkName(networkName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(networkName))
+	if lower == "" || strings.HasPrefix(lower, "myt_bridge") {
+		return false
+	}
+	return lower == "myt" || strings.HasPrefix(lower, "macvlan")
+}
+
 // IsMacvlanDirect 判断是否为 macvlan 直连模式（桥接）
-// 条件：networkName 含 "myt" 且 portBindings 为空
+// 条件：networkName 为 macvlan 独立 IP 网络且 portBindings 为空
 // 此时容器有独立IP，直接用容器IP+容器内部端口访问
-// mytBridge 虽然名字含 "myt" 但有 portBindings，属于非桥接（端口映射模式）
+// myt_bridge_* 虽然名字含 "myt" 但属于私有桥接（端口映射模式），绝不按直连处理
 func IsMacvlanDirect(networkName string, portBindings map[string][]config.PortBinding) bool {
-	if !strings.Contains(strings.ToLower(networkName), "myt") {
+	if !IsMacvlanNetworkName(networkName) {
 		return false
 	}
 	return len(portBindings) == 0

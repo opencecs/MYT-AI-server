@@ -72,6 +72,7 @@ func (m *Manager) FillDeviceIDByIP(ip, deviceID string) bool {
 	return false
 }
 
+// GetOnlineDevices 返回在线设备快照。
 func (m *Manager) GetOnlineDevices() []DeviceCache {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -86,6 +87,7 @@ func (m *Manager) GetOnlineDevices() []DeviceCache {
 	return result
 }
 
+// GetOnlineDeviceIPs 返回在线设备 IP 列表。
 func (m *Manager) GetOnlineDeviceIPs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -100,6 +102,7 @@ func (m *Manager) GetOnlineDeviceIPs() []string {
 	return ips
 }
 
+// GetOnlineDeviceIDs 返回在线设备 deviceID 列表。
 func (m *Manager) GetOnlineDeviceIDs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -114,6 +117,7 @@ func (m *Manager) GetOnlineDeviceIDs() []string {
 	return ids
 }
 
+// GetAllDeviceIDs 返回全部设备 deviceID 列表。
 func (m *Manager) GetAllDeviceIDs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

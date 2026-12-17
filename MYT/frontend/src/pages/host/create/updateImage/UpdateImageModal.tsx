@@ -1,3 +1,5 @@
+// 更新云机镜像弹窗（单实例）。
+
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { DeviceState, AndroidInfo } from '../../../../types/index'
@@ -6,10 +8,12 @@ import {
   inputCls, labelCls,
 } from '../lib/CreateInstanceConstants'
 import { MirrorDropdown } from '../lib/MirrorDropdown'
+import { CustomResolutionFields } from '../parts/ContainerFormFields'
 import { useUpdateImageState } from './useUpdateImageState'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../../hooks/useNoteSync'
-import Select from '../../../../components/Select'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { useAndroidNotes } from '../../../../hooks/device/useNoteSync'
+import { bridgeRangePlaceholderEx, bridgeRangeTitle } from '../lib/bridgeIp'
+import Select from '../../../../components/ui/Select'
 
 interface Props {
   device: DeviceState
@@ -21,6 +25,7 @@ interface Props {
 const toggleCls = 'relative w-8 h-4 rounded-full transition-colors cursor-pointer'
 const toggleDotCls = 'absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform shadow-sm'
 
+/** 更新云机镜像弹窗（单实例）：选目标镜像 + 任务队列化更新。 */
 function UpdateImageModal({ device, android, onClose, onUpdated }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
@@ -33,6 +38,7 @@ function UpdateImageModal({ device, android, onClose, onUpdated }: Props) {
     selectedLocalModel, setSelectedLocalModel,
     dnsType, setDnsType, customDns, setCustomDns,
     sandboxSize, setSandboxSize, resolution, setResolution,
+    customResolution, setCustomResolution,
     androidVersion,
     enforce, setEnforce,
     enableMagisk, setEnableMagisk,
@@ -127,9 +133,13 @@ function UpdateImageModal({ device, android, onClose, onUpdated }: Props) {
               <label className={labelCls}>{t('host:create.resolution')}</label>
               <Select value={resolution} onChange={setResolution} options={RESOLUTION_OPTIONS.map(o => ({ value: o.value, label: t(`host:create.${o.labelKey}`) }))} />
             </div>
+          </div>
+          {resolution === 'custom' && (
+            <CustomResolutionFields form={{ customResolution, setCustomResolution }} />
+          )}
+          <div className="flex gap-3">
             <div className="flex-1">
               <label className={labelCls}>{t('host:create.networkType')}</label>
-              {/* 网卡类型下拉 + 子控件同一行（高度恒定，切换不跳动）：公有=桥接开关+IP；私有=网卡选择 */}
               <div className="flex items-center gap-2">
                 <Select
                   value={networkCardType}
@@ -146,7 +156,7 @@ function UpdateImageModal({ device, android, onClose, onUpdated }: Props) {
                     <div className={toggleCls + (enableBridge ? ' bg-blue-500' : ' bg-gray-200') + ' shrink-0'} onClick={() => setEnableBridge(!enableBridge)}>
                       <div className={toggleDotCls + (enableBridge ? ' translate-x-4' : '')} />
                     </div>
-                    <input type="text" value={enableBridge ? macVlanIp : ''} onChange={e => setMacVlanIp(e.target.value)} title={macVlanGw ? `${t('host:create.gateway')} ${macVlanGw}` : undefined} placeholder={enableBridge && bridgeRange ? `${bridgeRange.start} ~ ${bridgeRange.end}` : t('host:create.bridgeDisabled')} disabled={!enableBridge} className={`flex-1 min-w-0 ${inputCls} ${!enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
+                    <input type="text" value={enableBridge ? macVlanIp : ''} onChange={e => setMacVlanIp(e.target.value)} title={bridgeRangeTitle(bridgeRange, macVlanGw)} placeholder={bridgeRangePlaceholderEx(enableBridge, bridgeRange, t('host:create.bridgeDisabled'), t('host:create.bridgeRangeUnavailable'))} disabled={!enableBridge} className={`flex-1 min-w-0 ${inputCls} ${!enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
                   </>
                 ) : (
                   <Select

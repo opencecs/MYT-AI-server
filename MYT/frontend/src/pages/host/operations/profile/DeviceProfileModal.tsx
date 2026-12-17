@@ -1,10 +1,12 @@
+// 设备档案弹窗（V4 POST /android/configure）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { AndroidInfo, AndroidProfile } from '../../../../types/index'
-import { getErrorMessage } from '../../../../utils/error'
-import { showToast } from '../../../../components/Toast'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
+import { getErrorMessage } from '../../../../utils/ui/error'
+import { showToast } from '../../../../components/ui/Toast'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
 
 interface Props {
   android: AndroidInfo

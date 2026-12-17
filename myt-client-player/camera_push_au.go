@@ -1,9 +1,9 @@
-//go:build windows
+//go:build !linux
 
 package main
 
-// H.264 Annex-B 裸流的 NAL/AU 拆分：自研推流器把 ffmpeg h264 pipe 输出
-// 切分为 TLV 协议要求的 SPS/PPS 消息与帧消息（AU 级）。
+// H.264 Annex-B 裸流的 NAL/AU 拆分：把推流编码输出（windows=ffmpeg h264 pipe，
+// darwin=VTCompressionSession 回调）切分为 TLV 协议要求的 SPS/PPS 消息与帧消息（AU 级）。
 
 // auSplitter 把 ffmpeg h264 pipe 裸流按 NAL 拆分为 SPS/PPS 消息与帧消息（AU 级）。
 // baseline profile 每帧仅 1 个 slice NAL：SPS/PPS 成对到达即发一条 SPS/PPS 消息；
@@ -50,6 +50,20 @@ func (s *auSplitter) feed(b []byte, emitSps, emitFrame func([]byte)) {
 			s.pending = append(s.pending, nalWithSC...)
 		}
 		s.buf = s.buf[next:]
+	}
+	// 归位复用底层数组，防止 s.buf = s.buf[next:] 持续漂移触发反复扩容拷贝。
+	const maxRetainCap = 2 << 20 // 2MB 上限，极端大帧后释放收缩
+	if len(s.buf) == 0 {
+		if cap(s.buf) > maxRetainCap {
+			s.buf = nil
+		} else {
+			s.buf = s.buf[:0]
+		}
+	} else if cap(s.buf) > 64*1024 && len(s.buf) < cap(s.buf)/4 {
+		// 剩余数据很少但头部空洞很大，分配紧致新切片拷贝以真正回收前端空洞（原 s.buf[:cap(s.buf)] 原地自拷贝无效）
+		nb := make([]byte, len(s.buf))
+		copy(nb, s.buf)
+		s.buf = nb
 	}
 }
 

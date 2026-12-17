@@ -1,7 +1,9 @@
+// iSCSI Target 状态 hook（轮询与刷新）。
+
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as IscsiTargetService from '../../../bindings/github.com/moyunteng/myt/iscsitargetservicewrapper'
-import { showToast } from '../../components/Toast'
+import * as IscsiTargetService from '../../../bindings/github.com/moyunteng/myt/services/iscsisvc/iscsitargetservicewrapper'
+import { showToast } from '../../components/ui/Toast'
 
 export interface TargetStatus {
   running: boolean
@@ -27,11 +29,12 @@ export interface IscsiTarget {
   refreshDisks: () => Promise<void>
   startTarget: () => Promise<void>
   stopTarget: () => Promise<void>
-  createDisk: (name: string, sizeGB: number, storageDir: string) => Promise<void>
-  deleteDisk: (name: string, force?: boolean) => Promise<void>
+  createDisk: (name: string, sizeGB: number, storageDir: string, diskType?: string) => Promise<boolean>
+  deleteDisk: (name: string, force?: boolean) => Promise<boolean>
   resizeDisk: (deviceIP: string, name: string, newSizeGB: number) => Promise<boolean>
 }
 
+/** iSCSI Target 状态 hook：目标列表/会话/端口轮询与刷新。 */
 export function useIscsiTarget(): IscsiTarget {
   const { t } = useTranslation()
   const [status, setStatus] = useState<TargetStatus>({ running: false, iqn: '', portal: '', apiAddr: '' })
@@ -87,30 +90,35 @@ export function useIscsiTarget(): IscsiTarget {
     }
   }
 
-  const createDisk = async (name: string, sizeGB: number, storageDir: string, diskType: string = 'fixed') => {
-    if (!name.trim()) { showToast(t('diskless:toast.enterDiskName'), 'error'); return }
-    if (sizeGB <= 0) { showToast(t('diskless:toast.enterValidDiskSize'), 'error'); return }
+  const createDisk = async (name: string, sizeGB: number, storageDir: string, diskType: string = 'fixed'): Promise<boolean> => {
+    if (!name.trim()) { showToast(t('diskless:toast.enterDiskName'), 'error'); return false }
+    const intSize = Math.floor(sizeGB)
+    if (intSize <= 0 || intSize !== sizeGB) { showToast(t('diskless:toast.enterIntegerDiskSize'), 'error'); return false }
     setLoading(true)
     try {
-      const result = await IscsiTargetService.CreateDisk(name.trim(), sizeGB, diskType, storageDir) as any
+      const result = await IscsiTargetService.CreateDisk(name.trim(), intSize, diskType, storageDir) as any
       showToast(t('diskless:toast.diskCreated', { lun: result?.lun ?? '-' }))
       await refreshDisks()
+      return true
     } catch (e: any) {
       showToast(t('diskless:toast.createFailed', { error: e }), 'error')
+      return false
     } finally {
       setLoading(false)
     }
   }
 
-  const deleteDisk = async (name: string, force: boolean = false) => {
-    if (!name.trim()) { showToast(t('diskless:toast.enterDiskName'), 'error'); return }
+  const deleteDisk = async (name: string, force: boolean = false): Promise<boolean> => {
+    if (!name.trim()) { showToast(t('diskless:toast.enterDiskName'), 'error'); return false }
     setLoading(true)
     try {
       await IscsiTargetService.DeleteDisk(name.trim(), force)
       showToast(t('diskless:toast.diskDeleted'))
       await refreshDisks()
+      return true
     } catch (e: any) {
       showToast(t('diskless:toast.deleteFailed', { error: e }), 'error')
+      return false
     } finally {
       setLoading(false)
     }
@@ -118,11 +126,21 @@ export function useIscsiTarget(): IscsiTarget {
 
   const resizeDisk = async (deviceIP: string, name: string, newSizeGB: number): Promise<boolean> => {
     if (!name.trim()) { showToast(t('diskless:toast.diskNameEmpty'), 'error'); return false }
-    if (newSizeGB <= 0) { showToast(t('diskless:toast.enterValidNewSize'), 'error'); return false }
+    const intSize = Math.floor(newSizeGB)
+    if (intSize <= 0 || intSize !== newSizeGB) { showToast(t('diskless:toast.enterValidNewSize'), 'error'); return false }
     setLoading(true)
     try {
-      await IscsiTargetService.ResizeDisk(deviceIP, name.trim(), newSizeGB)
-      showToast(t('diskless:toast.diskResized', { name, size: newSizeGB }))
+      const res = await IscsiTargetService.ResizeDisk(deviceIP, name.trim(), intSize) as any
+      if (res && res.success === false) {
+        showToast(t('diskless:toast.resizeFailed', { error: res.warning || '设备端扩容返回失败' }), 'error')
+        await refreshDisks()
+        return false
+      }
+      if (res?.warning) {
+        showToast(res.warning, 'warning')
+      } else {
+        showToast(t('diskless:toast.diskResized', { name, size: intSize }))
+      }
       await refreshDisks()
       return true
     } catch (e: any) {

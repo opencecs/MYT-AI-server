@@ -1,8 +1,10 @@
+// 单实例投屏弹窗（V3/V4 双协议）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as ScreencastService from '../../../../bindings/github.com/moyunteng/myt/screencastservicewrapper'
-import { useDeployMode } from '../../../hooks/useDeployMode'
-import { getErrorMessage } from '../../../utils/error'
+import * as ScreencastService from '../../../../bindings/github.com/moyunteng/myt/services/screencastsvc/screencastservicewrapper'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { getErrorMessage } from '../../../utils/ui/error'
 
 interface Props {
   deviceIP: string
@@ -20,6 +22,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 单实例投屏弹窗：创建投屏窗口（V3 RTSP / V4 tebox 双协议分支）。 */
 function ScreenCastModal({ deviceIP, slot, orientation, v4Backend, v4InstanceID, v4Title, onClose }: Props) {
   const { t } = useTranslation()
   const { mode } = useDeployMode()

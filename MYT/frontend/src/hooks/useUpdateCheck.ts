@@ -1,3 +1,5 @@
+// 客户端自更新 Context：检查→下载→安装状态机。
+
 import { useState, useEffect, createContext, useContext } from 'react'
 import { Events } from '@wailsio/runtime'
 import * as AppService from '../../bindings/github.com/moyunteng/myt/appservice'
@@ -31,10 +33,12 @@ const UpdateContext = createContext<UpdateState | null>(null)
 
 export const UpdateProvider = UpdateContext.Provider
 
+/** 读取更新上下文（必须在 UpdateProvider 内使用）。 */
 export function useUpdateState() {
   return useContext(UpdateContext) as UpdateState
 }
 
+/** 客户端自更新状态 hook：检查→下载→安装全流程状态机 + 结果缓存。 */
 export function useUpdateCheck() {
   const [updateStep, setUpdateStep] = useState<UpdateStep>('idle')
   const [updateResult, setUpdateResult] = useState<UpdateResult | null>(null)

@@ -11,6 +11,8 @@ import (
 
 const ctrlVersion = "LGCtrlV01"
 
+const ctrlQueueCap = 128
+
 // ControlChannel manages UDP/TCP control connection to remote device.
 type ControlChannel struct {
 	mu      sync.Mutex
@@ -21,9 +23,18 @@ type ControlChannel struct {
 	primaryAddr *net.UDPAddr
 	targets     []net.Addr
 	primary     string
-	msgCh       chan []byte
-	done        chan struct{}
-	closeOnce   sync.Once // prevents double-close panic on done
+	slaves      *slaveFanout
+
+	// 保序发送队列（替代固定 channel）：
+	// 1. 队尾连续 MsgMouseMotion 自动合并为最新坐标（消除高刷鼠标/群控拖尾延迟）；
+	// 2. 满队列时只驱逐最老的 MsgMouseMotion，确保 MOUSEKEY/KEYCMD/KEYBOARD 等关键离散事件绝不被挤丢，
+	//    且严格维持 Down -> Move -> Up 的 FIFO 因果顺序。
+	qMu       sync.Mutex
+	qCond     *sync.Cond
+	q         [][]byte
+	qClosed   bool
+	done      chan struct{}
+	closeOnce sync.Once // prevents double-close panic on done
 
 	wg sync.WaitGroup // tracks sendLoop and tcpReadLoop goroutines
 
@@ -33,11 +44,14 @@ type ControlChannel struct {
 
 // NewControlChannel creates a new control channel.
 func NewControlChannel(useTCP bool) *ControlChannel {
-	return &ControlChannel{
+	c := &ControlChannel{
 		useTCP: useTCP,
-		msgCh:  make(chan []byte, 64),
+		q:      make([][]byte, 0, ctrlQueueCap),
 		done:   make(chan struct{}),
+		slaves: newSlaveFanout(nil),
 	}
+	c.qCond = sync.NewCond(&c.qMu)
+	return c
 }
 
 // Connect establishes the control connection.
@@ -64,14 +78,6 @@ func (c *ControlChannel) Connect(host string, port int) error {
 			tc.SetNoDelay(true)
 		}
 		c.conn = conn
-
-		// TCP 模式也需要 UDP socket 来给被控设备发控制消息
-		udpConn, err := net.ListenUDP("udp", nil)
-		if err != nil {
-			logf("[ctrl] tcp mode: udp listen failed (batch control disabled): %v\n", err)
-		} else {
-			c.udpConn = udpConn
-		}
 
 		// TCP handshake: [length_byte]["LGCtrlV01\0"]
 		id := []byte(ctrlVersion)
@@ -158,17 +164,72 @@ func (c *ControlChannel) SetTargetList(list string) {
 	for i, t := range c.targets {
 		logf("[ctrl]   target[%d]: %s (%T)\n", i, t, t)
 	}
+	if len(c.targets) > 1 {
+		c.slaves.SetTargets(c.targets[1:])
+	} else {
+		c.slaves.SetTargets(nil)
+	}
 }
 
-// Send enqueues a message for sending.
+func isCtrlMouseMotion(msg []byte) bool {
+	return len(msg) >= 3 && msg[2] == MsgMouseMotion
+}
+
+// Send enqueues a message for sending with coalescing for high-frequency mouse motion
+// and drop-protection for critical discrete events (mouse down/up, keys, commands).
 func (c *ControlChannel) Send(msg []byte) {
-	// UDP/TCP 模式（原有逻辑）
-	select {
-	case c.msgCh <- msg:
-	default:
-		// queue full, drop — return pooled buffer if applicable
-		returnPooledMsg(msg)
+	if len(msg) == 0 {
+		return
 	}
+	c.qMu.Lock()
+	if c.qClosed {
+		c.qMu.Unlock()
+		returnPooledMsg(msg)
+		return
+	}
+	isMotion := isCtrlMouseMotion(msg)
+	// 队尾同样是 MouseMotion 时直接用最新坐标覆盖，减少积压并保持 FIFO 顺序
+	if isMotion && len(c.q) > 0 && isCtrlMouseMotion(c.q[len(c.q)-1]) {
+		old := c.q[len(c.q)-1]
+		c.q[len(c.q)-1] = msg
+		c.qMu.Unlock()
+		returnPooledMsg(old)
+		return
+	}
+	if len(c.q) >= ctrlQueueCap {
+		if isMotion {
+			// 队列满时新来的移动包直接丢弃，不挤占关键事件
+			c.qMu.Unlock()
+			returnPooledMsg(msg)
+			return
+		}
+		// 关键离散事件：优先驱逐队内最老的一条 MouseMotion 腾位
+		evicted := -1
+		for i, item := range c.q {
+			if isCtrlMouseMotion(item) {
+				evicted = i
+				break
+			}
+		}
+		if evicted >= 0 {
+			old := c.q[evicted]
+			copy(c.q[evicted:], c.q[evicted+1:])
+			c.q[len(c.q)-1] = msg
+			c.qMu.Unlock()
+			returnPooledMsg(old)
+			return
+		}
+		// 极端情况：队列全部被关键事件占满，丢弃最老 1 条保最新（如 MOUSEUP）
+		old := c.q[0]
+		copy(c.q, c.q[1:])
+		c.q[len(c.q)-1] = msg
+		c.qMu.Unlock()
+		returnPooledMsg(old)
+		return
+	}
+	c.q = append(c.q, msg)
+	c.qCond.Signal()
+	c.qMu.Unlock()
 }
 
 // TargetCount 返回当前扇出目标数量（含主控自身目标）。
@@ -183,11 +244,18 @@ func (c *ControlChannel) TargetCount() int {
 func (c *ControlChannel) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
+		c.qMu.Lock()
+		c.qClosed = true
+		c.qCond.Broadcast()
+		c.qMu.Unlock()
 	})
 
 	// Wait for goroutines to exit before closing connections
 	// (ensures no goroutine is using conn/udpConn after Close returns)
 	c.wg.Wait()
+	if c.slaves != nil {
+		c.slaves.Close()
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -202,27 +270,26 @@ func (c *ControlChannel) Close() {
 func (c *ControlChannel) sendLoop() {
 	defer c.wg.Done()
 	for {
-		select {
-		case <-c.done:
-			// Drain remaining messages to return pooled buffers
-			for {
-				select {
-				case msg := <-c.msgCh:
-					returnPooledMsg(msg)
-				default:
-					return
-				}
-			}
-		case msg := <-c.msgCh:
-			// Quick check: skip if already closed
-			select {
-			case <-c.done:
-				returnPooledMsg(msg)
-				return
-			default:
-			}
-			c.sendMsg(msg)
+		c.qMu.Lock()
+		for len(c.q) == 0 && !c.qClosed {
+			c.qCond.Wait()
 		}
+		if c.qClosed {
+			pending := c.q
+			c.q = nil
+			c.qMu.Unlock()
+			for _, msg := range pending {
+				returnPooledMsg(msg)
+			}
+			return
+		}
+		msg := c.q[0]
+		copy(c.q, c.q[1:])
+		c.q[len(c.q)-1] = nil
+		c.q = c.q[:len(c.q)-1]
+		c.qMu.Unlock()
+
+		c.sendMsg(msg)
 	}
 }
 
@@ -275,34 +342,30 @@ func (c *ControlChannel) sendMsg(msg []byte) {
 	wireBuf := msg[:wireLen]
 
 	if !c.useTCP {
-		// UDP: copy targets under lock, then send without holding lock.
-		// UDP uses the wire-length bytes; pooled buffers may be larger.
-		// Sending the full buffer would break Android key commands.
+		// 主控 0ms 同步直发；被控走异步微错峰扇出（避免 12 台同帧撞死 Mali GPU）。
 		c.mu.Lock()
 		udpConn := c.udpConn
-		targets := make([]net.Addr, len(c.targets))
-		copy(targets, c.targets)
+		primaryAddr := c.primaryAddr
+		hasSlaves := len(c.targets) > 1
 		c.mu.Unlock()
 
-		if udpConn != nil {
-			for _, t := range targets {
-				udpConn.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
-				if _, err := udpConn.WriteTo(wireBuf, t); err != nil {
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-						continue
-					}
+		if udpConn != nil && primaryAddr != nil {
+			udpConn.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
+			if _, err := udpConn.WriteTo(wireBuf, primaryAddr); err != nil {
+				if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
 					logf("[ctrl] udp write error: %v\n", err)
 				}
 			}
 			udpConn.SetWriteDeadline(time.Time{})
 		}
+		if hasSlaves && c.slaves != nil {
+			c.slaves.Enqueue(wireBuf)
+		}
 	} else {
-		// TCP: send only wire-length bytes.
+		// TCP 主控 0ms 直发；被控走异步微错峰纯 UDP 扇出。
 		c.mu.Lock()
 		conn := c.conn
-		targets := make([]net.Addr, len(c.targets))
-		copy(targets, c.targets)
-		udpConn := c.udpConn
+		hasSlaves := len(c.targets) > 1
 		c.mu.Unlock()
 
 		if conn != nil {
@@ -310,24 +373,8 @@ func (c *ControlChannel) sendMsg(msg []byte) {
 				logf("[ctrl] tcp write error: %v\n", err)
 			}
 		}
-		// TCP 模式下，额外通过 UDP 发送给被控设备。
-		if udpConn != nil && len(targets) > 1 {
-			for i, t := range targets[1:] {
-				udpConn.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
-				n, err := udpConn.WriteTo(wireBuf, t)
-				if err != nil {
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-						logf("[ctrl] tcp+udp batch target[%d] %s: write timeout\n", i, t)
-						continue
-					}
-					logf("[ctrl] tcp+udp batch target[%d] %s: write error: %v\n", i, t, err)
-				} else {
-					logf("[ctrl] tcp+udp batch target[%d] %s: sent %d bytes\n", i, t, n)
-				}
-			}
-			udpConn.SetWriteDeadline(time.Time{})
-		} else if udpConn == nil && len(targets) > 1 {
-			logf("[ctrl] tcp+udp: udpConn is nil, cannot send to %d batch targets\n", len(targets)-1)
+		if hasSlaves && c.slaves != nil {
+			c.slaves.Enqueue(wireBuf)
 		}
 	}
 

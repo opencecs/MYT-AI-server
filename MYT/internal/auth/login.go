@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	apiBaseURL     = "https://moyunteng.com/api/sp_api.php"
-	apiSalt        = "454&*&*fsdff"
-	apiGeneralURL  = "https://www.moyunteng.com/api/api.php"
+	apiBaseURL    = "https://moyunteng.com/api/sp_api.php"
+	apiSalt       = "454&*&*fsdff"
+	apiGeneralURL = "https://www.moyunteng.com/api/api.php"
 	// apiGeneralSalt api.php 体系签名盐。以壳子权威配置 lib/inc/my_config.inc.php 的
 	// API_SIGN_KEY = '@#1234A98413G=--..234' 为准（以 @# 开头，不含前导 '#'）。
 	// 注意：internal/account/slot/slot.go 的盐为 "#@#..."（多一个前导 '#'），该接口实测可用，勿在此统一。

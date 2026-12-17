@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // --- 主机 MAC 地址查询 ---
@@ -17,14 +19,15 @@ var macRe = regexp.MustCompile(`([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}`)
 // LookupMAC 查系统 ARP 表中该 IP 的 MAC 地址（小写冒号分隔），查不到返回空串。
 // 调用前先与该 IP 有过通信（探测/截图请求）可保证 ARP 条目新鲜。
 func LookupMAC(ip string) string {
-	var out []byte
-	var err error
+	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		out, err = exec.Command("arp", "-a", ip).Output()
+		cmd = exec.Command("arp", "-a", ip)
 	} else {
 		// macOS/Linux：arp -n <ip>（不发起 DNS/网络解析）
-		out, err = exec.Command("arp", "-n", ip).Output()
+		cmd = exec.Command("arp", "-n", ip)
 	}
+	util.HideCmdWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

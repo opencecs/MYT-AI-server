@@ -19,6 +19,7 @@ type Manager struct {
 	mu     sync.RWMutex
 }
 
+// NewManager 创建 LUN 后端存储管理器。
 func NewManager(dir string) *Manager {
 	return &Manager{
 		luns:   make(map[int]*LUN),
@@ -28,6 +29,7 @@ func NewManager(dir string) *Manager {
 	}
 }
 
+// Dir 返回后端文件目录。
 func (m *Manager) Dir() string { return m.dir }
 
 // registryPath 返回注册表文件路径
@@ -35,7 +37,7 @@ func (m *Manager) registryPath() string {
 	return filepath.Join(m.dir, "registry.json")
 }
 
-// saveRegistry 持久化磁盘名 -> 存储目录映射
+// saveRegistry 持久化磁盘名 -> 存储目录映射（写临时文件并原子重命名，防崩溃损坏注册表）
 func (m *Manager) saveRegistry() error {
 	data := make(map[string]registryEntry)
 	for name, storageDir := range m.paths {
@@ -43,6 +45,7 @@ func (m *Manager) saveRegistry() error {
 		entry := registryEntry{StorageDir: storageDir}
 		if lun != nil {
 			entry.LUNID = lun.ID
+			entry.Type = lun.Type()
 		}
 		data[name] = entry
 	}
@@ -50,26 +53,46 @@ func (m *Manager) saveRegistry() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.registryPath(), b, 0600)
+	regPath := m.registryPath()
+	tmpPath := regPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, regPath)
 }
 
-// loadRegistry 从注册表加载磁盘名 -> 存储目录映射
-func (m *Manager) loadRegistry() error {
+// loadRegistry 从注册表加载磁盘名 -> 注册条目的映射
+func (m *Manager) loadRegistry() (map[string]registryEntry, error) {
 	b, err := os.ReadFile(m.registryPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	var data map[string]registryEntry
 	if err := json.Unmarshal(b, &data); err != nil {
-		return err
+		return nil, err
 	}
 	for name, entry := range data {
 		m.paths[name] = entry.StorageDir
 	}
-	return nil
+	return data, nil
 }
 
 // diskDir 返回磁盘映像文件的存储目录
@@ -116,6 +139,7 @@ func (m *Manager) CreateAutoID(name string, sizeGB int64, thin bool, storageDir 
 	return m.createLocked(name, sizeGB, lunID, thin, storageDir)
 }
 
+// Create 创建指定大小的 LUN 后端文件。
 func (m *Manager) Create(name string, sizeGB int64, lunID int, thin bool, storageDir string) (*LUN, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
@@ -169,9 +193,8 @@ func (m *Manager) createLocked(name string, sizeGB int64, lunID int, thin bool, 
 	return lun, nil
 }
 
-// Delete 删除 LUN：关闭 backend → 带重试删除映像文件 → 更新内存与注册表。
-// 文件删除最终失败时回滚（重新打开 backend，磁盘保持可用）并返回真实错误，
-// 避免「注册表已删、img 文件残留」的孤儿状态（残留文件会在下次启动 LoadExisting 时被复活）。
+// Delete 删除 LUN：先从内存摘除防止并发 I/O，关闭 backend 后锁外删文件；
+// 文件删除失败时重新打开并还原内存映射，避免孤儿文件在下次启动复活。
 func (m *Manager) Delete(name string) error {
 	m.mu.Lock()
 	lun, exists := m.byName[name]
@@ -179,6 +202,10 @@ func (m *Manager) Delete(name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("LUN %q not found", name)
 	}
+	storageDir := m.paths[name]
+	delete(m.luns, lun.ID)
+	delete(m.byName, name)
+	delete(m.paths, name)
 	if err := lun.Backend.Close(); err != nil {
 		log.Printf("[iSCSI Target] 磁盘 %s 关闭 backend 失败: %v", name, err)
 	}
@@ -189,8 +216,11 @@ func (m *Manager) Delete(name string) error {
 	if err := removeFileWithRetry(lun.FilePath); err != nil {
 		log.Printf("[iSCSI Target] 磁盘 %s 映像文件删除失败，回滚: %v", name, err)
 		m.mu.Lock()
-		if b, _, oerr := openBackend(lun.FilePath); oerr == nil {
+		if b, _, oerr := openBackend(lun.FilePath, lun.Type()); oerr == nil {
 			lun.Backend = b
+			m.luns[lun.ID] = lun
+			m.byName[name] = lun
+			m.paths[name] = storageDir
 		} else {
 			log.Printf("[iSCSI Target] 磁盘 %s 回滚时重新打开 backend 失败: %v", name, oerr)
 		}
@@ -200,16 +230,43 @@ func (m *Manager) Delete(name string) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.luns, lun.ID)
-	delete(m.byName, name)
-	delete(m.paths, name)
-
 	if err := m.saveRegistry(); err != nil {
 		log.Printf("[iSCSI Target] 保存注册表失败（磁盘已删除但注册表未更新）: %v", err)
 	}
 
 	log.Printf("[iSCSI Target] 磁盘已删除: name=%s path=%s", name, lun.FilePath)
 	return nil
+}
+
+// SyncAll 将全部已打开的 LUN 后端刷盘但不关闭句柄（Target 停止服务时调用，保证重启后继续可用）。
+func (m *Manager) SyncAll() {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, lun := range m.luns {
+		if lun == nil || lun.Backend == nil {
+			continue
+		}
+		if err := lun.Backend.Sync(); err != nil {
+			log.Printf("[iSCSI Target] 同步磁盘 %s 失败: %v", lun.Name, err)
+		}
+	}
+}
+
+// CloseAll 刷盘并关闭所有已打开的 LUN 后端（进程退出释放句柄时调用）。
+func (m *Manager) CloseAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, lun := range m.luns {
+		if lun == nil || lun.Backend == nil {
+			continue
+		}
+		if err := lun.Backend.Sync(); err != nil {
+			log.Printf("[iSCSI Target] 退出同步磁盘 %s 失败: %v", lun.Name, err)
+		}
+		if err := lun.Backend.Close(); err != nil {
+			log.Printf("[iSCSI Target] 退出关闭磁盘 %s 失败: %v", lun.Name, err)
+		}
+	}
 }
 
 // removeFileWithRetry 带重试删除文件（最多 attempts 次，间隔 500ms）
@@ -256,6 +313,7 @@ func (m *Manager) Resize(name string, newSizeGB int64) error {
 	return nil
 }
 
+// Get 按 ID 获取 LUN 后端。
 func (m *Manager) Get(id int) (*LUN, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -263,6 +321,7 @@ func (m *Manager) Get(id int) (*LUN, bool) {
 	return lun, ok
 }
 
+// List 列出全部 LUN 后端。
 func (m *Manager) List() []*LUN {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

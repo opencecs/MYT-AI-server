@@ -7,26 +7,38 @@ import (
 )
 
 // TestComputeSinglePortraitLayout 验证单台竖屏窗口尺寸：
-// 目标是「窗口内画面（SDL 区）精确等于壳子画面 480x798」（±10px 容差）。
-// 画面比例 0.6015 ≠ 流比例 0.5625——不传 -fill 会 letterbox 左右各 ~15px 黑边
-//（2026-10-28 用户拍板「不变形」优先，-fill 已废弃，player 侧恒忽略）。
-// player 语义：画面宽 = 客户区 - sideW，画面高 = 客户区 - navBar（matrixUIScale 缩放）；
-// 客户区 = 窗口外框 - 边框（computeWindowMetrics 实测）。
+// 默认 9:16（720:1280）在 scale=0.7 时画面精确为 ~449x798（零黑边、零拉伸）；
+// 传入异形容器比例（如 720x1600 9:20、480x800 3:5）时按真实比例计算宽度，避免首帧跳变。
 func TestComputeSinglePortraitLayout(t *testing.T) {
-	pos := ComputeSinglePortraitLayout(SideCollapsedW, 0.7)
 	frameW, frameH := computeWindowMetrics(0)
-	// navBar：uiScale = min((480+52)/464, (798+48)/780) = min(1.15, 1.09) → 1.0（大窗不缩）
 	navBarH := float64(NavBarHeight)
+
+	// 1. 默认 9:16（720x1280）→ ~449x798
+	pos := ComputeSinglePortraitLayout(SideCollapsedW, 0.7)
 	picW := float64(pos.W) - float64(SideCollapsedW) - float64(frameW)
 	picH := float64(pos.H) - navBarH - float64(frameH)
-	if diff := int(picW) - 480; diff < -10 || diff > 10 {
-		t.Errorf("picW = %.0f, want ~480 (±10)", picW)
+	if diff := int(picW) - 449; diff < -3 || diff > 3 {
+		t.Errorf("default 9:16 picW = %.0f, want ~449 (±3)", picW)
 	}
-	if diff := int(picH) - 798; diff < -10 || diff > 10 {
-		t.Errorf("picH = %.0f, want ~798 (±10)", picH)
+	if diff := int(picH) - 798; diff < -3 || diff > 3 {
+		t.Errorf("default 9:16 picH = %.0f, want ~798 (±3)", picH)
 	}
 	// 居中哨兵：不传 -winx/-winy
 	if pos.X != WinPosUnset || pos.Y != WinPosUnset {
 		t.Errorf("X/Y = %d/%d, want WinPosUnset", pos.X, pos.Y)
+	}
+
+	// 2. 全面屏 720x1600（aspect=0.45）→ ~359x798
+	tall := ComputeSinglePortraitLayoutForAspect(SideCollapsedW, 0.7, 720.0/1600.0)
+	tallW := float64(tall.W) - float64(SideCollapsedW) - float64(frameW)
+	if diff := int(tallW) - 359; diff < -5 || diff > 5 {
+		t.Errorf("9:20 picW = %.0f, want ~359 (±5)", tallW)
+	}
+
+	// 3. 老竖屏 480x800（aspect=0.60）→ ~479x798
+	wide := ComputeSinglePortraitLayoutForAspect(SideCollapsedW, 0.7, 480.0/800.0)
+	wideW := float64(wide.W) - float64(SideCollapsedW) - float64(frameW)
+	if diff := int(wideW) - 479; diff < -5 || diff > 5 {
+		t.Errorf("3:5 picW = %.0f, want ~479 (±5)", wideW)
 	}
 }

@@ -112,8 +112,11 @@ func TestScanUpdatesExistingDevice(t *testing.T) {
 		{IP: "192.168.1.21", DeviceID: "udp-21", DeviceName: "c1", Version: "v0"},
 	}}, cm)
 	var probed []string
+	var probedMu sync.Mutex
 	sc.health = func(_ context.Context, ip string) (*Info, error) {
+		probedMu.Lock()
 		probed = append(probed, ip)
+		probedMu.Unlock()
 		return &Info{IP: ip, DeviceID: ip, DeviceName: "R1_V4", DeviceIDFromIP: true}, nil
 	}
 	sc.healthQuick = sc.health
@@ -231,6 +234,7 @@ func TestScanProbesV2V3Fallback(t *testing.T) {
 		quickProbed[ip] = true
 		quickMu.Unlock()
 		if ip == "192.168.2.12" {
+			// 192.0.2.10 场景：tebox 装在 V3 盒子上，/health 是通的
 			return &Info{IP: ip, DeviceID: ip, DeviceIDFromIP: true}, nil
 		}
 		return nil, errors.New("/health 不可达")
@@ -311,12 +315,18 @@ func TestScanValidatesV0V1AndEmptyVersion(t *testing.T) {
 		{IP: "192.168.3.13", DeviceID: "udp-13", DeviceName: "", Version: ""},
 	}}, cm)
 	var probed []string
-	sc.health = func(_ context.Context, ip string) (*Info, error) {
+	var probedMu sync.Mutex
+	recordProbe := func(ip string) {
+		probedMu.Lock()
 		probed = append(probed, ip)
+		probedMu.Unlock()
+	}
+	sc.health = func(_ context.Context, ip string) (*Info, error) {
+		recordProbe(ip)
 		return &Info{IP: ip, DeviceID: ip, DeviceIDFromIP: true}, nil
 	}
 	sc.healthQuick = func(_ context.Context, ip string) (*Info, error) {
-		probed = append(probed, ip)
+		recordProbe(ip)
 		return &Info{IP: ip, DeviceID: ip, DeviceIDFromIP: true}, nil
 	}
 

@@ -62,7 +62,7 @@ func (s *Service) handleSystemStatsDisk(deviceID string, disk *eventws.SystemDis
 	}
 	s.mu.Unlock()
 	s.updateDeviceDisk(deviceID, ip, disk.DiskUsed, disk.DiskTotal)
-	s.notifySoon()
+	s.notifySoon(deviceID)
 }
 
 // handleSystemStatsPanel panel 帧（老 SDK /info/device 动态字段）：主体照旧。
@@ -102,7 +102,8 @@ func (s *Service) handleSystemStatsPanel(deviceID string, raw json.RawMessage) {
 		s.updateDeviceDisk(deviceID, d.IP, int64(d.MMCUse)*mb, int64(d.MMCTotal)*mb)
 	}
 	s.configManager.UpdateDeviceMem(deviceID, parseNum(d.MemUse)*mb, parseNum(d.MemTotal)*mb)
-	s.configManager.SetDeviceDetail(deviceID, &d)
+	// 动态指标心跳仅刷新内存，不再每 5s 触发全量 device_details.json 覆写
+	s.configManager.SetDeviceDetailMemoryOnly(deviceID, &d)
 
 	// 单设备实时通知（panel 帧主体照旧；唯一消费者 device_service.go 的弹窗
 	// 门控 emit 已随弹窗改主动拉取而下线，nil 时跳过）
@@ -117,23 +118,38 @@ func (s *Service) handleSystemStatsPanel(deviceID string, raw json.RawMessage) {
 	// 注意：不再复用 devicelist:updated——stats 是 20s/台的心跳流（93 台 ≈ 每秒 5 条），
 	// 若混入 devicelist:updated，下游（授权页等）会对每次心跳全量重查授权，形成风暴。
 	// 磁盘内存条照常实时刷新，授权查询只在真正的列表结构变化时发生（用户决策 2026-09-04）。
-	s.notifySoon()
+	s.notifySoon(deviceID)
 }
 
-// notifySoon 前端通知节流：100ms 合并窗口（多设备 system/stats 事件汇成一次 emit）。
-func (s *Service) notifySoon() {
+// notifySoon 前端通知节流：500ms 合并窗口（多设备 system/stats 事件汇成一次增量 emit）。
+func (s *Service) notifySoon(deviceID string) {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
+	if deviceID != "" {
+		if s.dirtyDevices == nil {
+			s.dirtyDevices = make(map[string]struct{})
+		}
+		s.dirtyDevices[deviceID] = struct{}{}
+	}
 	if s.notifyTimer != nil {
 		return // 已有待触发的通知
 	}
 	s.notifyTimer = time.AfterFunc(notifyDebounce, func() {
 		s.notifyMu.Lock()
 		s.notifyTimer = nil
+		ids := make([]string, 0, len(s.dirtyDevices))
+		for id := range s.dirtyDevices {
+			ids = append(ids, id)
+		}
+		s.dirtyDevices = make(map[string]struct{})
 		s.mu.Lock()
+		statsFn := s.onStatsUpdated
 		fn := s.onUpdated
 		s.mu.Unlock()
 		s.notifyMu.Unlock()
+		if statsFn != nil && len(ids) > 0 {
+			statsFn(ids)
+		}
 		if fn != nil {
 			fn()
 		}
@@ -166,6 +182,16 @@ func (s *Service) HandleHello(deviceID string, h *eventws.HelloFrame) {
 		existing.SDKVersion = v
 	}
 	s.configManager.SetDeviceDetail(deviceID, existing)
+}
+
+// ForgetDevice 设备删除后清理该设备的进程内状态标记（L2 泄漏修复）。
+// diskFrameSeen 按设备 ID 累积且永不清理：删设备反复添加/删除时按设备数无界增长。
+// 设备已删除，其所有进程内标记一并丢弃；设备重新添加后从干净状态开始
+//（panel 帧磁盘字段照旧更新，直到新 SDK 发来 disk 帧重新置位——语义正确）。
+func (s *Service) ForgetDevice(deviceID string) {
+	s.diskMu.Lock()
+	delete(s.diskFrameSeen, deviceID)
+	s.diskMu.Unlock()
 }
 
 // parseNum 字符串数字兼容解析（system/stats 的 memuse 是 "13144" 这类字符串）。

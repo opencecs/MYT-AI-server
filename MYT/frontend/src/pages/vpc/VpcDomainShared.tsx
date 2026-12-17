@@ -1,3 +1,5 @@
+// 域名/路由编辑器（VpcManagement 直引版本）。
+
 import { useTranslation } from 'react-i18next'
 import { VpcNodeRule, VpcGroup } from '../../types/index'
 
@@ -22,6 +24,7 @@ export function filterSelectableRules(rules: VpcNodeRule[]): VpcNodeRule[] {
   return rules.filter(r => r.containerName && (!r.containerState || r.containerState === 'running'))
 }
 
+/** 域名/路由规则编辑器（VpcManagement 直引版本；shared/ 目录另有一份收编版）。 */
 export function RuleEditor({ rules, onChange }: { rules: DomainRule[]; onChange: (r: DomainRule[]) => void }) {
   const { t } = useTranslation()
   return (
@@ -64,6 +67,7 @@ export function ContainerSelect({ value, onChange, rules }: { value: string; onC
   )
 }
 
+/** VPC 节点选择列表（本文件版本，与 shared/ 收编版并存）。 */
 export function VpcNodeSelect({ value, onChange, groups }: { value: string; onChange: (v: string) => void; groups: VpcGroup[] }) {
   const { t } = useTranslation()
   return (

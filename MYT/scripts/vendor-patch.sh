@@ -110,4 +110,88 @@ if [ -f "$MCP_FILE" ]; then
     fi
 fi
 
+# 9. Wails WebView2: 渲染进程崩溃自动恢复（白屏治理方案 D）
+#    上游 alpha2.122 在 edge.Chromium 定义了 ProcessFailedCallback 并注册了
+#    AddProcessFailed 监听，但 application 层从未接线（webview_window_windows.go
+#    只设 8 个回调）；最小化期间渲染进程被系统回收/崩溃后 WebView2 显示错误页，
+#    宿主无恢复逻辑 → 白屏。补丁三处：
+#    a) edge/corewebview2.go: 新增 ICoreWebView2.Reload()（vtbl 槽位上游已定义但无 Go 方法）
+#    b) edge/chromium.go: 新增 Chromium.Reload() 包装（防御 webview nil/shuttingDown/未就绪）
+#    c) pkg/application/webview_window_windows.go:
+#       - 接线 chromium.ProcessFailedCallback = w.processFailed
+#       - processFailed/recoverFromRenderProcessFailure: 只处理渲染进程类失败
+#         （RENDER_PROCESS_EXITED/UNRESPONSIVE/FRAME_RENDER_PROCESS_EXITED），
+#         延迟 500ms 走 native Reload 重载，10s 内只允许一次（防重载风暴），
+#         窗口已销毁/控制器未就绪时跳过（防二次崩溃）
+EDGE_CORE_FILE="vendor/github.com/wailsapp/wails/v3/internal/webview2/pkg/edge/corewebview2.go"
+if [ -f "$EDGE_CORE_FILE" ]; then
+    if ! grep -q "PATCH(moyunteng): WebView2 渲染进程崩溃恢复" "$EDGE_CORE_FILE"; then
+        echo "[vendor-patch] 修补 edge ICoreWebView2.Reload()..."
+        sed -i 's|^func (i \*ICoreWebView2) NavigateToString(htmlContent string) error {|// Reload reloads the current document (ICoreWebView2.Reload COM method).\n//\n// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。\nfunc (i *ICoreWebView2) Reload() error {\n\thr, _, _ := i.vtbl.Reload.Call(\n\t\tuintptr(unsafe.Pointer(i)),\n\t)\n\tif windows.Handle(hr) != windows.S_OK {\n\t\treturn windows.Errno(hr)\n\t}\n\treturn nil\n}\n\nfunc (i *ICoreWebView2) NavigateToString(htmlContent string) error {|' "$EDGE_CORE_FILE"
+    else
+        echo "[vendor-patch] edge ICoreWebView2.Reload 补丁已存在"
+    fi
+fi
+
+EDGE_CHROMIUM_FILE="vendor/github.com/wailsapp/wails/v3/internal/webview2/pkg/edge/chromium.go"
+if [ -f "$EDGE_CHROMIUM_FILE" ]; then
+    if ! grep -q "PATCH(moyunteng): WebView2 渲染进程崩溃恢复" "$EDGE_CHROMIUM_FILE"; then
+        echo "[vendor-patch] 修补 edge Chromium.Reload()..."
+        sed -i 's|^func (e \*Chromium) Show() error {|// Reload reloads the current document via the native ICoreWebView2.Reload COM\n// method.\n//\n// PATCH(moyunteng): WebView2 渲染进程崩溃恢复（白屏治理）。渲染进程失败\n// （RENDER_PROCESS_*）后 WebView2 自动新建渲染进程并显示错误页，宿主按微软\n// 官方建议调用本方法重载当前文档（application 层的 execJS location.reload\n// 在错误页上不可靠）。防御：webview 未初始化 / 关停中 / 控制器未就绪时直接\n// 跳过——此时 COM 调用可能失败并触发 errorCallback → os.Exit(1)，反而把宿\n// 主进程带崩。\nfunc (e *Chromium) Reload() {\n\tif e.webview == nil || e.shuttingDown || !e.IsReady() {\n\t\treturn\n\t}\n\tif err := e.webview.Reload(); err != nil {\n\t\tlog.Printf("[WebView2] Reload failed: %v", err)\n\t}\n}\n\nfunc (e *Chromium) Show() error {|' "$EDGE_CHROMIUM_FILE"
+    else
+        echo "[vendor-patch] edge Chromium.Reload 补丁已存在"
+    fi
+fi
+
+WWWW_FILE="vendor/github.com/wailsapp/wails/v3/pkg/application/webview_window_windows.go"
+if [ -f "$WWWW_FILE" ]; then
+    if ! grep -q "chromium.ProcessFailedCallback = w.processFailed" "$WWWW_FILE"; then
+        echo "[vendor-patch] 修补 Wails ProcessFailed 接线与恢复逻辑..."
+        # import 增加 "log"（fmt 行后追加，字母序一致）
+        sed -i '/^\t"fmt"$/a\\t"log"' "$WWWW_FILE"
+        # 其余改动为多行结构修改，sed 难以可靠表达，参照本仓库已修补文件手动应用：
+        # 1) windowsWebviewWindow struct 增加 lastRenderFailure time.Time 字段
+        #    （锚点：focusingChromium bool 字段处，见 PATCH(moyunteng) 注释）
+        # 2) setupChromium 中接线 chromium.ProcessFailedCallback = w.processFailed
+        #    （锚点：chromium.AcceleratorKeyCallback = w.processKeyBinding 之后）
+        # 3) 新增 processFailed / recoverFromRenderProcessFailure 方法
+        #    （锚点：func (w *windowsWebviewWindow) reload() 之后）
+        # 完整内容见 vendor 目录中已修补的 webview_window_windows.go
+        # （搜索 PATCH(moyunteng): WebView2 渲染进程崩溃恢复 共 3 处）。
+    else
+        echo "[vendor-patch] Wails ProcessFailed 接线补丁已存在"
+    fi
+fi
+
+# 7. Wails pkg/application: 导出 WebView2 版本检测 API（webviewloader 在 internal
+#    包不可被业务 import；miscsvc 的 WebView2 过旧检测依赖此门面；必须带 //go:build windows 防 macOS 断裂）
+EXPORT_FILE="vendor/github.com/wailsapp/wails/v3/pkg/application/webview_version_export.go"
+if [ -d "$(dirname "$EXPORT_FILE")" ]; then
+    cat > "$EXPORT_FILE" <<'GOEOF'
+//go:build windows
+
+package application
+
+// webview_version_export.go — [vendor-patch] 导出 internal/webview2/webviewloader 的
+// WebView2 Runtime 版本检测 API（业务侧需要做「Runtime 过旧」提示，internal 包
+// 无法被外部 import；上游未导出此能力）。每次 go mod vendor 后由
+// scripts/vendor-patch.sh 重新写入（见该脚本第 7 步）。
+
+import "github.com/wailsapp/wails/v3/internal/webview2/webviewloader"
+
+// GetAvailableCoreWebView2BrowserVersionString 返回已安装 WebView2 Runtime 的版本串
+// （如 "131.0.2903.40"，含 Beta/Dev/Canary 通道名）；browserExecutableFolder 传空串
+// 查系统安装的 Runtime；空串返回 = 未安装。
+func GetAvailableCoreWebView2BrowserVersionString(browserExecutableFolder string) (string, error) {
+	return webviewloader.GetAvailableCoreWebView2BrowserVersionString(browserExecutableFolder)
+}
+
+// CompareBrowserVersions 比较两个版本串：-1 = v1 < v2，0 = 相等，1 = v1 > v2。
+func CompareBrowserVersions(v1, v2 string) (int, error) {
+	return webviewloader.CompareBrowserVersions(v1, v2)
+}
+GOEOF
+    echo "[vendor-patch] 写入 wails application webview_version_export.go 门面 (//go:build windows)"
+fi
+
 echo "[vendor-patch] 完成"

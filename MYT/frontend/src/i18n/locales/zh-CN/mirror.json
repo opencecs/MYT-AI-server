@@ -1,4 +1,7 @@
 {
+  "osVer": {
+    "android": "安卓 {{version}}"
+  },
   "v2": {
     "selectHost": "请选择主机",
     "tab_source": "镜像源",

@@ -54,10 +54,11 @@ case "$(uname -s)" in
     ;;
 esac
 restore_manifest() {
-  if [ -f "$MANIFEST_BACKUP" ]; then
-    mv -f "$MANIFEST_BACKUP" "$MANIFEST"
-    echo "[build] manifest 已恢复为 asInvoker"
-  fi
+  # 恢复不依赖 backup 文件（并行/强杀场景下 backup 可能被其他实例污染或移走），
+  # 直接按固定内容 sed 回 asInvoker：幂等、自愈、并行安全；再清掉可能残留的 backup。
+  sed -i 's/level="requireAdministrator"/level="asInvoker"/' "$MANIFEST" 2>/dev/null || true
+  rm -f "$MANIFEST_BACKUP"
+  echo "[build] manifest 已恢复为 asInvoker"
 }
 trap restore_manifest EXIT
 
@@ -96,7 +97,9 @@ case "$(uname -s)" in
     wails3 task windows:build
     ;;
   Darwin)
-    wails3 task darwin:build
+    # Universal Binary（arm64 + x86_64）：darwin:build 只产出本机架构，
+    # 用 build:universal 双架构编译 + lipo 合并（任务定义见 build/darwin/Taskfile.yml）
+    wails3 task darwin:build:universal
 
     if [ -f "${PROJECT_DIR}/bin/go_legacy" ]; then
       APP_DIR="${PROJECT_DIR}/bin/myt.app/Contents/MacOS"

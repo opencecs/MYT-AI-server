@@ -14,7 +14,7 @@ import (
 
 // --- V4 实例截图（GET /android/:id/screenshot）---
 //
-// 实测契约（10.10.2.142:8088，tobox_player v0.8.1，2026-10 验证）：
+// 实测契约（192.0.2.142:8088，tobox_player v0.8.1，2026-10 验证）：
 //   - 成功：HTTP 200 + Content-Type: image/png + PNG 原始字节（实测 277818~280579 字节，
 //     耗时 ~300ms）；附带 X-Screenshot-Source: cast（投屏抽帧）或 adb（降级 screencap）
 //   - 实例未 running / 容器缺失 / guest 未就绪：HTTP 503 + JSON 错误体，
@@ -25,7 +25,7 @@ import (
 // 注意 api.json 把 200 的 schema 声明成 ScreenshotRes(JSON)，与实际（二进制 PNG）不符，
 // 以实测为准——因此这里按字节读，不走 unwrapEnvelope。
 //
-// 输出尺寸参数（width / height，2026-10 服务端新增，已实测 10.10.2.142:8088）：
+// 输出尺寸参数（width / height，2026-10 服务端新增，已实测 192.0.2.142:8088）：
 //   - 语义 = **输出 PNG 的像素尺寸**，由服务端 ffmpeg 缩放，不是查询实例分辨率
 //   - 只传一个时按源图比例缩放：width=360 → 360x800，height=300 → 136x300
 //     （源图 720x1600）：**传入的那一维取精确值**，另一维按比例四舍五入

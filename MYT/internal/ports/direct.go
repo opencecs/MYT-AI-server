@@ -1,3 +1,5 @@
+// Package ports 端口管理：macvlan 直连与网桥映射两种网络形态下的
+// 各服务连接地址计算（SDK/MYTOS/ADB 等）。
 package ports
 
 import "github.com/moyunteng/myt/internal/config"

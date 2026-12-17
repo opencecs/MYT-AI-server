@@ -26,12 +26,14 @@ type Service struct {
 	configManager     *config.Manager
 	getDevicePassword func(deviceIP string) string
 	getIscsiDiskUsage func(deviceIP string) (usedBytes, totalBytes int64, ok bool)
-	onUpdated         func()                                        // 数据更新后回调，用于通知前端刷新
+	onUpdated         func()                                        // 数据更新后回调（兼容旧接口）
+	onStatsUpdated    func(deviceIDs []string)                      // 增量指标更新回调（携带变更设备 ID 列表）
 	onDeviceUpdated   func(deviceID string, d *config.DeviceDetail) // 单设备更新回调（弹窗实时刷新用）
 
-	// 事件通知节流（devicedetail_events.go）：100ms 合并窗口
-	notifyMu    sync.Mutex
-	notifyTimer *time.Timer
+	// 事件通知节流（devicedetail_events.go）：500ms 合并窗口 + 本批变更设备去重集合
+	notifyMu     sync.Mutex
+	notifyTimer  *time.Timer
+	dirtyDevices map[string]struct{}
 
 	// diskFrameSeen 标记设备已发过 system/stats disk 帧（新 SDK）。
 	// panel 帧据此跳过磁盘更新（新 SDK 的 panel mmctotal/mmcuse 是设备端冻结值，
@@ -43,14 +45,17 @@ type Service struct {
 	cancel context.CancelFunc
 }
 
+// NewService 创建设备详情服务。
 func NewService(cm *config.Manager) *Service {
 	return &Service{
 		configManager: cm,
 		stopCh:        make(chan struct{}),
 		diskFrameSeen: make(map[string]bool),
+		dirtyDevices:  make(map[string]struct{}),
 	}
 }
 
+// SetPasswordGetter 注入设备密码查询。
 func (s *Service) SetPasswordGetter(fn func(deviceIP string) string) {
 	s.mu.Lock()
 	s.getDevicePassword = fn
@@ -71,6 +76,13 @@ func (s *Service) SetOnUpdated(fn func()) {
 	s.mu.Unlock()
 }
 
+// SetOnStatsUpdated 设置增量指标更新回调（500ms 合并窗口内发生变化的 deviceID 列表）
+func (s *Service) SetOnStatsUpdated(fn func(deviceIDs []string)) {
+	s.mu.Lock()
+	s.onStatsUpdated = fn
+	s.mu.Unlock()
+}
+
 // SetOnDeviceUpdated 设置单设备更新回调（设备详情弹窗实时刷新：system/stats 到达即推送该设备）
 func (s *Service) SetOnDeviceUpdated(fn func(deviceID string, d *config.DeviceDetail)) {
 	s.mu.Lock()
@@ -78,6 +90,7 @@ func (s *Service) SetOnDeviceUpdated(fn func(deviceID string, d *config.DeviceDe
 	s.mu.Unlock()
 }
 
+// Start 启动详情轮询。
 func (s *Service) Start() {
 	s.mu.Lock()
 	if s.running {
@@ -93,6 +106,7 @@ func (s *Service) Start() {
 	// VerifyDeviceAuth 认证验证。
 }
 
+// Stop 停止轮询。
 func (s *Service) Stop() {
 	s.mu.Lock()
 	if !s.running {
@@ -106,6 +120,7 @@ func (s *Service) Stop() {
 	s.wg.Wait()
 }
 
+// QueryDevice 异步查询设备详情（幂等去重）。
 func (s *Service) QueryDevice(deviceID, ip string) {
 	s.wg.Add(1)
 	go func() {
@@ -115,14 +130,26 @@ func (s *Service) QueryDevice(deviceID, ip string) {
 			}
 		}()
 		defer s.wg.Done()
-		s.fetchSingle(deviceID, ip)
+		s.fetchSingle(deviceID, ip, false, false)
 	}()
 }
 
 // QueryDeviceSync 同步查询单个设备，返回 fetchResult 值（0=成功, 1=认证失败, 2=其他失败）
+// 走探测池（2a）：调用方为离线复核（device_state_reporter）。
 func (s *Service) QueryDeviceSync(deviceID, ip string) int {
-	result := s.fetchSingle(deviceID, ip)
-	switch result {
+	return fetchCode(s.fetchSingle(deviceID, ip, true, false))
+}
+
+// QueryDeviceSyncDirect 认证验证用（1c 旁路）：用户在认证弹窗提交密码后的单次
+// 复核——用户主动操作，跳过全局信号量（业务池），验证结果直接反馈用户。
+// 返回值语义与 QueryDeviceSync 相同。
+func (s *Service) QueryDeviceSyncDirect(deviceID, ip string) int {
+	return fetchCode(s.fetchSingle(deviceID, ip, false, true))
+}
+
+// fetchCode fetchResult → QueryDeviceSync 家族的历史返回值（0/1/2；抢槽超时归 2）
+func fetchCode(r fetchResult) int {
+	switch r {
 	case fetchSuccess:
 		return 0
 	case fetchAuth:
@@ -136,9 +163,39 @@ func (s *Service) QueryDeviceSync(deviceID, ip string) int {
 // 成功返回原始 *sdkapi.DeviceInfo（含 hwaddr 等展示字段）并完成与 fetchSingle
 // 一致的落库（磁盘/内存更新 + mergeDeviceDetail 覆盖缓存，静态字段非空才写）。
 // 仅 local 模式可用——public/v2 由调用方降级到 SDK 网关查询（仅显示，不落缓存）。
-// 返回 code：0=成功 1=认证失败 2=其他失败（fetchResult 语义）。
+// 返回 code：0=成功 1=认证失败 2=其他失败 3=抢槽超时（fetchResult 语义）。
+// 走业务池限时抢槽（1b）；弹窗 12s 总超时由 device_service.go 的 RefreshDeviceInfo 包 ctx。
 func (s *Service) FetchDeviceInfo(deviceID, ip string) (*sdkapi.DeviceInfo, int) {
-	info, result := s.doFetch(ip)
+	info, result := s.doFetch(ip, false, false, nil)
+	return s.finishFetch(deviceID, ip, info, result)
+}
+
+// FetchDeviceInfoDirect 弹窗旁路（1c）：跳过全局信号量直接请求。
+// 用户主动单设备操作不与后台批量流量抢槽（后台批量已限时 10s，不会饿死旁路）；
+// 单设备并发由 DeviceTransport 的 MaxConnsPerHost=16 兜底。
+func (s *Service) FetchDeviceInfoDirect(deviceID, ip string) (*sdkapi.DeviceInfo, int) {
+	info, result := s.doFetch(ip, false, true, nil)
+	return s.finishFetch(deviceID, ip, info, result)
+}
+
+// FetchDeviceInfoDirectCtx 带总超时 ctx 的弹窗旁路拉取（4）：
+// ctx 到期即取消 HTTP 请求，返回 error 供调用方区分超时与其他失败
+// （落库逻辑同 finishFetch：成功照常落缓存，超时/失败不写脏数据）。
+func (s *Service) FetchDeviceInfoDirectCtx(ctx context.Context, deviceID, ip string) (*sdkapi.DeviceInfo, int, error) {
+	info, result := s.doFetch(ip, false, true, ctx)
+	if result != fetchSuccess && ctx.Err() != nil {
+		return nil, int(result), ctx.Err()
+	}
+	info, code := s.finishFetch(deviceID, ip, info, result)
+	if result != fetchSuccess {
+		return nil, code, nil // 业务失败（认证/不可达）：code 语义返回，非超时
+	}
+	return info, code, nil
+}
+
+// finishFetch FetchInfo 类调用共用的落库收尾（与 fetchSingle 同构：磁盘/内存/
+// 详情缓存落库、认证失败写 state=2）。
+func (s *Service) finishFetch(deviceID, ip string, info *sdkapi.DeviceInfo, result fetchResult) (*sdkapi.DeviceInfo, int) {
 	switch result {
 	case fetchSuccess:
 		if info != nil {
@@ -148,7 +205,7 @@ func (s *Service) FetchDeviceInfo(deviceID, ip string) (*sdkapi.DeviceInfo, int)
 		}
 	case fetchAuth:
 		s.configManager.UpdateDeviceFields(deviceID, "", "", "", "", 2)
-	case fetchFail:
+	case fetchFail, fetchSlotBusy:
 	}
 	if result != fetchSuccess {
 		return nil, int(result)
@@ -156,16 +213,19 @@ func (s *Service) FetchDeviceInfo(deviceID, ip string) (*sdkapi.DeviceInfo, int)
 	return info, int(fetchSuccess)
 }
 
+// fetchResult 查询结果：0=成功 1=认证失败 2=其他失败 3=10s 内没抢到 HTTP 槽位
+// （fetchSlotBusy 属设备不可达类语义，调用方按失败处理）。
 type fetchResult int
 
 const (
 	fetchSuccess fetchResult = iota
 	fetchAuth
 	fetchFail
+	fetchSlotBusy
 )
 
-func (s *Service) fetchSingle(deviceID, ip string) fetchResult {
-	info, result := s.doFetch(ip)
+func (s *Service) fetchSingle(deviceID, ip string, probe, bypass bool) fetchResult {
+	info, result := s.doFetch(ip, probe, bypass, nil)
 	switch result {
 	case fetchSuccess:
 		if info != nil {
@@ -175,7 +235,7 @@ func (s *Service) fetchSingle(deviceID, ip string) fetchResult {
 		}
 	case fetchAuth:
 		s.configManager.UpdateDeviceFields(deviceID, "", "", "", "", 2)
-	case fetchFail:
+	case fetchFail, fetchSlotBusy:
 	}
 	return result
 }
@@ -226,7 +286,13 @@ func (s *Service) mergeDeviceDetail(deviceID, ip string, info *sdkapi.DeviceInfo
 // updateDeviceDisk 从设备实时状态获取磁盘数据：iSCSI 模式用 iSCSI 数据，否则用 eMMC 数据。
 // public 设备（ip 为空——system/stats 事件不带 ip 字段）跳过 iSCSI 查询直接用 eMMC：
 // 空标识只会在 newClient 里得到错误客户端，查询必然失败，徒增每 20s/台的无效调用。
+// 模式闸门：iSCSI 是 local 专属功能，非 local 一律用 eMMC 数据（ip 是 local 设备 IP，
+// 非 local 模式下拿去查 iSCSI 会被 NewClient 当 deviceID 打公网网关）。
 func (s *Service) updateDeviceDisk(deviceID, ip string, mmcUse, mmcTotal int64) {
+	if s.configManager != nil && s.configManager.GetDeployMode() != "local" {
+		s.configManager.UpdateDeviceDisk(deviceID, mmcUse, mmcTotal)
+		return
+	}
 	s.mu.Lock()
 	fn := s.getIscsiDiskUsage
 	s.mu.Unlock()
@@ -240,13 +306,36 @@ func (s *Service) updateDeviceDisk(deviceID, ip string, mmcUse, mmcTotal int64) 
 	s.configManager.UpdateDeviceDisk(deviceID, mmcUse, mmcTotal)
 }
 
-func (s *Service) doFetch(ip string) (*sdkapi.DeviceInfo, fetchResult) {
+// doFetch 单设备全量拉取。
+//   - probe=false 走业务池限时抢槽（1b），true 走探测池（2a，离线复核专用）
+//   - bypass=true（1c 弹窗旁路）跳过信号量：用户主动单设备操作不排队
+//   - totalCtx 非 nil 时叠加为请求总超时（4：弹窗 12s 总控，含抢槽与网络；
+//     抢槽在 totalCtx 之外限时 10s，二者语义分离）
+func (s *Service) doFetch(ip string, probe, bypass bool, totalCtx context.Context) (*sdkapi.DeviceInfo, fetchResult) {
 	// public 模式设备无局域网 IP，直连会失败，跳过（设备详情后续走线上获取）
 	if ip == "" {
 		return nil, fetchFail
 	}
-	util.AcquireDeviceHTTP()
-	defer util.ReleaseDeviceHTTP()
+	if !bypass {
+		var err error
+		if probe {
+			err = util.AcquireDeviceHTTPProbe()
+		} else {
+			err = util.AcquireDeviceHTTP()
+		}
+		if err != nil {
+			// 10s 没抢到槽位：设备不可达类语义——后台批量积压时不再无限排队
+			log.Printf("[devicedetail] 设备 %s 抢 HTTP 槽位超时（%v），按不可达处理", ip, err)
+			return nil, fetchSlotBusy
+		}
+		defer func() {
+			if probe {
+				util.ReleaseDeviceHTTPProbe()
+			} else {
+				util.ReleaseDeviceHTTP()
+			}
+		}()
+	}
 	client := sdkapi.NewClientWithTimeout(ip, httpTimeout)
 	s.mu.Lock()
 	pwFn := s.getDevicePassword
@@ -257,7 +346,21 @@ func (s *Service) doFetch(ip string) (*sdkapi.DeviceInfo, fetchResult) {
 			client.SetPassword(pwd)
 		}
 	}
-	client.SetContext(s.ctx)
+	if totalCtx != nil {
+		// 总超时 ctx 与服务生命周期 ctx 叠加：任一先到即取消
+		ctx, cancel := context.WithCancel(totalCtx)
+		defer cancel()
+		go func() {
+			select {
+			case <-s.ctx.Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		client.SetContext(ctx)
+	} else {
+		client.SetContext(s.ctx)
+	}
 
 	info, err := client.GetDeviceInfo()
 	if err != nil {

@@ -199,7 +199,7 @@ func (r *Renderer) renderFrame(frame *VideoFrame) {
 	}
 	dpy := (*C.Display)(unsafe.Pointer(r.dpy))
 
-	rotated := r.rotated.Load() && frame.Width >= frame.Height
+	rotated := dispRotated(r.rotated.Load(), r.rotPortrait.Load(), frame.Width, frame.Height)
 
 	if r.captureReq.Load() {
 		frameCopy := make([]byte, len(frame.Data))
@@ -220,8 +220,15 @@ func (r *Renderer) renderFrame(frame *VideoFrame) {
 		if cap(r.rotBuf) < need {
 			r.rotBuf = make([]byte, need)
 		}
-		rotateBGRA90CW(frame.Data, r.rotBuf[:need], srcW, srcH)
-		pix, pixW, pixH = r.rotBuf[:need], rotW, rotH
+		dst := r.rotBuf[:need]
+		if r.rotPortrait.Load() {
+			// RotMode 2（tebox 竖帧转正）：90° CCW（与 Windows GDI 同翻转）。
+			rotateBGRA90CCW(frame.Data, dst, srcW, srcH)
+		} else {
+			// RotMode 1（V3 横帧转正）：90° CW，语义不变。
+			rotateBGRA90CW(frame.Data, dst, srcW, srcH)
+		}
+		pix, pixW, pixH = dst, rotW, rotH
 	} else {
 		pix, pixW, pixH = frame.Data, srcW, srcH
 	}
@@ -324,6 +331,27 @@ func (r *Renderer) paintLetterboxBarsLocked(dpy *C.Display, drawW, drawH, offX, 
 	}
 	if offX+drawW < winW {
 		C.XFillRectangle(dpy, drawable, gc, C.int(offX+drawW), C.int(offY), C.uint(winW-offX-drawW), C.uint(drawH))
+	}
+}
+
+// rotateBGRA90CCW 像素旋转 90°逆时针（RotMode 2 tebox 竖帧转正专用，
+// tile 优化与 Windows 版一致；src(sx,sy) → dst(dx=sy, dy=w-1-sx)，源顶边
+// 落到显示区左边，与 D3D/Metal mode2 顶点表同向）。
+func rotateBGRA90CCW(src, dst []byte, w, h int32) {
+	src32 := unsafe.Slice((*uint32)(unsafe.Pointer(&src[0])), int(w)*int(h))
+	dst32 := unsafe.Slice((*uint32)(unsafe.Pointer(&dst[0])), int(w)*int(h))
+	const tileSize int32 = 64
+	for xStart := int32(0); xStart < w; xStart += tileSize {
+		xEnd := xStart + tileSize
+		if xEnd > w {
+			xEnd = w
+		}
+		for x := xStart; x < xEnd; x++ {
+			dstRow := dst32[(w-1-x)*h : (w-1-x)*h+h]
+			for y := int32(0); y < h; y++ {
+				dstRow[y] = src32[y*w+x]
+			}
+		}
 	}
 }
 

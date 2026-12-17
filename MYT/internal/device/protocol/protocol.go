@@ -1,3 +1,5 @@
+// Package protocol 设备管理协议：管理端口(81)发现验证与 dc_api 响应解析，
+// 设备发现链路的协议层。
 package protocol
 
 import (
@@ -12,8 +14,12 @@ type DeviceReply struct {
 	DeviceType string
 	DeviceID   string
 	DeviceName string
+	// HostType UDP 回复前缀：lgcloud=免费版主机, lgcloudpro=专业版主机（v2
+	// 镜像分类与配额校验依据）
+	HostType string
 }
 
+// ParseReply 解析 dc_api JSON 应答（是否管理端口）。
 func ParseReply(data []byte, remoteAddr net.Addr) *DeviceReply {
 	text := strings.TrimSpace(string(data))
 	parts := strings.Split(text, ":")
@@ -46,6 +52,7 @@ func ParseReply(data []byte, remoteAddr net.Addr) *DeviceReply {
 		DeviceType: strings.ToUpper(extractDeviceType(name)),
 		DeviceID:   parts[1],
 		DeviceName: name,
+		HostType:   parts[0],
 	}
 }
 
@@ -57,6 +64,7 @@ func extractDeviceType(name string) string {
 	return name
 }
 
+// ParseVersion 解析设备 SDK 版本串。
 func ParseVersion(name string) string {
 	if strings.Contains(name, "_v3") {
 		return "v3"
@@ -73,10 +81,12 @@ func ParseVersion(name string) string {
 // ScreenshotPort 设备截图服务端口
 const ScreenshotPort = 30105
 
+// MagicBytes 返回管理端口探测魔数（dc_api 握手）。
 func MagicBytes() []byte {
 	return []byte(util.LgCloudMagic)
 }
 
+// Port 返回设备管理端口号（81）。
 func Port() int {
 	return util.LgCloudPort
 }

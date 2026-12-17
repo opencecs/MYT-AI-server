@@ -3,8 +3,24 @@
 package util
 
 import (
+	"os/exec"
 	"syscall"
 )
+
+const createNoWindowFlag = 0x08000000
+
+// HideCmdWindow 隐藏 Windows 控制台子进程（如 arp/reg 等 CLI），防止 GUI 主程序
+// 调用系统命令时闪现黑框 cmd 窗口。
+func HideCmdWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= createNoWindowFlag
+}
 
 var (
 	kernel32               = syscall.NewLazyDLL("kernel32.dll")

@@ -1,4 +1,7 @@
 {
+  "osVer": {
+    "android": "Android {{version}}"
+  },
   "v2": {
     "selectHost": "Please select a host",
     "tab_source": "Image Sources",

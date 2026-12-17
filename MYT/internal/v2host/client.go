@@ -32,6 +32,7 @@ type Client struct {
 	//             API 组装数据），2.5s 短超时必然超时——实测「列表永远为空」的根因
 }
 
+// NewClient 创建 V2 主机 Docker API 客户端。
 func NewClient() *Client {
 	transport := &http.Transport{Proxy: nil} // 不走系统代理：内网直连，代理会导致全部失败
 	return &Client{
@@ -183,12 +184,17 @@ func (c *Client) Info(ctx context.Context, ip string) (*HostInfo, error) {
 }
 
 // ListContainers 拉取容器列表：GET /containers/json?all=1（含已停止容器）。
+// 当调用方 ctx 自带 deadline 时使用 opsHC，避免忙时被 hc 2.5s 短超时硬截断。
 func (c *Client) ListContainers(ctx context.Context, ip string) ([]ContainerInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL(ip)+"/containers/json?all=1", nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.hc.Do(req)
+	hc := c.hc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline && c.opsHC != nil {
+		hc = c.opsHC
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +207,23 @@ func (c *Client) ListContainers(ctx context.Context, ip string) ([]ContainerInfo
 		return nil, err
 	}
 	return list, nil
+}
+
+// ListCloudPhones 拉取云机容器列表：全量 /containers/json?all=1 拉回后 Go 侧
+// IsCloudPhone 过滤。不用 Docker label filter（/containers/json?filters=label=idx）——
+// dc 建的容器可能不带 idx label（靠命名约定兜底识别），label 过滤会漏检。
+func (c *Client) ListCloudPhones(ctx context.Context, ip string) ([]ContainerInfo, error) {
+	containers, err := c.ListContainers(ctx, ip)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]ContainerInfo, 0, len(containers))
+	for _, ctr := range containers {
+		if IsCloudPhone(ctr) {
+			result = append(result, ctr)
+		}
+	}
+	return result, nil
 }
 
 // ProbeBatch 批量并发探测主机（并发上限 maxConcurrentProbes）。

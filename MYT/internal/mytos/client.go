@@ -8,6 +8,8 @@
 // 本包仅提供 Client 接口与跨端共享的数据结构（CloudFileEntry），不含任何实现。
 package mytos
 
+import "context"
+
 // CloudFileEntry 云机文件条目（/files?list= API 返回）
 //
 // 此结构为纯数据 DTO，模拟器与容器共用。若未来两端字段出现差异，
@@ -36,10 +38,16 @@ type Client interface {
 	StopProxy() error
 	Download(filePath string) ([]byte, error)
 	DownloadToFile(filePath, savePath string) error
+	// DownloadToFileCtx DownloadToFile 的可取消变体（ctx 取消断在途 HTTP）。
+	DownloadToFileCtx(ctx context.Context, filePath, savePath string) error
 	DeviceSnap(level int) ([]byte, error)
 	ListFiles(dirPath string) ([]CloudFileEntry, error)
 	UploadFile(filePath string) (string, error)
 	UploadFileWithProgress(filePath string, onProgress func(uploaded, total int64)) (string, error)
+	// UploadFileWithProgressCtx UploadFileWithProgress 的可取消变体：ctx 取消时
+	// 在途 HTTP 请求立即断开、multipart 写端主动关闭（文件上传「取消」能力的
+	// 传输层入口，见 clientcore/raw_api.go 与 services/sdkapi/file/cancel.go）。
+	UploadFileWithProgressCtx(ctx context.Context, filePath string, onProgress func(uploaded, total int64)) (string, error)
 
 	// --- P2 ---
 	GetInfo() (map[string]interface{}, error)

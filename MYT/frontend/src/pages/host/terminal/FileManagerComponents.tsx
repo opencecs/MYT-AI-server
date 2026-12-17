@@ -1,3 +1,5 @@
+// 文件管理器共用小件（工具栏/面包屑/列表行）。
+
 import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {

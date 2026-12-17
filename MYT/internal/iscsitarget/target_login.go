@@ -1,17 +1,23 @@
 package iscsitarget
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const loginReadTimeout = 30 * time.Second
 
 func (s *Session) handleLogin(target *Target) error {
 	stage := byte(StageSecurityNegotiation)
 	var isid [6]byte
+	defer s.Conn.SetReadDeadline(time.Time{})
 
 	for {
+		s.Conn.SetReadDeadline(time.Now().Add(loginReadTimeout))
 		pdu, err := ReadPDU(s.Conn, false, false)
 		if err != nil {
 			return fmt.Errorf("read login: %w", err)
@@ -29,133 +35,24 @@ func (s *Session) handleLogin(target *Target) error {
 
 		copy(isid[:], pdu.BasicHeader[8:14])
 
-		isDiscovery := false
 		if st, ok := kv["SessionType"]; ok && st == "Discovery" {
-			isDiscovery = true
 			s.IsDiscovery = true
 		}
+		isDiscovery := s.IsDiscovery
 
-			// 非 Discovery 登录需匹配 TargetName（只在首次 login PDU 时检查）
-			targetName := kv["TargetName"]
-			if !isDiscovery && targetName != "" && s.IQN == "" {
-				target.mu.Lock()
-				entry, found := target.entries[targetName]
-				if !found {
-					target.mu.Unlock()
-					s.sendLoginReject(pdu, isid, stage)
-					return fmt.Errorf("unknown target: %s", targetName)
-				}
-				if old := target.activeConns[targetName]; old != nil {
-					// 踢旧 session：先关闭连接，标记新 session 占位，再等待旧 session 完全退出
-					log.Printf("[iSCSI Target] kicking old session for %s (initiator: %s)", targetName, old.InitiatorIQN)
-					old.Conn.Close()
-					target.activeConns[targetName] = s
-					target.mu.Unlock()
-					<-old.done // 等待旧 session 完全关闭，避免两个 session 同时操作同一 LUN
-				} else {
-					target.activeConns[targetName] = s
-					target.mu.Unlock()
-				}
-				s.LUNManager = entry.LUNs
-				s.IQN = entry.IQN
+		// 非 Discovery 登录校验 TargetName（暂不踢旧 session，等所有参数校验通过准备进 FullFeature 再踢）
+		targetName := kv["TargetName"]
+		if !isDiscovery && targetName != "" && s.IQN == "" {
+			target.mu.RLock()
+			entry, found := target.entries[targetName]
+			target.mu.RUnlock()
+			if !found {
+				s.sendLoginReject(pdu, isid, stage)
+				return fmt.Errorf("unknown target: %s", targetName)
 			}
-
-		respKV := map[string]string{
-			"HeaderDigest": "None",
-			"DataDigest":   "None",
+			s.LUNManager = entry.LUNs
+			s.IQN = entry.IQN
 		}
-
-		// P5+P13: 安全协商阶段正确处理 AuthMethod
-		// 当前未配置 CHAP，统一回 AuthMethod=None，但显式协商而非静默忽略
-		if stage == byte(StageSecurityNegotiation) {
-			if authMethod, ok := kv["AuthMethod"]; ok {
-				// Initiator 提出认证方式列表（如 "None","CHAP"），选择 None
-				if strings.Contains(authMethod, "None") {
-					respKV["AuthMethod"] = "None"
-				} else if strings.Contains(authMethod, "CHAP") {
-					// 当前不支持 CHAP，拒绝认证
-					s.sendLoginReject(pdu, isid, stage)
-					return fmt.Errorf("CHAP authentication not supported")
-				} else {
-					// 不支持的认证方式
-					s.sendLoginReject(pdu, isid, stage)
-					return fmt.Errorf("unsupported AuthMethod: %s", authMethod)
-				}
-			}
-		}
-
-		if !isDiscovery {
-			respKV["InitialR2T"] = "No"
-			respKV["ImmediateData"] = "Yes"
-			respKV["ErrorRecoveryLevel"] = "0"
-			respKV["MaxOutstandingR2T"] = strconv.Itoa(DefaultMaxOutstandingR2T)
-			respKV["DataPDUInOrder"] = "Yes"
-			respKV["DataSequenceInOrder"] = "Yes"
-			respKV["DefaultTime2Wait"] = "2"
-			respKV["DefaultTime2Retain"] = "0"
-		}
-
-		// MaxRecvDataSegmentLength: 声明型参数（RFC 7143 13.1）
-		// Target 声明自己能接收的最大 PDU 数据段长度。
-		// 如果 Initiator 声明了更大的值，Target 可以提升自己的 s.MaxRecvLen
-		// （用于 sendDataIn 分片大小，更大的值 = 更少 PDU = 更高吞吐）。
-		// 但不能超过协议上限 2^24-1 = 16777215。
-		if v, ok := kv["MaxRecvDataSegmentLength"]; ok {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				initiatorMRDSL := uint32(n)
-				if initiatorMRDSL > 16777215 {
-					initiatorMRDSL = 16777215
-				}
-				// 提升 s.MaxRecvLen 到 Initiator 声明的值（如果更大），
-				// 这样 sendDataIn 用更大的 chunk，减少大磁盘读取的 PDU 数量
-				if initiatorMRDSL > s.MaxRecvLen {
-					s.MaxRecvLen = initiatorMRDSL
-				}
-			}
-		}
-		respKV["MaxRecvDataSegmentLength"] = strconv.Itoa(int(s.MaxRecvLen))
-
-		if _, ok := kv["HeaderDigest"]; ok {
-			respKV["HeaderDigest"] = "None"
-		}
-		if _, ok := kv["DataDigest"]; ok {
-			respKV["DataDigest"] = "None"
-		}
-		if _, ok := kv["InitialR2T"]; ok {
-			respKV["InitialR2T"] = "No"
-		}
-		if _, ok := kv["ImmediateData"]; ok {
-			respKV["ImmediateData"] = "Yes"
-		}
-
-		// MaxBurstLength: NumericalMin（RFC 7143 13.1）
-		// 每个 R2T burst 的最大数据量
-		targetMaxBurst := uint32(16777216) // 16MB
-		if v, ok := kv["MaxBurstLength"]; ok {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				initiatorMaxBurst := uint32(n)
-				if initiatorMaxBurst < targetMaxBurst {
-					targetMaxBurst = initiatorMaxBurst
-				}
-			}
-		}
-		respKV["MaxBurstLength"] = strconv.Itoa(int(targetMaxBurst))
-
-		// FirstBurstLength: NumericalMin（RFC 7143 13.1）
-		// 不应超过 MaxBurstLength
-		targetFirstBurst := uint32(262144) // 256KB，与 iscsid.conf 默认一致
-		if v, ok := kv["FirstBurstLength"]; ok {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				initiatorFirstBurst := uint32(n)
-				if initiatorFirstBurst < targetFirstBurst {
-					targetFirstBurst = initiatorFirstBurst
-				}
-			}
-		}
-		if targetFirstBurst > targetMaxBurst {
-			targetFirstBurst = targetMaxBurst
-		}
-		respKV["FirstBurstLength"] = strconv.Itoa(int(targetFirstBurst))
 
 		nsg := pdu.BasicHeader.LoginNSG()
 		csg := pdu.BasicHeader.LoginCSG()
@@ -165,30 +62,135 @@ func (s *Session) handleLogin(target *Target) error {
 		if csg != stage {
 			stage = csg
 		}
-
 		if isContinue && !isTransit && nsg > stage {
 			isTransit = true
 		}
 
+		// 进入 FullFeature 前，非 Discovery 会话必须已绑定有效 TargetName / LUNManager
+		if !isDiscovery && isTransit && nsg == byte(StageFullFeature) && (s.LUNManager == nil || s.IQN == "") {
+			s.sendLoginReject(pdu, isid, stage)
+			return fmt.Errorf("missing TargetName for normal session")
+		}
+
+		respKV := map[string]string{}
+
+		// 安全协商阶段处理 AuthMethod
+		if stage == byte(StageSecurityNegotiation) {
+			if authMethod, ok := kv["AuthMethod"]; ok {
+				if strings.Contains(authMethod, "None") {
+					respKV["AuthMethod"] = "None"
+				} else if strings.Contains(authMethod, "CHAP") {
+					s.sendLoginReject(pdu, isid, stage)
+					return fmt.Errorf("CHAP authentication not supported")
+				} else {
+					s.sendLoginReject(pdu, isid, stage)
+					return fmt.Errorf("unsupported AuthMethod: %s", authMethod)
+				}
+			}
+		}
+
+		// MaxRecvDataSegmentLength: 声明型参数（RFC 7143 13.12），无条件记录 Initiator 声明值用于 Data-In 分片
+		if v, ok := kv["MaxRecvDataSegmentLength"]; ok {
+			if n, err := strconv.Atoi(v); err == nil && n >= 512 {
+				initiatorMRDSL := uint32(n)
+				if initiatorMRDSL > 16777215 {
+					initiatorMRDSL = 16777215
+				}
+				s.InitiatorMaxRecvLen = initiatorMRDSL
+			}
+		}
+
+		// Operational 参数只在操作协商阶段或直接转入 FullFeature 时回复
+		inOpNeg := stage == byte(StageOperationalNegot) || (isTransit && nsg == byte(StageFullFeature))
+		if inOpNeg {
+			respKV["HeaderDigest"] = "None"
+			respKV["DataDigest"] = "None"
+			respKV["MaxRecvDataSegmentLength"] = strconv.Itoa(int(s.MaxRecvLen))
+
+			if !isDiscovery {
+				// 显式协商 InitialR2T=Yes，避免非请求 Data-Out 与 R2T 逻辑混杂引发流错位
+				respKV["InitialR2T"] = "Yes"
+				respKV["ImmediateData"] = "Yes"
+				respKV["ErrorRecoveryLevel"] = "0"
+				respKV["MaxOutstandingR2T"] = strconv.Itoa(DefaultMaxOutstandingR2T)
+				respKV["DataPDUInOrder"] = "Yes"
+				respKV["DataSequenceInOrder"] = "Yes"
+				respKV["DefaultTime2Wait"] = "2"
+				respKV["DefaultTime2Retain"] = "0"
+
+				targetMaxBurst := uint32(DefaultMaxBurstLength)
+				if v, ok := kv["MaxBurstLength"]; ok {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						initiatorMaxBurst := uint32(n)
+						if initiatorMaxBurst < targetMaxBurst {
+							targetMaxBurst = initiatorMaxBurst
+						}
+					}
+				}
+				s.MaxBurstLen = targetMaxBurst
+				respKV["MaxBurstLength"] = strconv.Itoa(int(targetMaxBurst))
+
+				targetFirstBurst := uint32(DefaultFirstBurstLength)
+				if v, ok := kv["FirstBurstLength"]; ok {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						initiatorFirstBurst := uint32(n)
+						if initiatorFirstBurst < targetFirstBurst {
+							targetFirstBurst = initiatorFirstBurst
+						}
+					}
+				}
+				if targetFirstBurst > targetMaxBurst {
+					targetFirstBurst = targetMaxBurst
+				}
+				respKV["FirstBurstLength"] = strconv.Itoa(int(targetFirstBurst))
+			}
+		}
+
 		respBHS := BHS{}
 		respBHS.SetOpcode(OpLoginResp)
-		respBHS.SetFBit(false)
 		respBHS.SetLoginVersion(VersionMin, VersionMax)
 		respBHS.SetITT(pdu.BasicHeader.ITT())
 		copy(respBHS[8:14], isid[:])
 
+		// Login 请求不推进 CmdSN（RFC 7143 11.12.6）
+		s.ExpCmdSN = pdu.BasicHeader.ScsiCmdSN()
+		s.MaxCmdSN = s.ExpCmdSN + 15
+
 		if isTransit {
+			origStage := stage
 			respBHS.SetLoginStage(stage, nsg)
 			respBHS.SetLoginStatus(LoginSuccess)
-			respBHS[1] |= 0x80
+			respBHS[1] |= 0x80 // T-bit
 			stage = nsg
 
 			if nsg == byte(StageFullFeature) {
 				s.ID = target.nextSID.Add(1)
-				s.Active = true
-				s.StatSN = 1
-				s.ExpCmdSN = pdu.BasicHeader.ScsiCmdSN() + 1
-				s.MaxCmdSN = s.ExpCmdSN + 64
+				tsih := uint16(s.ID)
+				if tsih == 0 {
+					tsih = 1
+				}
+				binary.BigEndian.PutUint16(respBHS[14:16], tsih)
+
+				// 所有认证和参数均已通过：二次校验目标条目未被 DeleteDisk 并发移除，再注册为活跃 session；
+				// 如有旧 session 则安全踢除并等待其退出。
+				if !isDiscovery && s.IQN != "" {
+					target.mu.Lock()
+					if _, ok := target.entries[s.IQN]; !ok {
+						target.mu.Unlock()
+						s.sendLoginReject(pdu, isid, origStage)
+						return fmt.Errorf("target removed during login: %s", s.IQN)
+					}
+					old := target.activeConns[s.IQN]
+					target.activeConns[s.IQN] = s
+					target.mu.Unlock()
+					if old != nil && old != s {
+						log.Printf("[iSCSI Target] kicking old session for %s (initiator: %s)", s.IQN, old.InitiatorIQN)
+						old.Active.Store(false)
+						old.Conn.Close()
+						<-old.done
+					}
+				}
+				s.Active.Store(true)
 			}
 		} else {
 			nextStage := csg
@@ -201,6 +203,7 @@ func (s *Session) handleLogin(target *Target) error {
 		}
 
 		respBHS.SetStatSN(s.StatSN)
+		s.StatSN++
 		respBHS.SetExpCmdSN(s.ExpCmdSN)
 		respBHS.SetMaxCmdSN(s.MaxCmdSN)
 
@@ -222,13 +225,12 @@ func (s *Session) handleLogin(target *Target) error {
 func (s *Session) sendLoginReject(pdu *PDU, isid [6]byte, stage byte) {
 	respBHS := BHS{}
 	respBHS.SetOpcode(OpLoginResp)
-	respBHS.SetFBit(false)
 	respBHS.SetLoginVersion(VersionMin, VersionMax)
 	respBHS.SetITT(pdu.BasicHeader.ITT())
 	copy(respBHS[8:14], isid[:])
 	respBHS.SetLoginStage(stage, stage)
 	respBHS.SetLoginStatus(LoginInitiatorErr)
-	respBHS[1] |= 0x80
+	respBHS[1] |= 0x80 // T-bit
 
 	respData := BuildKeyValue(map[string]string{
 		"MaxRecvDataSegmentLength": strconv.Itoa(int(s.MaxRecvLen)),

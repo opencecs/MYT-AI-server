@@ -14,6 +14,7 @@ package cloudapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,11 +22,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moyunteng/myt/internal/consts"
 	"github.com/moyunteng/myt/internal/util"
 )
 
-// 网关地址（B端直连，不走 CDN）
-const GatewayURL = "http://119.96.73.226:8892"
+// GatewayURL 公网网关地址（B端直连，不走 CDN）。值收敛到 internal/consts。
+const GatewayURL = consts.PublicGatewayURL
 
 // gatewayHTTP 全局共享 HTTP 客户端（连接池复用，60s 超时）
 var gatewayHTTP = &http.Client{
@@ -37,11 +39,36 @@ var gatewayHTTP = &http.Client{
 	},
 }
 
-// Client 网关客户端。线程安全，token 通过 tokenFn 注入（授权 token）。
+// Client 网关客户端。线程安全，优先通过 credsFn 直连 B 端网关 /v1/auth/login 与
+// /v1/auth/refresh 独立维护 token（与 agent.opencecs.com 隔离）；未配置 credsFn 时
+// 回退 tokenFn（兼容单测与历史注入）。
 type Client struct {
-	mu         sync.RWMutex
-	tokenFn    func() (string, error) // 授权 token 获取入口
-	cachedToken string               // 缓存本次取到的 token（供 IsLoggedIn/AccessToken 兼容）
+	mu             sync.RWMutex
+	refreshMu      sync.Mutex                              // 串行化直连登录/刷新/探活（refresh_token 一次性轮换）
+	baseURL        string                                  // 默认为空（走 GatewayURL），单测可覆盖
+	credsFn        func() (string, string)                 // B 端网关直连账号密码来源
+	accessToken    string                                  // 直连登录拿到的 B 端 access_token
+	refreshToken   string                                  // 直连登录拿到的 B 端 refresh_token
+	tokenUser      string                                  // 当前 accessToken 所属账号（换号自动失效）
+	tokenExpiry    time.Time                               // B 端 access_token 过期时间
+	lastVerifiedAt time.Time                               // 最近一次被网关 200 证实有效的时间
+	tokenFn        func() (string, error)                  // 兜底 token 获取入口（单测/兼容）
+	forceRefreshFn func(staleToken string) (string, error) // 兜底 401 强制刷新入口
+	cachedToken    string                                  // 缓存最近取到的 token（兼容无 tokenFn 场景）
+	listDevices    func() ([]GatewayDevice, int, error)    // 测试替身；生产为空时走 HTTP
+}
+
+// SetListDevicesForTest 注入设备列表测试替身，返回恢复函数。
+func (c *Client) SetListDevicesForTest(fn func() ([]GatewayDevice, int, error)) (restore func()) {
+	c.mu.Lock()
+	original := c.listDevices
+	c.listDevices = fn
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.listDevices = original
+		c.mu.Unlock()
+	}
 }
 
 // NewClient 创建网关客户端（未配置 token 来源，需调 SetTokenFn 注入）。
@@ -49,10 +76,18 @@ func NewClient() *Client {
 	return &Client{}
 }
 
-// SetTokenFn 注入授权 token 获取函数（由 setup.go 注入 paymentSvc.GetToken）。
+// SetTokenFn 注入 B 端网关 token 获取函数（由 setup 注入 mytAgentSvc.GetSessionToken）。
 func (c *Client) SetTokenFn(fn func() (string, error)) {
 	c.mu.Lock()
 	c.tokenFn = fn
+	c.cachedToken = ""
+	c.mu.Unlock()
+}
+
+// SetForceRefreshFn 注入遇 401 强制刷新 B 端 token 的回调（mytAgentSvc.ForceRefreshToken）。
+func (c *Client) SetForceRefreshFn(fn func(staleToken string) (string, error)) {
+	c.mu.Lock()
+	c.forceRefreshFn = fn
 	c.mu.Unlock()
 }
 
@@ -68,24 +103,28 @@ func (c *Client) AccessToken() string {
 	return tok
 }
 
-// token 取授权 token（优先缓存，无缓存则调 tokenFn）。
+// token 取 B 端网关 token：优先直连网关鉴权（credsFn）；未注入 credsFn 时回退 tokenFn。
 func (c *Client) token() (string, error) {
 	c.mu.RLock()
+	credsFn := c.credsFn
 	fn := c.tokenFn
 	cached := c.cachedToken
 	c.mu.RUnlock()
-	if cached != "" {
-		return cached, nil
+	if credsFn != nil {
+		return c.directToken(credsFn)
 	}
 	if fn == nil {
-		return "", fmt.Errorf("网关客户端未配置 token 来源")
+		if cached != "" {
+			return cached, nil
+		}
+		return "", fmt.Errorf("%s 网关客户端未配置 token 来源", consts.ErrCodeNotLoggedIn)
 	}
 	tok, err := fn()
 	if err != nil || tok == "" {
-		return "", fmt.Errorf("获取授权 token 失败: %w", err)
+		return "", fmt.Errorf("%s 获取授权 token 失败: %w", consts.ErrCodeNotLoggedIn, err)
 	}
 	c.mu.Lock()
-		c.cachedToken = tok
+	c.cachedToken = tok
 	c.mu.Unlock()
 	return tok, nil
 }
@@ -98,12 +137,17 @@ func (c *Client) EnsureValidToken() (string, error) {
 // DeviceAction 转发设备请求到网关（透传到真实设备）。
 // method: GET/POST/DELETE/PUT；path: 设备 SDK 原路径（如 /android/start）；
 // deviceID: 目标设备 ID；body: 请求体（可为 nil）；devicePassword: 设备 SDK 密码（可为空）。
-// 返回网关透传的设备原始响应。遇 401 清除缓存 token 重试一次。
+// 返回网关透传的设备原始响应。遇 401 先经 VerifyOrRefresh 确认是 B 端 token 失效才换新重试。
 func (c *Client) DeviceAction(method, path, deviceID string, body interface{}, devicePassword string) ([]byte, int, error) {
-	return c.deviceActionWithRetry(method, path, deviceID, body, devicePassword, true)
+	return c.deviceActionWithRetry(method, path, deviceID, body, devicePassword, 0, true)
 }
 
-func (c *Client) deviceActionWithRetry(method, path, deviceID string, body interface{}, devicePassword string, allowRetry bool) ([]byte, int, error) {
+// DeviceActionWithTimeout 同 DeviceAction，支持指定单次请求超时（如公网型号探测用短超时 8s，避免挂死 60s）。
+func (c *Client) DeviceActionWithTimeout(method, path, deviceID string, body interface{}, devicePassword string, timeout time.Duration) ([]byte, int, error) {
+	return c.deviceActionWithRetry(method, path, deviceID, body, devicePassword, timeout, true)
+}
+
+func (c *Client) deviceActionWithRetry(method, path, deviceID string, body interface{}, devicePassword string, timeout time.Duration, allowRetry bool) ([]byte, int, error) {
 	if deviceID == "" {
 		return nil, 0, fmt.Errorf("device_id 必填")
 	}
@@ -112,13 +156,19 @@ func (c *Client) deviceActionWithRetry(method, path, deviceID string, body inter
 		return nil, 0, err
 	}
 
-	targetURL := fmt.Sprintf("%s/v1/devices/%s%s", GatewayURL, deviceID, path)
+	targetURL := fmt.Sprintf("%s/v1/devices/%s%s", c.gatewayBaseURL(), deviceID, path)
 	var reqBody io.Reader
 	if body != nil {
 		raw, _ := json.Marshal(body)
 		reqBody = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, targetURL, reqBody)
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, reqBody)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -141,12 +191,12 @@ func (c *Client) deviceActionWithRetry(method, path, deviceID string, body inter
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
 
-	// 401 清除缓存 token 重试一次（授权 token 由 payment 侧自动刷新）
+	// 401 先经 VerifyOrRefresh 区分 B 端 token 失效 vs 设备 8000 密码错：
+	// 仅当换出了新 token（newTok != token）才重试一次；若 B 端 token 健康未变，直接返回 401 避免无效重打与轮换风暴。
 	if resp.StatusCode == http.StatusUnauthorized && allowRetry {
-		c.mu.Lock()
-			c.cachedToken = ""
-		c.mu.Unlock()
-		return c.deviceActionWithRetry(method, path, deviceID, body, devicePassword, false)
+		if newTok, rerr := c.VerifyOrRefresh(token); rerr == nil && newTok != "" && newTok != token {
+			return c.deviceActionWithRetry(method, path, deviceID, body, devicePassword, timeout, false)
+		}
 	}
 	return respBody, resp.StatusCode, nil
 }

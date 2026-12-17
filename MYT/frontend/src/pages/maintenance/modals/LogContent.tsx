@@ -1,7 +1,10 @@
+// 日志查看/清理面板内容。
+
 import { useState, useEffect } from 'react'
-import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/maintenanceservicewrapper'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import * as MaintenanceService from '../../../../bindings/github.com/moyunteng/myt/services/maintsvc/maintenanceservicewrapper'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
 import { useTranslation } from 'react-i18next'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
 
@@ -9,6 +12,7 @@ interface LogItem {
   key: string; label: string; sizeMB: number; risk: string; riskTip?: string; group: string
 }
 
+/** 日志查看/清理面板内容：按日志类别拉取内容并支持下载与清空。 */
 export function LogContent({ deviceIP, androidName, onClose, mode }: { deviceIP: string; androidName: string; onClose?: () => void; mode: 'device' | 'android' }) {
   const { t } = useTranslation()
   const { addTask, openPanel } = useTaskQueue()
@@ -16,7 +20,7 @@ export function LogContent({ deviceIP, androidName, onClose, mode }: { deviceIP:
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void | Promise<void> } | null>(null)
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const fetch = async () => {
     setLoading(true); setError('')
@@ -45,8 +49,7 @@ export function LogContent({ deviceIP, androidName, onClose, mode }: { deviceIP:
     if (riskItems.length > 0) {
       msg = t('maintenance:log.riskWarning', { items: riskItems.map(i => `• ${i.label}: ${i.riskTip}`).join('\n') })
     }
-    setConfirmAction({ title: t('maintenance:log.cleanTitle'), message: msg, onConfirm: async () => {
-      setConfirmAction(null)
+    ask(t('maintenance:log.cleanTitle'), msg, async () => {
       // 提交到任务队列（单设备任务），由后端执行，任务面板展示进度
       const taskId = await addTask({
         type: 'cleanLog',
@@ -59,7 +62,7 @@ export function LogContent({ deviceIP, androidName, onClose, mode }: { deviceIP:
         openPanel(taskId)
         onClose?.()
       }
-    }})
+    }, t('maintenance:log.confirmClean'))
   }
 
   const deviceItems = items.filter(i => i.group === 'device')
@@ -94,11 +97,12 @@ export function LogContent({ deviceIP, androidName, onClose, mode }: { deviceIP:
           </button>
         </div>
       </div>
-      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('maintenance:log.confirmClean')} onConfirm={confirmAction.onConfirm} onCancel={() => setConfirmAction(null)} />}
+      {confirmAction && <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={confirmAction.confirmLabel} onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }} onCancel={() => setConfirmAction(null)} />}
     </div>
   )
 }
 
+/** 单个日志分组（标题 + 折叠内容区）。 */
 function LogGroup({ groupKey, items, checked, onCheck, label, showEmpty }: {
   groupKey: string; items: LogItem[]; checked: Record<string, boolean>;
   onCheck: (u: (prev: Record<string, boolean>) => Record<string, boolean>) => void; label: string; showEmpty?: boolean

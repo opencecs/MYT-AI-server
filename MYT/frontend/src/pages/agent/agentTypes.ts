@@ -1,3 +1,5 @@
+
+// agentTypes（agent）：模块文件。
 /** MYT Agent 对话相关类型定义 */
 
 /** Go 后端返回的连接信息 */

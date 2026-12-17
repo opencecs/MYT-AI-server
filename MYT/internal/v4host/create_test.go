@@ -128,75 +128,53 @@ func TestInstanceClientListImagesEmpty(t *testing.T) {
 	}
 }
 
-// 后端列表：解析 name/address/status/default
-func TestInstanceClientListBackends(t *testing.T) {
+// 内核列表：按 /android/kernels 实测响应结构解析（192.0.2.10，2026-10）
+func TestInstanceClientListKernels(t *testing.T) {
 	srv := newV4Server(t, func(path, _ string) (int, string) {
-		if path != "/backend/list" {
-			t.Errorf("path = %q, want /backend/list", path)
+		if path != "/android/kernels" {
+			t.Errorf("path = %q, want /android/kernels", path)
 		}
-		return 200, `{"code":0,"message":"ok","data":{"backends":[
-			{"name":"coloros","address":"127.0.0.1:50052","status":"connected","instanceCount":1,"default":false},
-			{"name":"default","address":"127.0.0.1:50051","status":"connected","instanceCount":1,"default":true}]}}`
+		return 200, `{"code":0,"data":{"kernels":[{"name":"gki-6.1-android14-gsi",
+			"kernel_path":"/opt/tebox/src/kernel/gki-6.1-android14-gsi/gki/Image",
+			"has_vendor_modules":true}],"default":""},"message":"ok"}`
 	})
-	res, err := NewInstanceClient(srv.host(), "", "").ListBackends(context.Background())
+	res, err := NewInstanceClient(srv.host(), "", "").ListKernels(context.Background())
 	if err != nil {
-		t.Fatalf("ListBackends 失败: %v", err)
+		t.Fatalf("ListKernels 失败: %v", err)
 	}
-	if len(res.Backends) != 2 {
-		t.Fatalf("后端数量不符: %+v", res.Backends)
+	if !srv.authOK {
+		t.Error("未携带默认 Basic Auth（admin/myt）")
 	}
-	if res.Backends[1].Name != "default" || !res.Backends[1].Default || res.Backends[1].Address != "127.0.0.1:50051" {
-		t.Errorf("后端字段不符: %+v", res.Backends[1])
+	if len(res.Kernels) != 1 || res.Default != "" {
+		t.Fatalf("内核列表不符: %+v", res)
 	}
-}
-
-// 媒体端口推导：50051→9901/9904/9905，50052→9911/9914/9915（10.10.2.142 实测）
-func TestCastPortsForBackend(t *testing.T) {
-	cases := []struct {
-		address string
-		want    CastPorts
-	}{
-		{"127.0.0.1:50051", CastPorts{Video: 9901, Audio: 9904, Ctrl: 9905}},
-		{"127.0.0.1:50052", CastPorts{Video: 9911, Audio: 9914, Ctrl: 9915}},
-		{"127.0.0.1:50053", CastPorts{Video: 9921, Audio: 9924, Ctrl: 9925}},
-		// 地址缺失/非法：回落默认后端端口
-		{"", CastPorts{Video: 9901, Audio: 9904, Ctrl: 9905}},
-		{"127.0.0.1", CastPorts{Video: 9901, Audio: 9904, Ctrl: 9905}},
-		{"127.0.0.1:abc", CastPorts{Video: 9901, Audio: 9904, Ctrl: 9905}},
-		// 低于基准不产生负偏移
-		{"127.0.0.1:50000", CastPorts{Video: 9901, Audio: 9904, Ctrl: 9905}},
-	}
-	for _, c := range cases {
-		if got := CastPortsForBackend(c.address); got != c.want {
-			t.Errorf("CastPortsForBackend(%q) = %+v, want %+v", c.address, got, c.want)
-		}
+	k := res.Kernels[0]
+	if k.Name != "gki-6.1-android14-gsi" || k.KernelPath != "/opt/tebox/src/kernel/gki-6.1-android14-gsi/gki/Image" || !k.HasVendorModules {
+		t.Errorf("内核字段不符: %+v", k)
 	}
 }
 
-// ResolveCastPorts：按后端名命中 /backend/list；未命中回落默认端口
-func TestResolveCastPorts(t *testing.T) {
+// 空内核列表容错（kernels 为 null）
+func TestInstanceClientListKernelsEmpty(t *testing.T) {
 	srv := newV4Server(t, func(_, _ string) (int, string) {
-		return 200, `{"code":0,"message":"ok","data":{"backends":[
-			{"name":"coloros","address":"127.0.0.1:50052"},
-			{"name":"default","address":"127.0.0.1:50051"}]}}`
+		return 200, `{"code":0,"message":"ok","data":{"kernels":null,"default":""}}`
 	})
-	c := NewInstanceClient(srv.host(), "", "")
-	ctx := context.Background()
-	if got := c.ResolveCastPorts(ctx, "coloros"); got.Video != 9911 || got.Ctrl != 9915 || got.Audio != 9914 {
-		t.Errorf("coloros 端口 = %+v, want 9911/9914/9915", got)
+	res, err := NewInstanceClient(srv.host(), "", "").ListKernels(context.Background())
+	if err != nil {
+		t.Fatalf("ListKernels 失败: %v", err)
 	}
-	if got := c.ResolveCastPorts(ctx, "default"); got.Video != 9901 {
-		t.Errorf("default 端口 = %+v, want 9901", got)
+	if res.Kernels == nil || len(res.Kernels) != 0 {
+		t.Errorf("空列表应归一为非 nil 空切片: %+v", res.Kernels)
 	}
-	if got := c.ResolveCastPorts(ctx, "unknown"); got.Video != 9901 {
-		t.Errorf("未知后端应回落默认端口, got %+v", got)
+}
+
+// host_ports 解析：云机实例用 host_ports；host_ports=null（非云机）/缺失时回落
+// 固定默认端口 9901/9904/9905
+func TestCastPortsByInstance(t *testing.T) {
+	if got := CastPortsByInstance(nil); got.Video != 9901 || got.Audio != 9904 || got.Ctrl != 9905 {
+		t.Errorf("nil host_ports 应回落默认端口, got %+v", got)
 	}
-	// backend 为空：不打 /backend/list（省一次探测）
-	before := len(srv.paths)
-	if got := c.ResolveCastPorts(ctx, ""); got.Video != 9901 {
-		t.Errorf("空 backend 应返回默认端口, got %+v", got)
-	}
-	if len(srv.paths) != before {
-		t.Error("空 backend 不应发起 /backend/list 请求")
+	if got := CastPortsByInstance(&HostPorts{Cast: 12001, Audio: 12004, Control: 12005}); got.Video != 12001 || got.Audio != 12004 || got.Ctrl != 12005 {
+		t.Errorf("host_ports 应原样透出, got %+v", got)
 	}
 }

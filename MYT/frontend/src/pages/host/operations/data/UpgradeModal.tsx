@@ -1,9 +1,11 @@
-import { useState, useEffect,  useRef} from 'react'
+// 容器镜像升级弹窗（单实例在线升级）。
+
+import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import { showToast } from '../../../../components/Toast'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import { showToast } from '../../../../components/ui/Toast'
+import Modal from '../../../../components/ui/Modal'
 
 interface Props {
   deviceIP: string
@@ -18,6 +20,7 @@ interface ProgressData {
   total: number
 }
 
+/** 容器镜像升级弹窗（单实例）：选目标镜像在线拉取升级。 */
 function UpgradeModal({ deviceIP, onClose }: Props) {
   const { t } = useTranslation()
   const [stage, setStage] = useState<UpgradeStage>('checking')
@@ -89,16 +92,24 @@ function UpgradeModal({ deviceIP, onClose }: Props) {
     return `${(n / 1048576).toFixed(1)} MB`
   }
 
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[420px] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-6 py-3 border-b border-gray-100 flex items-center justify-between">
-          <h3 className="text-sm font-medium text-gray-700">{t('host:upgrade.title')}</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
-        </div>
-        <div className="p-6 space-y-4">
+    <Modal
+      onClose={onClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[420px]"
+      bodyClass="p-6 space-y-4"
+      titleClass="text-sm font-medium text-gray-700"
+      title={t('host:upgrade.title')}
+      footer={
+        <>
+          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">
+            {stage === 'done' ? t('button.close') : t('button.cancel')}
+          </button>
+          {stage === 'available' && (
+            <button onClick={startUpgrade} className="px-4 py-1.5 text-sm bg-yellow-500 text-white rounded-lg hover:bg-yellow-600">{t('host:upgrade.confirmUpgrade')}</button>
+          )}
+        </>
+      }
+    >
           {stage === 'checking' && (
             <div className="flex items-center gap-2 text-sm text-blue-600">
               <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
@@ -147,17 +158,7 @@ function UpgradeModal({ deviceIP, onClose }: Props) {
           {stage === 'error' && (
             <div className="text-sm text-red-500 bg-red-50 p-2 rounded-lg">{error}</div>
           )}
-        </div>
-        <div className="flex justify-end gap-2 px-6 py-3 border-t border-gray-100">
-          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">
-            {stage === 'done' ? t('button.close') : t('button.cancel')}
-          </button>
-          {stage === 'available' && (
-            <button onClick={startUpgrade} className="px-4 py-1.5 text-sm bg-yellow-500 text-white rounded-lg hover:bg-yellow-600">{t('host:upgrade.confirmUpgrade')}</button>
-          )}
-        </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
 

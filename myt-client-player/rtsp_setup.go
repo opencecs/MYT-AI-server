@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"time"
 
@@ -138,7 +139,12 @@ func (r *RTSPClient) setupH264(c *gortsplib.Client, desc *description.Session, m
 		return err
 	}
 
+	var seqTracker rtpSeqTracker
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
+		// 仅追踪 H.264 视频轨 RTP 序号连续性，精准触发视频帧门控（不受音频/lgcmd 干扰）
+		if lost := seqTracker.Observe(pkt.SequenceNumber); lost > 0 {
+			gateOnPacketsLost(lost)
+		}
 		nalus, err := rtpDec.Decode(pkt)
 		if err != nil {
 			// 静默 return 原路径保留（ErrMorePacketsNeeded 是正常分片等待）；
@@ -161,11 +167,70 @@ func (r *RTSPClient) setupH264(c *gortsplib.Client, desc *description.Session, m
 		}
 
 		if r.OnH264Frame != nil {
-			r.OnH264Frame(nalus, pts)
+			r.OnH264Frame(splitCompositeNALUs(nalus), pts)
 		}
 	})
 
 	return nil
+}
+
+var annexBStart3 = []byte{0, 0, 1}
+
+// splitCompositeNALUs 拆分可能包含多个 Annex-B 起始码的复合 NALU。
+// 背景：采集端 MediaCodec 会将 SPS+PPS+IDR 合并在单个 buffer 输出，
+// LGVideoSource::deliverFrame 仅剥离最开头的一个 start code 就交由 RTP 发出，
+// 导致解出的单个 NALU 以 SPS(7) 开头、内部夹杂 00 00 00 01 + PPS + 00 00 00 01 + IDR。
+// 若不拆分，下游 h264IsKeyFrame 只查 n[0]&0x1F 会把关键帧误判为非关键帧（触发门控误丢弃）
+// 且 captureSpsPps 会把整帧 IDR 误当成 SPS 缓存。
+// 快路径：绝大多数正常单 NALU 不含 0x000001，零内存分配原样返回。
+func splitCompositeNALUs(nalus [][]byte) [][]byte {
+	needSplit := false
+	for _, n := range nalus {
+		if len(n) >= 4 && bytes.Index(n[1:], annexBStart3) >= 0 {
+			needSplit = true
+			break
+		}
+	}
+	if !needSplit {
+		return nalus
+	}
+	out := make([][]byte, 0, len(nalus)+2)
+	for _, n := range nalus {
+		out = appendSplitAnnexB(out, n)
+	}
+	return out
+}
+
+// appendSplitAnnexB 按 3/4 字节 Annex-B 起始码拆分单个切片并追加所有非空子 NALU。
+func appendSplitAnnexB(dst [][]byte, data []byte) [][]byte {
+	// 剥掉可能残留的前导起始码
+	for len(data) >= 3 {
+		if len(data) >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 {
+			data = data[4:]
+			continue
+		}
+		if data[0] == 0 && data[1] == 0 && data[2] == 1 {
+			data = data[3:]
+			continue
+		}
+		break
+	}
+	for len(data) > 0 {
+		idx := bytes.Index(data, annexBStart3)
+		if idx < 0 {
+			dst = append(dst, data)
+			break
+		}
+		end := idx
+		if end > 0 && data[end-1] == 0 {
+			end-- // 4 字节起始码 00 00 00 01
+		}
+		if end > 0 {
+			dst = append(dst, data[:end])
+		}
+		data = data[idx+3:]
+	}
+	return dst
 }
 
 func (r *RTSPClient) setupAAC(c *gortsplib.Client, desc *description.Session, medi *description.Media, forma *format.MPEG4Audio) error {

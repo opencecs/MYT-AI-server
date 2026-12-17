@@ -115,6 +115,15 @@ var jsCodeToSDLMap = map[string]uint16{
 	"AltLeft": 226, "MetaLeft": 227,
 	"ControlRight": 228, "ShiftRight": 229,
 	"AltRight": 230, "MetaRight": 231,
+	// 小键盘（Windows buildVKToJSCode 已产出同名键名；此处补齐使 jsCodeToSDLScancode
+	// 与 sdlScanToJSCode 反查表可用。scancode 对齐 win32_keys.go 的 SC_KP*：
+	// KP0=98 在 89-98 之外，其余 KP1-KP9=89-97，Decimal=99，Multiply=85，
+	// Add=87，Subtract=86，Enter 复用 Return=40）
+	"Numpad0": 98, "Numpad1": 89, "Numpad2": 90, "Numpad3": 91,
+	"Numpad4": 92, "Numpad5": 93, "Numpad6": 94, "Numpad7": 95,
+	"Numpad8": 96, "Numpad9": 97,
+	"NumpadDecimal": 99, "NumpadMultiply": 85,
+	"NumpadAdd": 87, "NumpadSubtract": 86, "NumpadEnter": 40,
 }
 
 // funcKeyCmdID maps functional keys to KEYCMD parameter IDs.

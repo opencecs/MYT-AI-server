@@ -1,12 +1,17 @@
-import { useState, useEffect, useMemo, useRef, memo } from 'react'
+// 无盘（iSCSI）页壳。
+
+import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import * as IscsiService from '../../../bindings/github.com/moyunteng/myt/iscsiservicewrapper'
-import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import * as IscsiService from '../../../bindings/github.com/moyunteng/myt/services/iscsisvc/iscsiservicewrapper'
+import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { DeviceState } from '../../types/index'
+import { mergeDeviceList } from '../../utils/device/deviceMerge'
+import { useActiveTab } from '../../hooks/ui/useNavigation'
+import { usePollingWhenActive } from '../../hooks/ui/usePolling'
 
-import DeviceSidebar from '../../components/DeviceSidebar'
+import DeviceSidebar from '../../components/sidebar/DeviceSidebar'
 import { useIscsiManager } from './useIscsiManager'
 import { useIscsiTarget } from './useIscsiTarget'
 import { IscsiWizardModal } from './IscsiWizardModal'
@@ -17,8 +22,10 @@ interface OccupiedDisk {
   deviceIP: string
 }
 
+/** 无盘（iSCSI）页壳：目标面板 + 向导弹窗 + 状态轮询。 */
 function DisklessPage() {
   const { t } = useTranslation()
+  const activeTab = useActiveTab()
   const [devices, setDevices] = useState<DeviceState[]>([])
   const [selectedIP, setSelectedIP] = useState('')
   const [showWizard, setShowWizard] = useState(false)
@@ -37,42 +44,77 @@ function DisklessPage() {
     } catch (e) { console.warn('[iSCSI] GetOccupiedDisks failed:', e); setOccupiedDisks({}) }
   }
 
-  useEffect(() => {
-    const load = async () => {
-      try {
-        const list = await DiscoverService.GetDeviceList() as DeviceState[]
-        const online = list.filter(d => d.state === 0)
-        setDevices(online)
-        if (online.length > 0 && !selectedIPRef.current) setSelectedIP(online[0].ip)
-        if (selectedIPRef.current && !online.find(d => d.ip === selectedIPRef.current) && online.length > 0) setSelectedIP(online[0].ip)
-      } catch {}
-    }
-    load()
-    const off = Events.On('devicelist:updated', (ev: any) => {
-      const list = ev.data ?? ev
-      if (Array.isArray(list)) setDevices(list.filter((d: DeviceState) => d.state === 0))
-    })
-    return () => { off() }
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
+
+  const loadDevices = useCallback(async () => {
+    try {
+      const list = await DiscoverService.GetDeviceList() as DeviceState[]
+      const online = list.filter(d => d.state === 0)
+      setDevices(prev => mergeDeviceList(prev, online))
+      if (online.length === 0) {
+        if (selectedIPRef.current) setSelectedIP('')
+        return
+      }
+      if (!selectedIPRef.current) setSelectedIP(online[0].ip)
+      else if (!online.find(d => d.ip === selectedIPRef.current)) setSelectedIP(online[0].ip)
+    } catch {}
   }, [])
 
-  const selectedDevice = useMemo(() => devices.find(d => d.ip === selectedIP), [devices, selectedIP])
-  const [sdkVersion, setSdkVersion] = useState(0)
   useEffect(() => {
-    if (!selectedIP) { setSdkVersion(0); return }
+    loadDevices()
+    const off = Events.On('devicelist:updated', (ev: any) => {
+      if (activeTabRef.current !== 'diskless') return
+      const list = ev.data ?? ev
+      if (Array.isArray(list)) setDevices(prev => mergeDeviceList(prev, list.filter((d: DeviceState) => d.state === 0)))
+    })
+    return () => { off() }
+  }, [loadDevices])
+
+  const wasActiveRef = useRef(activeTab === 'diskless')
+  useEffect(() => {
+    const isActive = activeTab === 'diskless'
+    const was = wasActiveRef.current
+    wasActiveRef.current = isActive
+    if (isActive && !was) loadDevices()
+  }, [activeTab, loadDevices])
+
+  const selectedDevice = useMemo(() => devices.find(d => d.ip === selectedIP), [devices, selectedIP])
+  const [sdkState, setSdkState] = useState<{ status: 'loading' | 'ok' | 'too_low' | 'error'; version: number; error: string }>({
+    status: 'loading',
+    version: 0,
+    error: '',
+  })
+  useEffect(() => {
+    if (!selectedIP) {
+      setSdkState({ status: 'loading', version: 0, error: '' })
+      return
+    }
     let cancelled = false
+    setSdkState({ status: 'loading', version: 0, error: '' })
     SdkApiService.GetAPIVersionInfo(selectedIP).then((info: any) => {
       if (cancelled) return
       const v = info?.currentVersion ?? 0
-      console.log('[iSCSI] sdkVersion:', v)
-      setSdkVersion(v)
-    }).catch(() => { if (!cancelled) setSdkVersion(0) })
+      setSdkState({ status: v >= 126 ? 'ok' : 'too_low', version: v, error: '' })
+    }).catch((err: any) => {
+      if (!cancelled) {
+        setSdkState({ status: 'error', version: 0, error: String(err?.message ?? err ?? '') })
+      }
+    })
     return () => { cancelled = true }
   }, [selectedIP])
   const mgr = useIscsiManager(selectedIP)
   const target = useIscsiTarget()
 
-  useEffect(() => { refreshOccupiedDisks() }, [selectedIP, mgr.storageStatus?.isMounted])
-  useEffect(() => { const ti = setInterval(refreshOccupiedDisks, 5000); return () => clearInterval(ti) }, [selectedIP])
+  useEffect(() => {
+    if (activeTab !== 'diskless') mgr.stopMountPolling()
+  }, [activeTab, mgr.stopMountPolling])
+
+  useEffect(() => {
+    if (activeTab === 'diskless') refreshOccupiedDisks()
+  }, [activeTab, selectedIP, mgr.storageStatus?.isMounted])
+  // 常规轮询（usePollingWhenActive 收编：失活停摆，切回/切设备立即补刷一次）
+  usePollingWhenActive('diskless', refreshOccupiedDisks, 5000, selectedIP !== '')
 
   const handleRefresh = () => {
     target.refreshStatus()
@@ -84,7 +126,7 @@ function DisklessPage() {
 
   return (
     <div className="flex h-full">
-      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} />
+      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} activeTab="diskless" />
       <div className="flex-1 flex flex-col overflow-hidden p-5">
         {!selectedDevice ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2">
@@ -95,14 +137,27 @@ function DisklessPage() {
             </div>
             <div className="text-sm text-gray-400">{t('diskless:page.selectDevice')}</div>
           </div>
-        ) : sdkVersion < 126 ? (
+        ) : sdkState.status === 'loading' ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2">
+            <div className="text-sm text-gray-400">{t('diskless:page.loadingSdkVersion')}</div>
+          </div>
+        ) : sdkState.status === 'error' ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2">
             <div className="w-12 h-12 rounded-full bg-gray-100 flex items-center justify-center">
               <svg className="w-6 h-6 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
               </svg>
             </div>
-            <div className="text-sm text-gray-400">{t('diskless:page.sdkVersionTooLow', { version: selectedDevice.version || t('diskless:page.unknownVersion') })}</div>
+            <div className="text-sm text-gray-500 max-w-md text-center">{t('diskless:page.sdkCheckFailed', { error: sdkState.error })}</div>
+          </div>
+        ) : sdkState.status === 'too_low' ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2">
+            <div className="w-12 h-12 rounded-full bg-gray-100 flex items-center justify-center">
+              <svg className="w-6 h-6 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
+              </svg>
+            </div>
+            <div className="text-sm text-gray-400">{t('diskless:page.sdkVersionTooLow', { version: sdkState.version > 0 ? sdkState.version : t('diskless:page.unknownVersion') })}</div>
             <div className="text-xs text-gray-300">{t('diskless:page.sdkUpgradeHint')}</div>
           </div>
         ) : (
@@ -120,7 +175,7 @@ function DisklessPage() {
               <button onClick={handleRefresh} className="px-2.5 py-1 text-xs rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 cursor-pointer">
                 {t('button.refresh')}
               </button>
-              {!mgr.storageStatus?.isMounted && (
+              {mgr.storageStatus !== null && !mgr.storageStatus.isMounted && (
                 <button onClick={() => setShowWizard(true)} className="px-3 py-1 text-xs rounded-lg bg-blue-500 text-white hover:bg-blue-600 cursor-pointer">
                   {t('diskless:page.configureStorage')}
                 </button>

@@ -155,16 +155,16 @@ func TestSeqTrackerResetOnHello(t *testing.T) {
 
 // hasPort / normalizeHost（V4 主机地址归一）
 func TestNormalizeHost(t *testing.T) {
-	if got := normalizeHost("10.10.2.142"); got != "10.10.2.142:8088" {
+	if got := normalizeHost("192.0.2.142"); got != "192.0.2.142:8088" {
 		t.Errorf("normalizeHost 补端口失败: %q", got)
 	}
-	if got := normalizeHost("10.10.2.142:9999"); got != "10.10.2.142:9999" {
+	if got := normalizeHost("192.0.2.142:9999"); got != "192.0.2.142:9999" {
 		t.Errorf("已有端口不应改动: %q", got)
 	}
 	if got := normalizeHost(""); got != "" {
 		t.Errorf("空 host 应返回空: %q", got)
 	}
-	if got := stripPort("10.10.2.142:8088"); got != "10.10.2.142" {
+	if got := stripPort("192.0.2.142:8088"); got != "192.0.2.142" {
 		t.Errorf("stripPort = %q", got)
 	}
 }

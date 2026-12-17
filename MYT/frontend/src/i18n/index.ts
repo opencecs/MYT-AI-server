@@ -1,3 +1,5 @@
+// i18n 初始化：中文资源 + 语言切换（localStorage 持久化）。
+
 import i18n from 'i18next'
 import { initReactI18next } from 'react-i18next'
 
@@ -16,6 +18,7 @@ import zhCNPayment from './locales/zh-CN/payment.json'
 import zhCNStream from './locales/zh-CN/stream.json'
 import zhCNBackup from './locales/zh-CN/backup.json'
 import zhCNRom from './locales/zh-CN/rom.json'
+import zhCNFirmware from './locales/zh-CN/firmware.json'
 
 // en-US
 import enUSCommon from './locales/en-US/common.json'
@@ -32,6 +35,7 @@ import enUSPayment from './locales/en-US/payment.json'
 import enUSStream from './locales/en-US/stream.json'
 import enUSBackup from './locales/en-US/backup.json'
 import enUSRom from './locales/en-US/rom.json'
+import enUSFirmware from './locales/en-US/firmware.json'
 
 export const LANGUAGES = ['zh-CN', 'en-US'] as const
 export type Language = typeof LANGUAGES[number]
@@ -39,7 +43,7 @@ export type Language = typeof LANGUAGES[number]
 export const NAMESPACES = [
   'common', 'mirror', 'host', 'agent', 'model', 'vpc',
   'diskless', 'groupcontrol', 'maintenance', 'settings',
-  'payment', 'stream', 'backup', 'rom',
+  'payment', 'stream', 'backup', 'rom', 'firmware',
 ] as const
 
 const savedLang = (localStorage.getItem('language') as Language) || 'zh-CN'
@@ -61,6 +65,7 @@ i18n.use(initReactI18next).init({
       stream: zhCNStream,
       backup: zhCNBackup,
       rom: zhCNRom,
+      firmware: zhCNFirmware,
     },
     'en-US': {
       common: enUSCommon,
@@ -77,6 +82,7 @@ i18n.use(initReactI18next).init({
       stream: enUSStream,
       backup: enUSBackup,
       rom: enUSRom,
+      firmware: enUSFirmware,
     },
   },
   lng: savedLang,
@@ -88,6 +94,7 @@ i18n.use(initReactI18next).init({
   },
 })
 
+/** 切换界面语言：持久化到 localStorage 并热切换 i18n 实例。 */
 export function changeLanguage(lang: Language) {
   localStorage.setItem('language', lang)
   i18n.changeLanguage(lang)

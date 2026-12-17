@@ -1,14 +1,16 @@
+// 文件管理器弹窗（浏览/上传/下载）。
+
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Cloud, Monitor } from 'lucide-react'
-import * as FileService from '../../../../bindings/github.com/moyunteng/myt/fileservice'
+import * as FileService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/file/fileservice'
 import { CloudFileEntry } from '../../../../bindings/github.com/moyunteng/myt/internal/mytos/models'
-import { LocalFileEntry } from '../../../../bindings/github.com/moyunteng/myt/models'
-import { showToast } from '../../../components/Toast'
-import { isMac } from '../../../utils/platform'
+import { LocalFileEntry } from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/file/models'
+import { showToast } from '../../../components/ui/Toast'
+import { isMac } from '../../../utils/auth/platform'
 import { BreadcrumbBar, FileList } from './FileManagerComponents'
 import FileManagerProgress from './FileManagerProgress'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
 import { CLOUD_PANE_DROP_ID, useFileManagerTransfer } from './useFileManagerTransfer'
 
 interface Props {
@@ -18,6 +20,7 @@ interface Props {
   onClose: () => void
 }
 
+/** 文件管理器弹窗：设备文件系统浏览/上传/下载（WS 通道）。 */
 function FileManagerModal({ deviceIP, androidName, displayName, onClose }: Props) {
   const { t } = useTranslation()
   // 云机侧

@@ -6,9 +6,9 @@ import (
 )
 
 func TestNewClient(t *testing.T) {
-	c := NewClient("10.10.0.1")
-	if c.BaseURL != "http://10.10.0.1:8000" {
-		t.Errorf("BaseURL = %q, want %q", c.BaseURL, "http://10.10.0.1:8000")
+	c := NewClient("192.0.2.1")
+	if c.BaseURL != "http://192.0.2.1:8000" {
+		t.Errorf("BaseURL = %q, want %q", c.BaseURL, "http://192.0.2.1:8000")
 	}
 	if c.Username != "admin" {
 		t.Errorf("Username = %q, want %q", c.Username, "admin")
@@ -22,14 +22,14 @@ func TestNewClient(t *testing.T) {
 }
 
 func TestNewClientWithTimeout(t *testing.T) {
-	c := NewClientWithTimeout("10.10.0.2", 5e9)
-	if c.BaseURL != "http://10.10.0.2:8000" {
-		t.Errorf("BaseURL = %q, want %q", c.BaseURL, "http://10.10.0.2:8000")
+	c := NewClientWithTimeout("192.0.2.2", 5e9)
+	if c.BaseURL != "http://192.0.2.2:8000" {
+		t.Errorf("BaseURL = %q, want %q", c.BaseURL, "http://192.0.2.2:8000")
 	}
 }
 
 func TestSetPassword(t *testing.T) {
-	c := NewClient("10.10.0.1")
+	c := NewClient("192.0.2.1")
 	c.SetPassword("secret")
 	if c.Password != "secret" {
 		t.Errorf("Password = %q, want %q", c.Password, "secret")

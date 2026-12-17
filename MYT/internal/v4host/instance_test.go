@@ -52,6 +52,7 @@ func TestInstanceClientList(t *testing.T) {
 		return 200, `{"code":0,"message":"ok","data":{"total":1,"instances":[
 			{"backend":"coloros","id":"coloros-1","name":"coloros-1","variant":"V1","state":"running",
 			 "running":true,"pid":19,"adb_port":5556,"cast_port":12002,"control_port":28061,
+			 "host_ports":{"cast":12001,"audio":12004,"control":12005},
 			 "cpu_cores":6,"memory_mb":8192,"disk_mb":8192,"disk_used_mb":7806}]}}`
 	})
 	c := NewInstanceClient(srv.host(), "", "")
@@ -71,6 +72,25 @@ func TestInstanceClientList(t *testing.T) {
 	}
 	if it.CastPort != 12002 || it.MemoryMB != 8192 || it.DiskUsedMB != 7806 {
 		t.Errorf("snake_case 字段未正确映射: %+v", it)
+	}
+	// host_ports：云机实例解析为指针；null/缺失时保持 nil（非云机回落默认端口）
+	if it.HostPorts == nil || it.HostPorts.Cast != 12001 || it.HostPorts.Audio != 12004 || it.HostPorts.Control != 12005 {
+		t.Errorf("host_ports 未正确解析: %+v", it.HostPorts)
+	}
+}
+
+// host_ports 为 null（非云机实例）：HostPorts 保持 nil，不报错
+func TestInstanceClientListNullHostPorts(t *testing.T) {
+	srv := newV4Server(t, func(_, _ string) (int, string) {
+		return 200, `{"code":0,"message":"ok","data":{"total":1,"instances":[
+			{"backend":"default","id":"origin-1","state":"running","host_ports":null}]}}`
+	})
+	res, err := NewInstanceClient(srv.host(), "", "").List(context.Background())
+	if err != nil {
+		t.Fatalf("List 失败: %v", err)
+	}
+	if len(res.Instances) != 1 || res.Instances[0].HostPorts != nil {
+		t.Errorf("host_ports=null 应解析为 nil: %+v", res.Instances)
 	}
 }
 
@@ -181,9 +201,9 @@ func TestInstanceClientEmptyID(t *testing.T) {
 // host 归一：纯 IP 补默认端口、带端口不改、带 scheme 不改
 func TestNewInstanceClientHost(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"10.10.2.142", "http://10.10.2.142:8088"},
-		{"10.10.2.142:9999", "http://10.10.2.142:9999"},
-		{"http://10.10.2.142:8088/", "http://10.10.2.142:8088"},
+		{"192.0.2.142", "http://192.0.2.142:8088"},
+		{"192.0.2.142:9999", "http://192.0.2.142:9999"},
+		{"http://192.0.2.142:8088/", "http://192.0.2.142:8088"},
 	}
 	for _, c := range cases {
 		if got := NewInstanceClient(c.in, "", "").baseURL; got != c.want {
@@ -289,5 +309,88 @@ func TestInstanceClientConfigure(t *testing.T) {
 	// 空 id 防护
 	if err := c.Configure(ctx, InstanceRef{}, p); err == nil {
 		t.Error("空 id 应返回错误")
+	}
+}
+
+// Update：部分更新——只改 CPU/内存，name/disk 不下发
+func TestInstanceClientUpdatePartial(t *testing.T) {
+	srv := newV4Server(t, func(path, _ string) (int, string) {
+		if path != "/android/update" {
+			t.Errorf("path = %q, want /android/update", path)
+		}
+		return 200, `{"code":0,"message":"ok","data":{"instance":{"backend":"be","id":"i1","name":"i1","state":"stopped","cpu_cores":6,"memory_mb":8192,"disk_mb":8192}}}`
+	})
+	c := NewInstanceClient(srv.host(), "", "")
+	res, err := c.Update(context.Background(), InstanceRef{ID: "i1", Backend: "be"},
+		UpdateRequest{CPUCores: 6, MemoryMB: 8192})
+	if err != nil {
+		t.Fatalf("Update 失败: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(srv.bodies[0]), &body); err != nil {
+		t.Fatalf("body 非法 JSON: %v", err)
+	}
+	if body["id"] != "i1" || body["cpu_cores"] != float64(6) || body["memory_mb"] != float64(8192) {
+		t.Errorf("update body 不符: %v", body)
+	}
+	// 未设置字段（name/disk_mb/backend 已带）不应出现——omitempty 部分更新语义
+	for _, k := range []string{"name", "disk_mb"} {
+		if _, ok := body[k]; ok {
+			t.Errorf("未设置字段 %s 不应出现在 body: %v", k, body)
+		}
+	}
+	if res.Instance == nil || res.Instance.CPUCores != 6 {
+		t.Errorf("响应解析不符: %+v", res.Instance)
+	}
+}
+
+// Update：全字段 + 空 req / 空 id 防护
+func TestInstanceClientUpdateGuards(t *testing.T) {
+	srv := newV4Server(t, func(path, _ string) (int, string) {
+		return 200, `{"code":0,"message":"ok","data":null}`
+	})
+	c := NewInstanceClient(srv.host(), "", "")
+	ctx := context.Background()
+
+	if _, err := c.Update(ctx, InstanceRef{ID: "i1"}, UpdateRequest{}); err == nil {
+		t.Error("空 req 应返回错误（不发无操作请求）")
+	}
+	if _, err := c.Update(ctx, InstanceRef{}, UpdateRequest{CPUCores: 2}); err == nil {
+		t.Error("空 id 应返回错误")
+	}
+	if len(srv.bodies) != 0 {
+		t.Errorf("防护分支不应发请求: %v", srv.paths)
+	}
+
+	// 全字段：name + cpu + memory + disk
+	if _, err := c.Update(ctx, InstanceRef{ID: "i1", Backend: "be"},
+		UpdateRequest{Name: "new-name", CPUCores: 8, MemoryMB: 4096, DiskMB: 16384}); err != nil {
+		t.Fatalf("Update(全字段) 失败: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(srv.bodies[0]), &body); err != nil {
+		t.Fatalf("body 非法 JSON: %v", err)
+	}
+	if body["name"] != "new-name" || body["cpu_cores"] != float64(8) || body["memory_mb"] != float64(4096) || body["disk_mb"] != float64(16384) {
+		t.Errorf("update 全字段 body 不符: %v", body)
+	}
+}
+
+// Update 错误透出：404（未知实例）与 500
+func TestInstanceClientUpdateErrors(t *testing.T) {
+	srv := newV4Server(t, func(path, _ string) (int, string) {
+		return 404, `{"code":404,"message":"实例不存在","data":null}`
+	})
+	_, err := NewInstanceClient(srv.host(), "", "").Update(context.Background(), InstanceRef{ID: "nope"}, UpdateRequest{CPUCores: 2})
+	if err == nil || !strings.Contains(err.Error(), "实例不存在") || !strings.Contains(err.Error(), "404") {
+		t.Errorf("404 错误应带状态码与服务端 message: %v", err)
+	}
+
+	srv2 := newV4Server(t, func(path, _ string) (int, string) {
+		return 500, `{"code":500,"message":"内部错误","data":null}`
+	})
+	_, err = NewInstanceClient(srv2.host(), "", "").Update(context.Background(), InstanceRef{ID: "i1"}, UpdateRequest{CPUCores: 2})
+	if err == nil || !strings.Contains(err.Error(), "内部错误") || !strings.Contains(err.Error(), "500") {
+		t.Errorf("500 错误应带状态码与服务端 message: %v", err)
 	}
 }

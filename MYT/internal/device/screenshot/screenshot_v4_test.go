@@ -15,8 +15,8 @@ func v4Targets(count int) []ContainerTarget {
 	targets := make([]ContainerTarget, count)
 	for i := range targets {
 		targets[i] = ContainerTarget{
-			DeviceID:   "10.10.2.142",
-			DeviceIP:   "10.10.2.142",
+			DeviceID:   "192.0.2.142",
+			DeviceIP:   "192.0.2.142",
 			IndexNum:   i + 1,
 			InstanceID: fmt.Sprintf("coloros-%d", i+1),
 			Backend:    "coloros",
@@ -54,9 +54,9 @@ func TestV4FetchUsesTargetFetcher(t *testing.T) {
 		}
 	}
 	for i := 1; i <= 2; i++ {
-		key := fmt.Sprintf("10.10.2.142_%d", i)
+		key := fmt.Sprintf("192.0.2.142_%d", i)
 		item := svc.cache[key]
-		if item == nil || item.Status != "ok" || item.DataURL == "" {
+		if item == nil || item.Status != "ok" || !item.hasImage() {
 			t.Fatalf("key=%s 应有成功截图，实际 %+v", key, item)
 		}
 	}
@@ -79,7 +79,7 @@ func TestV4FetchWithoutFetcherNoFallback(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("缺少抓图回调时应快速失败，不应等待 9082 超时")
 	}
-	if item := svc.cache["10.10.2.142_1"]; item == nil || item.Status == "ok" {
+	if item := svc.cache["192.0.2.142_1"]; item == nil || item.Status == "ok" {
 		t.Fatalf("缺少回调时不应产生成功截图，实际 %+v", item)
 	}
 }
@@ -97,18 +97,17 @@ func TestV4FetchFailureKeepsOldData(t *testing.T) {
 	})
 
 	svc.RefreshNow()
-	first := svc.cache["10.10.2.142_1"]
-	if first == nil || first.DataURL == "" {
+	first := svc.cache["192.0.2.142_1"]
+	if first == nil || !first.hasImage() {
 		t.Fatal("首轮应抓到图")
 	}
-	dataURL := first.DataURL
+	dataURL := first.EncodedDataURL()
 
 	fail.Store(true)
-	svc.ResetBackoff() // 绕过未变化退避，强制再抓一轮
 	svc.RefreshNow()
 
-	item := svc.cache["10.10.2.142_1"]
-	if item.DataURL != dataURL {
+	item := svc.cache["192.0.2.142_1"]
+	if item.EncodedDataURL() != dataURL {
 		t.Error("抓图失败不应清空旧截图（卡片应保留最后一帧）")
 	}
 	if item.Status == "ok" {
@@ -128,10 +127,10 @@ func TestV4FetchContentUnchangedNoNewVersion(t *testing.T) {
 	})
 
 	svc.RefreshNow()
-	v1 := svc.cache["10.10.2.142_1"].Version
+	v1 := svc.cache["192.0.2.142_1"].Version
 	time.Sleep(5 * time.Millisecond)
 	svc.RefreshNow()
-	v2 := svc.cache["10.10.2.142_1"].Version
+	v2 := svc.cache["192.0.2.142_1"].Version
 
 	if atomic.LoadInt32(&calls) < 2 {
 		t.Fatalf("应抓取 2 轮，实际 %d 次", calls)

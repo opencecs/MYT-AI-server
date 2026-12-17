@@ -1,8 +1,9 @@
+// Package sdkver SDK 版本管理：本地 SDK 版本缓存与云端最新版本查询，
+// 供 SDK 升级判定（sdkapi 的 SdkCheckUpgrade / 客户端自动升级）使用。
 package sdkver
 
 import (
 	"encoding/json"
-	"sync/atomic"
 	"fmt"
 	"io"
 	"log"
@@ -16,7 +17,7 @@ import (
 const (
 	apiBase        = "https://newapi.moyunteng.com/api/v1"
 	sdkVersionURL  = apiBase + "/sdk_ver/latest?sdk_type=box_sdk"
-	sdkDownloadURL  = apiBase + "/sdk/download-url?sdk_type=box_sdk&version=%s&filename=myt-sdk.zip"
+	sdkDownloadURL = apiBase + "/sdk/download-url?sdk_type=box_sdk&version=%s&filename=myt-sdk.zip"
 	sdkZipName     = "myt-sdk.zip"
 	sdkVersionFile = "myt-sdk.version"
 	sdkType        = "box_sdk"
@@ -24,7 +25,7 @@ const (
 
 // VersionResponse 公网版本查询 API 响应
 type VersionResponse struct {
-	CodeID int `json:"code_id"`
+	CodeID int    `json:"code_id"`
 	Msg    string `json:"msg"`
 	Data   struct {
 		LatestVersion string `json:"latest_version"`
@@ -42,7 +43,7 @@ type VersionResponse struct {
 
 // DownloadURLResponse 下载 URL 查询 API 响应
 type DownloadURLResponse struct {
-	CodeID int `json:"code_id"`
+	CodeID int    `json:"code_id"`
 	Msg    string `json:"msg"`
 	Data   struct {
 		DownloadURL string `json:"download_url"`
@@ -65,58 +66,71 @@ func NewClient(sdkDir string) *Client {
 	}
 }
 
-// FetchLatestVersion 查询公网最新 SDK 版本号
+// LatestRelease 一次 latest 查询得到的版本与发布日志，避免跨请求拼接。
+type LatestRelease struct {
+	Version     int
+	Description string
+}
+
+// FetchLatestVersion 查询公网最新 SDK 版本号。
 func (c *Client) FetchLatestVersion() (int, error) {
+	release, err := c.FetchLatestRelease()
+	if err != nil {
+		return 0, err
+	}
+	return release.Version, nil
+}
+
+// FetchLatestVersionWithTransport 使用指定 transport 查询最新版本。
+func (c *Client) FetchLatestVersionWithTransport(transport http.RoundTripper) (int, error) {
+	release, err := c.FetchLatestReleaseWithTransport(transport)
+	if err != nil {
+		return 0, err
+	}
+	return release.Version, nil
+}
+
+// FetchLatestRelease 查询公网最新 SDK 版本及其发布日志。
+func (c *Client) FetchLatestRelease() (LatestRelease, error) {
+	return c.FetchLatestReleaseWithTransport(http.DefaultTransport)
+}
+
+// FetchLatestReleaseWithTransport 使用指定 transport 查询最新版本及其发布日志。
+func (c *Client) FetchLatestReleaseWithTransport(transport http.RoundTripper) (LatestRelease, error) {
 	log.Printf("[sdkver] 查询公网最新版本: %s", sdkVersionURL)
 
-	resp, err := c.httpClient.Get(sdkVersionURL)
+	client := &http.Client{Timeout: c.httpClient.Timeout, Transport: transport}
+	resp, err := client.Get(sdkVersionURL)
 	if err != nil {
-		return 0, fmt.Errorf("查询SDK版本失败: %w", err)
+		return LatestRelease{}, fmt.Errorf("查询SDK版本失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, fmt.Errorf("读取版本响应失败: %w", err)
+		return LatestRelease{}, fmt.Errorf("读取版本响应失败: %w", err)
 	}
 
 	var vr VersionResponse
 	if err := json.Unmarshal(body, &vr); err != nil {
-		return 0, fmt.Errorf("解析版本响应失败: %w", err)
+		return LatestRelease{}, fmt.Errorf("解析版本响应失败: %w", err)
 	}
 	if vr.CodeID != 200 {
-		return 0, fmt.Errorf("版本查询失败: code=%d msg=%s", vr.CodeID, vr.Msg)
+		return LatestRelease{}, fmt.Errorf("版本查询失败: code=%d msg=%s", vr.CodeID, vr.Msg)
 	}
 
 	version, err := strconv.Atoi(vr.Data.LatestVersion)
 	if err != nil {
-		return 0, fmt.Errorf("无效版本号: %s", vr.Data.LatestVersion)
+		return LatestRelease{}, fmt.Errorf("无效版本号: %s", vr.Data.LatestVersion)
 	}
 
 	log.Printf("[sdkver] 公网最新版本: %d (status=%s)", version, vr.Data.Status)
 
-	// 描述带出（LastFetchDescription 供 SdkCheckUpgrade 组装返回用——FetchLatestVersion
-	// 签名是版本号语义不能改，描述经包级最近值传递；本包 latest 查询全局只有这一处）
-	desc := ""
+	release := LatestRelease{Version: version}
 	if len(vr.Data.Files) > 0 {
-		desc = vr.Data.Files[0].Description
+		release.Description = vr.Data.Files[0].Description
 	}
-	lastDesc.Store(desc)
-
-	return version, nil
-}
-
-// lastDesc 最近一次 box_sdk latest 查询的版本描述（LastFetchDescription 读取）。
-// 并发查询互相覆盖无害——描述与版本号在同一次响应里，缓存节流（10 分钟）下
-// 实际并发概率极低，读到旧值也只是描述短暂滞后。
-var lastDesc atomic.Value // string
-
-// LastFetchDescription 最近一次 box_sdk 公网版本查询带出的描述。
-func LastFetchDescription() string {
-	if v, ok := lastDesc.Load().(string); ok {
-		return v
-	}
-	return ""
+	return release, nil
 }
 
 // FetchLatestVersionOfType 查询指定 sdk_type 的最新发布版本号（字符串原样返回，
@@ -220,7 +234,7 @@ func (c *Client) ZipPath() string {
 	return c.zipPath()
 }
 
-func (c *Client) zipPath() string    { return filepath.Join(c.sdkDir, sdkZipName) }
+func (c *Client) zipPath() string     { return filepath.Join(c.sdkDir, sdkZipName) }
 func (c *Client) versionPath() string { return filepath.Join(c.sdkDir, sdkVersionFile) }
 
 func (c *Client) zipExists() bool {

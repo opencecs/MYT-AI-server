@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moyunteng/myt/internal/consts"
 	"github.com/moyunteng/myt/internal/sdkver"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -55,7 +56,7 @@ func probeV2SdkProcPath(client *ssh.Client) string {
 // readProcExe 读 /proc/{pid}/exe（符号链接指向真实二进制；需 root——sudo readlink）。
 //
 // (deleted) 后缀：二进制文件本体已被删除但进程仍占着旧 inode 时，内核给
-// readlink 结果追加 " (deleted)"（实测 10.10.2.46：mv 走旧二进制后
+// readlink 结果追加 " (deleted)"（实测 192.0.2.46：mv 走旧二进制后
 // readlink → "/home/user/v2/myt-sdk-go-v2.oldbin (deleted)"）。必须 strip，
 // 否则带后缀的字符串被当 mv 目标 → mv 非法 exit 2（2026-10-14 现场失败根因）。
 func readProcExe(client *ssh.Client, pid string) string {
@@ -116,7 +117,7 @@ func digitsOnly(s string) string {
 // 有任何 HTTP 响应即视为已部署（不校验内容——8000 上是别的服务也不动它）。
 func CheckV2SdkAlive(deviceIP string) bool {
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://%s:8000/info", deviceIP))
+	resp, err := client.Get(fmt.Sprintf("http://%s:%d/info", deviceIP, consts.DevicePort))
 	if err != nil {
 		return false
 	}
@@ -130,12 +131,12 @@ func CheckV2SdkAlive(deviceIP string) bool {
 // 与 CheckV2SdkAlive 的区别：Alive 只要有任何 HTTP 响应就算，老版本 SDK 8000
 // 活着但无 /info 时会被误判为已部署——按「有 /info 才跳过升级」的语义应走本函数。
 //
-// 响应结构（实测 10.10.2.46 v2_box_sdk v3）：
+// 响应结构（实测 192.0.2.46 v2_box_sdk v3）：
 // {"code":0,"message":"OK","data":{"status":"ok","currentVersion":"3",...}}——
 // status/currentVersion 在 data 下；老版本可能顶层平铺，两层都试。
 func checkV2SdkHasInfo(deviceIP string) bool {
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://%s:8000/info", deviceIP))
+	resp, err := client.Get(fmt.Sprintf("http://%s:%d/info", deviceIP, consts.DevicePort))
 	if err != nil {
 		return false
 	}
@@ -256,8 +257,14 @@ func FetchV2SdkZip(version string, progress v2SdkProgress) (string, error) {
 	}
 
 	progress("download", "下载 SDK 包")
-	zipPath := filepath.Join(os.TempDir(), fmt.Sprintf("myt-sdk-v2-%s.zip", version))
+	tmpFile, err := os.CreateTemp(os.TempDir(), fmt.Sprintf("myt-sdk-v2-%s-*.zip", version))
+	if err != nil {
+		return "", fmt.Errorf("创建临时 SDK 文件失败: %w", err)
+	}
+	zipPath := tmpFile.Name()
+	_ = tmpFile.Close()
 	if err := downloadFile(dlURL, zipPath); err != nil {
+		_ = os.Remove(zipPath)
 		return "", fmt.Errorf("下载 SDK 包失败: %w", err)
 	}
 
@@ -336,6 +343,7 @@ func verifyV2SdkZip(zipPath, version string) error {
 			if _, err := io.Copy(tmp, rc); err != nil {
 				tmp.Close()
 				rc.Close()
+				_ = os.Remove(tmp.Name())
 				return err
 			}
 			tmp.Close()
@@ -421,7 +429,26 @@ func DeployV2SdkVersion(deviceIP string, progress v2SdkProgress) error {
 		return err
 	}
 	defer os.Remove(binPath)
+	return deployV2SdkBinary(deviceIP, binPath, progress)
+}
 
+// DeployV2SdkFromZip 使用本地已下载并校验的 SDK zip 包经 SSH 部署到设备：
+// 避免上传 8000 失败降级 SSH 时重复下载或丢弃指定目标版本。
+func DeployV2SdkFromZip(deviceIP, zipPath string, progress v2SdkProgress) error {
+	if progress == nil {
+		progress = func(string, string) {}
+	}
+	binPath, err := extractV2SdkBinary(zipPath)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(binPath)
+	return deployV2SdkBinary(deviceIP, binPath, progress)
+}
+
+// deployV2SdkBinary 执行 SFTP 上传(.new) → mv 替换 → 重启（优先 v2.sh / OpenRC，
+// 兜底精准 kill + nohup）→ 8000 /info 验证 → 注册 OpenRC 自启。
+func deployV2SdkBinary(deviceIP, binPath string, progress v2SdkProgress) error {
 	progress("upload", "上传到设备")
 	sshClient, err := DialSSH(deviceIP)
 	if err != nil {
@@ -444,17 +471,8 @@ func DeployV2SdkVersion(deviceIP string, progress v2SdkProgress) error {
 	}
 
 	progress("install", "安装并启动")
-	// 探测旧进程的真实二进制路径与 PID：老版本设备（v1/"2.0.0"）二进制可能不在
-	// 约定路径——只 mv 覆盖约定路径会让旧进程继续占 8000、新进程 bind 失败，
-	// 升级「永远装不上」。找到真实路径时替换它（mv -f rename 替换 inode，避免
-	// ETXTBSY），让设备端/进程管理语义保持「跑的就是被替换的那个文件」。
-	//
-	// (deleted) 回退：进程占着已被删除的 inode（如上次部署把旧二进制 mv 走后
-	// 未重启成功）时，readlink 会返回 "/path/to/bin (deleted)"——readProcExe
-	// 已 strip 后缀，但 strip 出的路径在文件系统上已不存在，拿它当 mv 目标会在
-	// 设备上造出一个 .oldbin 之类的怪名文件、约定路径却没被替换。此时回退约定
-	// 路径安装（旧进程精确 kill 后新进程从约定路径拉起）。
-	remoteBin := v2SdkRemoteDir + "/" + v2SdkRemoteBin
+	defaultBin := v2SdkRemoteDir + "/" + v2SdkRemoteBin
+	remoteBin := defaultBin
 	oldPid, real := probeV2SdkProcPathEx(sshClient)
 	if real != "" && real != remoteBin {
 		if _, err := RunSSHCmd(sshClient, "test -e "+real); err != nil {
@@ -471,57 +489,64 @@ func DeployV2SdkVersion(deviceIP string, progress v2SdkProgress) error {
 		"chmod +x %s && mv -f %s %s", remoteNew, remoteNew, remoteBin)); err != nil {
 		return fmt.Errorf("安装失败（chmod/mv %s → %s）: %w", remoteNew, remoteBin, err)
 	}
-	// 重启策略（按真实路径所在目录找 v2.sh；不存在则杀旧进程后 nohup 兜底）：
-	// v2.sh restart 的进程匹配是「(^|/)myt-sdk-go-v2$」——旧二进制名不同时杀
-	// 不掉、8000 端口被占，新进程起不来。所以非约定路径场景先精确 kill 旧进程。
-	//
-	// 注意必须用 path 包（POSIX 语义）处理远程路径——filepath 在 Windows 宿主
-	// 上把 /home/user/v2 切成 \home\user\v2，设备端 cd 直接失败（2026-10-14
-	// 实测：Windows 客户端跑 DeployV2SdkVersion 在 nohup 拉起步必挂）。
 	binDir := path.Dir(remoteBin)
 	binName := path.Base(remoteBin)
-	// sudo 喂密码模板（与 v2.sh 的 SUDO_PASS 语义一致）：printf 管道喂 stdin，
-	// stderr 合并进输出（sudo 报错如「密码错误/不在 sudoers」直接可见）
 	sudo := func(inner string) string {
 		return fmt.Sprintf("printf '%%s\\n' myt | sudo -S -p '' sh -c %q 2>&1", inner)
 	}
+	restartedByOpenRC := false
 	if _, err := RunSSHCmd(sshClient, fmt.Sprintf("test -x %s/v2.sh", binDir)); err == nil {
 		if _, err := RunSSHCmd(sshClient, fmt.Sprintf(
 			"cd %s && %s", binDir, sudo("./v2.sh restart"))); err != nil {
 			return fmt.Errorf("v2.sh 重启失败（cd %s）: %w", binDir, err)
 		}
 	} else {
-		// 无 v2.sh：先杀旧进程再 nohup 拉起。杀按探测到的 PID 精确杀（busybox
-		// pkill 只支持 -f，旧二进制名非约定名时按名匹配会杀漏、8000 仍被占）；
-		// 无探测 PID（新装）或 v2.sh 路径时按名 pkill 兜底，无匹配返回 1 正常
-		// （|| true 容忍，不影响后续拉起）。
-		killByPID := ""
-		if oldPid != "" {
-			killByPID = fmt.Sprintf("printf '%%s\\n' myt | sudo -S -p '' kill %s 2>/dev/null; ", oldPid)
+		// 若设备已安装且正在由 OpenRC supervise-daemon 托管约定路径服务：
+		// 先更新脚本并走 rc-service restart，避免 kill + nohup 与 supervise-daemon 抢 8000 端口。
+		if remoteBin == defaultBin {
+			if _, err := RunSSHCmd(sshClient, "test -x "+v2SdkInitdPath); err == nil {
+				// 先把 init.d 修正为 8000 模板再重启
+				_ = ensureV2SdkServiceScriptOnly(sshClient, deviceIP)
+				if _, rerr := RunSSHCmd(sshClient, sudo("rc-service "+v2SdkServiceName+" restart")); rerr == nil {
+					restartedByOpenRC = true
+				} else {
+					log.Printf("[v2sdk] %s rc-service restart 失败（回退 kill+nohup）: %v", deviceIP, rerr)
+					// 先停掉可能残留的 supervise-daemon 托管，避免双进程抢 8000
+					_, _ = RunSSHCmd(sshClient, sudo("rc-service "+v2SdkServiceName+" stop 2>/dev/null || true"))
+				}
+			}
 		}
-		killCmd := killByPID + fmt.Sprintf(
-			"printf '%%s\\n' myt | sudo -S -p '' pkill -f '(^|/)%s$' 2>/dev/null || true", binName)
-		if _, err := RunSSHCmd(sshClient, killCmd); err != nil {
-			log.Printf("[v2sdk] %s 杀旧进程失败（不阻断）: %v", deviceIP, err)
-		}
-		// nohup 后台拉起：sh -c 里 & 后台化后 sudo/sh 立即返回；新进程 stdout
-		// 落 v2.log。启动失败时 15s 后的 /info 验证会兜底报错。
-		startCmd := fmt.Sprintf(
-			"cd %s && %s", binDir, sudo(fmt.Sprintf("nohup ./%s >> v2.log 2>&1 &", binName)))
-		if _, err := RunSSHCmd(sshClient, startCmd); err != nil {
-			return fmt.Errorf("启动失败（cd %s && nohup ./%s）: %w", binDir, binName, err)
+		if !restartedByOpenRC {
+			killByPID := ""
+			if oldPid != "" {
+				killByPID = fmt.Sprintf("printf '%%s\\n' myt | sudo -S -p '' kill %s 2>/dev/null; ", oldPid)
+			}
+			killCmd := killByPID + fmt.Sprintf(
+				"printf '%%s\\n' myt | sudo -S -p '' pkill -f '(^|/)%s$' 2>/dev/null || true", binName)
+			if _, err := RunSSHCmd(sshClient, killCmd); err != nil {
+				log.Printf("[v2sdk] %s 杀旧进程失败（不阻断）: %v", deviceIP, err)
+			}
+			startCmd := fmt.Sprintf(
+				"cd %s && %s", binDir, sudo(fmt.Sprintf("nohup ./%s >> v2.log 2>&1 &", binName)))
+			if _, err := RunSSHCmd(sshClient, startCmd); err != nil {
+				return fmt.Errorf("启动失败（cd %s && nohup ./%s）: %w", binDir, binName, err)
+			}
 		}
 	}
 
 	// 验证用 checkV2SdkHasInfo（要求 /info 可解析）而非 CheckV2SdkAlive——
 	// 老版本场景 8000 可能活着但没 /info，升级必须确认新接口真正可用。
-	// 窗口 60s：实测 10.10.2.46（eMMC 上 20MB Go 二进制冷启动）进程拉起后
+	// 窗口 60s：实测 192.0.2.46（eMMC 上 20MB Go 二进制冷启动）进程拉起后
 	// 约 18s 才开始监听 8000——15s 窗口会把成功部署误判为失败（2026-10-14 实测）。
 	progress("verify_run", "验证服务")
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if checkV2SdkHasInfo(deviceIP) {
 			progress("verify_run", "SDK 已在 8000 端口就绪（/info 可用）")
+			// 顺带注册 OpenRC 自启服务（失败仅记日志，不改变部署成功结论）
+			if err := ensureV2SdkService(sshClient, deviceIP); err != nil {
+				log.Printf("[v2sdk] %s OpenRC 服务注册失败（不阻断）: %v", deviceIP, err)
+			}
 			return nil
 		}
 		time.Sleep(time.Second)

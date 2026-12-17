@@ -1,10 +1,12 @@
+// 添加设备-扫描 Tab（雷达动画 + 发现列表）。
+
 import { useMemo, useRef, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as DiscoverService from '../../../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
+import * as DiscoverService from '../../../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
 import type { DeviceState } from '../../../../types/index'
 import ScanRadar from './ScanRadar'
 import AddDeviceRow from './AddDeviceRow'
-import { showToast } from '../../../../components/Toast'
+import { showToast } from '../../../../components/ui/Toast'
 
 type ScanPhase = 'idle' | 'scanning' | 'done'
 

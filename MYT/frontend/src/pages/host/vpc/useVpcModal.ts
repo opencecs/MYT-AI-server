@@ -1,8 +1,10 @@
+// VPC 网络选择 hook（容器 VPC 查看/切换）。
+
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as VpcService from '../../../../bindings/github.com/moyunteng/myt/vpcservicewrapper'
+import * as VpcService from '../../../../bindings/github.com/moyunteng/myt/services/miscsvc/vpcservicewrapper'
 import { AndroidInfo, VpcGroup, VpcNodeRule } from '../../../types/index'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 
 interface UseVpcModalParams {
   deviceIP: string
@@ -10,6 +12,7 @@ interface UseVpcModalParams {
   androids: AndroidInfo[]
 }
 
+/** VPC 网络选择 hook：加载分组/节点树 + 容器当前 VPC 状态 + 提交切换。 */
 export function useVpcModal({ deviceIP, androidName, androids }: UseVpcModalParams) {
   const { t } = useTranslation()
   const [groups, setGroups] = useState<VpcGroup[]>([])

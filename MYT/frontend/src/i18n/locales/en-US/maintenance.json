@@ -17,6 +17,7 @@
     "selectAuthPending": "Select Pending Auth",
     "submitting": "Submitting…",
     "upgrade": "Upgrade SDK ({{count}})",
+    "upgradeBad": "Update SDK",
     "remove": "Remove Devices ({{count}})",
     "upgradeQueued": "SDK upgrade task submitted; track progress in the task panel",
     "upgradeFailed": "Failed to submit, please retry later",
@@ -28,18 +29,48 @@
     "formatTitle": "Batch Format Disks",
     "formatMsg": "Format the disks on {{count}} online device(s)?\n\nAll machine containers and data will be deleted irreversibly, and the devices will reboot automatically.",
     "formatQueued": "Format task submitted for {{count}} device(s); track progress in the task panel",
-    "formatFailed": "Failed to submit, please retry later"
+    "formatFailed": "Failed to submit, please retry later",
+    "exportList": "Export List ({{count}})",
+    "exportSuccess": "Exported {{count}} IP(s) to {{path}}",
+    "exportFailed": "Export failed, please retry later",
+    "exportEmpty": "Selected devices have no exportable IP"
   },
   "rebootTitle": "Reboot Device",
   "rebootMsg": "Are you sure you want to reboot device {{ip}}?\n\nThe device will recover in about 2 minutes and will be inaccessible during that time.",
   "rebootSuccess": "Reboot command sent",
   "rebootFailed": "Reboot failed: {{message}}",
-  "teboxInstall": {
-    "menuItem": "Install tebox SDK",
-    "confirmTitle": "Install tebox SDK",
-    "confirmMsg": "Install the tobox_player SDK on device {{ip}}?\n\nThe install script and package (~8MB) will be uploaded over SSH and executed. It usually takes 2-5 minutes; the device stays usable during installation.",
-    "confirmBtn": "Install",
-    "queued": "tebox SDK install task submitted — track progress in the task panel",
+  "tebox": {
+    "menuItem": "tebox Plugin",
+    "title": "tebox Plugin",
+    "desc": "The tebox SDK (tobox_player) on the device, managed by machine instances via the admin entry on port 9000 (transparent reverse proxy). Installation pulls the base image from the release station and rebuilds the base container on the device (the SDK is managed by the in-container program). The image is hundreds of MB and takes about 5-15 minutes; the device stays usable during installation.",
+    "querying": "Querying...",
+    "statusInstalled": "tebox SDK installed",
+    "statusNotInstalled": "tebox SDK not installed",
+    "labelStatus": "Status",
+    "labelVersion": "Version",
+    "labelInstances": "Instances",
+    "valueInstalled": "Installed",
+    "valueNotInstalled": "Not installed",
+    "valueDetecting": "Detecting...",
+    "valueUnknown": "Unknown",
+    "valueDash": "—",
+    "taskActive": "Task in progress: {{stage}}{{detail}} (see task panel; status refreshes automatically when done)",
+    "action": {
+      "install": "Install",
+      "clean": "Delete tebox"
+    },
+    "install": {
+      "queued": "tebox SDK install task submitted — track progress in the task panel"
+    },
+    "clean": {
+      "queued": "tebox deletion task submitted — track progress in the task panel"
+    },
+    "installConfirmTitle": "Install tebox SDK",
+    "installConfirmMsg": "Install the tobox_player SDK on device {{ip}}?\n\nThe base image will be pulled from the release station and the base container rebuilt on the device (hundreds of MB, about 5-15 minutes); the device stays usable during installation.",
+    "installConfirmBtn": "Install",
+    "cleanConfirmTitle": "Delete tebox (including all cloud machine data)",
+    "cleanConfirmMsg": "Delete tebox on device {{ip}}? This cannot be undone!\n\nThis will remove: the tebox base container, all {{count}} cloud machine container(s) and their data, tebox-related images, the /mmc/tebox data directory (including cloud machine user and app data), and host SDK leftovers (/home/user/tobox_player, crontab entry, leftover processes).\n\nAll cloud machine data will be irrecoverable; reinstalling tebox will not restore it.",
+    "cleanConfirmBtn": "Confirm Delete",
     "submitFailed": "Submit failed: {{message}}"
   },
   "ui": {
@@ -77,10 +108,42 @@
   "penetration": {
     "title": "Public Network Penetration",
     "frpTitle": "frp Tunnel",
-    "vpnTitle": "VPN Tunnel",
+    "vpnTitle": "Remote Control Plugin (VPN Tunnel)",
     "vpn": {
       "desc": "Install a VPN client on the device to access the device network via VPN tunnel",
-      "unsupportedV4": "VPN tunnel is not supported in tebox mode yet; use frp tunnel on the left",
+      "unsupportedV4": "VPN tunnel is not supported in tebox mode yet; use Public Network Penetration (frp) instead",
+      "querying": "Querying...",
+      "executing": "Executing...",
+      "statusRunning": "VPN client running",
+      "statusStopped": "VPN client installed, not running",
+      "tooltipRunning": "Already running",
+      "tooltipStopped": "Not running",
+      "labelStatus": "Status",
+      "labelEnabled": "Enabled",
+      "valueRunning": "Running",
+      "valueStopped": "Stopped",
+      "valueNotInstalled": "Not installed",
+      "valueEnabled": "Enabled",
+      "valueDisabled": "Disabled",
+      "valueDash": "—",
+      "lowSdk": "Device SDK version too low (current {{version}}, requires ≥177), please upgrade the SDK first",
+      "action": {
+        "install": "Install",
+        "uninstall": "Uninstall",
+        "start": "Start",
+        "stop": "Stop"
+      },
+      "toast": {
+        "success": "{{action}} succeeded",
+        "failed": "{{action}} failed: {{error}}"
+      }
+    }
+  },
+  "vpnTunnel": {
+    "title": "Remote Control Plugin (VPN Tunnel)",
+    "vpn": {
+      "desc": "Install a VPN client on the device to access the device network via VPN tunnel",
+      "unsupportedV4": "VPN tunnel is not supported in tebox mode yet; use Public Network Penetration (frp) instead",
       "querying": "Querying...",
       "executing": "Executing...",
       "statusRunning": "VPN client running",
@@ -268,6 +331,8 @@
     "newPassword": "New Password",
     "confirmPassword": "Confirm Password",
     "passwordMismatch": "Passwords do not match",
+    "passwordFormatHint": "Password must be 6-18 non-whitespace characters",
+    "wrongCurrentPassword": "Incorrect current password",
     "enterCurrentPassword": "Please enter current password",
     "setSuccess": "Password set successfully",
     "cleared": "Password cleared",

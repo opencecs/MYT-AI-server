@@ -1,18 +1,20 @@
+// 域名规则表。
+
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Globe, Copy, Pencil, Trash2 } from 'lucide-react'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcNodeRule } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import { useConfirm } from '../../../hooks/useConfirm'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import { showToast } from '../../../components/ui/Toast'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
 import EmptyState from '../shared/EmptyState'
 import SectionCard from '../shared/SectionCard'
 import DomainRuleEditor, { RuleChip } from '../shared/DomainRuleEditor'
 import AddRuleModal, { AddRuleMode } from './AddRuleModal'
 import CopyRuleModal from './CopyRuleModal'
 import { DomainRule, buildDomains, parseDomainRule, filterSelectableRules } from '../shared/VpcDomainShared'
-import { DomainRow, computeConflictKeys, rulesForContainer } from './useDomainOverview'
+import { DomainRow, computeConflictKeys, rulesForContainer } from './hooks/useDomainOverview'
 
 interface Props {
   selectedIP: string
@@ -39,6 +41,7 @@ function groupKey(r: DomainRow): string {
   return `${r.kind}|${r.scope}|${r.containerID}`
 }
 
+/** 域名规则表：规则列表 + 新增/编辑/复制/删除（编辑走行内、新增走弹窗）。 */
 function VpcDomainTable({ selectedIP, rules: allRules, overview, onChanged }: Props) {
   const { t } = useTranslation()
   const rules = filterSelectableRules(allRules)

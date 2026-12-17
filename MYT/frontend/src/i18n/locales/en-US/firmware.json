@@ -1,0 +1,79 @@
+{
+  "page": {
+    "title": "Firmware Management",
+    "subtitle": "View and flash r1q device firmware (only enabled firmware is shown)"
+  },
+  "device": {
+    "title": "r1q Devices",
+    "empty": "No r1q devices",
+    "offline": "Offline",
+    "online": "Online",
+    "count": "{{count}} r1q device(s)",
+    "refresh": "Refresh devices"
+  },
+  "list": {
+    "title": "Flashable Firmware",
+    "loading": "Loading firmware list…",
+    "loadFailed": "Failed to load firmware list",
+    "empty": "No firmware matching generation {{gen}}",
+    "currentBadge": "Current",
+    "targetBadge": "Target",
+    "selectHint": "Click a firmware entry to select the version to flash",
+    "size": "{{size}}",
+    "buildAt": "Build time",
+    "changelog": "Changelog",
+    "noChangelog": "No changelog",
+    "download": "Download",
+    "downloadStarting": "Download started",
+    "cached": "Downloaded",
+    "redownload": "Re-download (overwrite local copy)",
+    "cancelDownload": "Cancel download",
+    "downloading": "Downloading…",
+    "downloadFailed": "Download failed",
+    "crossModeBadge": "Cross-mode",
+    "groupV2": "v2 Firmware",
+    "groupV3": "v3 Firmware",
+    "groupGeneric": "Generic Firmware"
+  },
+  "panel": {
+    "title": "Device Firmware",
+    "noDevice": "Select an r1q device first",
+    "currentVersion": "Current firmware",
+    "currentVersionLoading": "Querying…",
+    "currentVersionFailed": "Query failed: device may be offline",
+    "currentVersionUnknown": "Unknown (no version reported)",
+    "firmwareGen": "Generation",
+    "targetVersion": "Target firmware",
+    "flash": "Flash firmware",
+    "flashing": "Flashing…",
+    "flashNoFw": "Select a target firmware in the list first",
+    "flashNeedDownload": "Firmware not downloaded yet",
+    "noTarget": "No target firmware selected",
+    "noTargetHint": "Click a firmware entry in the list to select the version to flash",
+    "flashDone": "Flash completed: {{count}} device(s) ({{version}})",
+    "flashDoneNoVersion": "Flash completed: {{count}} device(s)",
+    "flashFailed": "Flash failed",
+    "flashFailedToast": "Flash failed on {{count}} device(s): {{reason}}",
+    "flashNoDevice": "Select online devices on the left first",
+    "flashQueued": "Flash task submitted ({{count}} device(s)); check progress in the task queue",
+    "flashCanceled": "Flashing canceled",
+    "flashDoneBadge": "Task completed"
+  },
+  "confirm": {
+    "title": "Flash Firmware",
+    "batchHeader": "Flash {{count}} device(s) to firmware {{version}} (target mode {{targetGen}})?",
+    "batchItem": "· {{device}} (current {{deviceGen}})",
+    "batchCrossItem": "· {{device}} (current {{deviceGen}} → target {{targetGen}}) [CROSS-MODE]",
+    "batchCrossWarning": "Devices marked [CROSS-MODE] will have ALL host data wiped (containers rebuilt for the new environment) and will be unavailable in the current mode afterward; switch the deployment mode and rescan. Make sure you have backed up!",
+    "batchFooter": "The flash task has been queued. Devices will be unavailable during flashing and will reboot automatically; do not power them off. Track progress in the task queue panel."
+  },
+  "stage": {
+    "queued": "Queued",
+    "verifyZip": "Verifying & extracting firmware",
+    "uploading": "Uploading firmware",
+    "submitting": "Submitting flash command",
+    "rebooting": "Device rebooting · waiting for mode confirmation",
+    "done": "Done",
+    "canceled": "Canceled"
+  }
+}

@@ -1,16 +1,18 @@
+// S5 代理弹窗（开/关合并入口）。
+
 import { useState, useRef, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { AndroidInfo } from '../../../../types/index'
-import { getErrorMessage } from '../../../../utils/error'
-import { showToast } from '../../../../components/Toast'
-import ConfirmDialog from '../../../../components/ConfirmDialog'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { useAndroidNotes } from '../../../../hooks/useNoteSync'
-import { getDeviceId } from '../../../../utils/deviceId'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import { cast } from '../../../../utils/cast'
-import Select from '../../../../components/Select'
+import { getErrorMessage } from '../../../../utils/ui/error'
+import { showToast } from '../../../../components/ui/Toast'
+import ConfirmDialog from '../../../../components/ui/ConfirmDialog'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { useAndroidNotes } from '../../../../hooks/device/useNoteSync'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { cast } from '../../../../utils/screencast/cast'
+import Select from '../../../../components/ui/Select'
 
 interface Props {
   android: AndroidInfo

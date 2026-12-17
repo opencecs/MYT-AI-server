@@ -1,8 +1,10 @@
+// 机型编辑弹窗（手动/AI 双模式）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as ModelApi from '../../api/phoneModelApi'
-import { useModalEnter } from '../../hooks/useModalAnimation'
-import { showToast } from '../../components/Toast'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
+import { showToast } from '../../components/ui/Toast'
 import { SIM_FIELDS, NET_FIELDS, KERNEL_FIELDS, DRM_FIELDS, GPU_FIELDS, SYSTEM_FIELDS, BUILD_FIELDS, PM_FIELDS, SIM_PRESET_FIELDS, LOCALE_FIELDS } from './modelFields'
 import { parseDeviceInfoFills } from './modelDeviceInfoFill'
 import { OverlayTab, DgConfigTab } from './EditSubTabs'
@@ -18,6 +20,7 @@ const ANDROID_VERSIONS = ['10', '11', '12', '13', '14', '15', '16']
 const inputCls = 'w-full text-xs px-2 py-1.5 border border-gray-200 rounded outline-none focus:border-blue-400 bg-white'
 const labelCls = 'text-[10px] text-gray-400 mb-0.5 block'
 
+/** 机型编辑弹窗：手动编辑/AI 编辑双模式（ZIP 结构，见 AGENTS.md 机型编辑器一节）。 */
 function ModelEditModal({ modelName, onClose, onDone }: Props) {
   const { t } = useTranslation()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -210,6 +213,7 @@ function ModelEditModal({ modelName, onClose, onDone }: Props) {
   )
 }
 
+/** 基础信息 Tab（名称/厂商/安卓版本等基本字段编辑）。 */
 function BasicTab({ model, setModel, brand, setBrand, manufacturer, setManufacturer, androidVersion, setAndroidVersion, securityPatch, setSecurityPatch, showBuildAdvanced, setShowBuildAdvanced, buildFields, setBuildFields }: {
   model: string; setModel: (v: string) => void; brand: string; setBrand: (v: string) => void
   manufacturer: string; setManufacturer: (v: string) => void; androidVersion: string; setAndroidVersion: (v: string) => void
@@ -255,6 +259,7 @@ function BasicTab({ model, setModel, brand, setBrand, manufacturer, setManufactu
   )
 }
 
+/** 屏幕参数 Tab（分辨率/DPI/刷新率编辑）。 */
 function ScreenTab({ width, setWidth, height, setHeight, dpi, setDpi, refreshRate, setRefreshRate }: {
   width: string; setWidth: (v: string) => void; height: string; setHeight: (v: string) => void
   dpi: string; setDpi: (v: string) => void; refreshRate: string; setRefreshRate: (v: string) => void
@@ -275,6 +280,7 @@ function ScreenTab({ width, setWidth, height, setHeight, dpi, setDpi, refreshRat
   )
 }
 
+/** 属性 Tab（机型扩展属性键值编辑）。 */
 function PropTab({ prop, setProp, supportedVersion, setSupportedVersion }: {
   prop: Record<string, string>; setProp: (v: Record<string, string>) => void
   supportedVersion: string; setSupportedVersion: (v: string) => void

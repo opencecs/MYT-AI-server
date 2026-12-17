@@ -8,27 +8,37 @@ import (
 	"unsafe"
 )
 
+// isBatchGridWindow 是否为主程序定尺寸窗口（传了 -winw）：单台统一 9:16 与批量网格
+// 均由主程序按 9:16 精确预计算尺寸，窗口外观整齐统一，跳过 fit 不改窗口宽窄。
+func (ui *WindowsUI) isBatchGridWindow() bool {
+	return *flagWinW > 0
+}
+
+// usesOneShotInitialFit 是否采用「首帧一次性 fit，此后用户自管尺寸」语义（tebox 专属）。
+func (ui *WindowsUI) usesOneShotInitialFit() bool {
+	if ui.app.WebURL != "" {
+		return false
+	}
+	return ui.app.CastMode == CastModeTebox
+}
+
 func (ui *WindowsUI) fitWindowToVideo() (bool, bool) {
 	debugLog(fmt.Sprintf("[fitWindow] called baseWinW=%d baseWinH=%d fullscreen=%v controlled=%v", ui.baseWinW, ui.baseWinH, ui.fullscreen, ui.app.Controlled))
 	if ui.fillScreen() {
 		return false, false
 	}
-	// 定尺寸投屏（主程序传 -winw/-winh）：窗口绝对尺寸由主程序 ComputeGridLayout 网格排版定夺。
-	// Controlled 批量投屏（含 NoSidebar）直接跳过 fit：排列已按视频比例(VideoAspect)算尺寸，
-	// fit 再改会与排版冲突（窗口比格子小→白边/变大变不回）。用户诉求：player 不该有
-	// 最大最小值与排版冲突。fit 只在单台（非 controlled，用户手动调）时用。
-	// 公网 WebURL 模式也跳过：视频在 WebView2 页面内 object-fit:contain 自适应去黑边。
-	// tebox 单台窗口：主程序不传 -winw，且持续 fit 会把用户拖出的窗口比例拽回源比例
-	//（「拖动弹回」）。改为一次性语义：初始 fit 尚未做过时放行（按流比例设定一次
-	// 初始窗口尺寸，消除默认窗口比例的黑边），fit 真正执行后置标记、此后恒跳过
-	//（用户自管尺寸，拖动不回弹）；画面适配由 letterbox 受限填满兜底（偏差 ≤10%
-	// 轻微拉伸填满、超出则居中黑边，任何窗口比例下渲染层都合理）。
-	if ui.app.CastMode == CastModeTebox {
-		if ui.teboxInitialFitDone {
-			return true, false
-		}
+	// 公网 WebURL 模式跳过：视频在 WebView2 页面内自适应。
+	if *flagWinW > 0 && ui.app.WebURL != "" {
+		return true, false
 	}
-	if *flagWinW > 0 && (ui.app.Controlled || !ui.app.NoSidebar || ui.app.WebURL != "") {
+	// 批量网格定尺寸窗口（传了具体 -winx 坐标）：窗口尺寸由主程序网格定夺，不 fit 破坏齐整。
+	if ui.isBatchGridWindow() && (ui.app.Controlled || !ui.app.NoSidebar) {
+		return true, false
+	}
+	// 单台窗口（tebox 或主程序单台 -winw 且居中）：首帧源尺寸就绪时仅执行一次 fit
+	// （若主程序已按真实流比例算好初始尺寸，下方 <2px 防抖直接短路零闪烁；
+	// 异形分辨率或缓存缺失时微调一次宽度消黑边），此后恒跳过避免拖动回弹。
+	if ui.usesOneShotInitialFit() && ui.initialFitDone {
 		return true, false
 	}
 	// 矩阵投屏时每个窗口也应各自 fit 到自己内容的比例（主程序只读比例定尺寸），
@@ -38,11 +48,9 @@ func (ui *WindowsUI) fitWindowToVideo() (bool, bool) {
 	if srcW <= 0 || srcH <= 0 {
 		return false, false
 	}
-	// 源尺寸有效、fit 确定执行：tebox 在此收口一次性语义（后续调用恒跳过）。
-	// 注意必须放在源校验之后：首帧消息先于 SetSourceSize 到达时 fit 会空跑，
-	// 此时不能置标记（否则初始 fit 永不执行）。
-	if ui.app.CastMode == CastModeTebox {
-		ui.teboxInitialFitDone = true
+	// 源尺寸有效、fit 确定执行：收口一次性语义（必须放在源校验之后，防首帧先于 SetSourceSize 到达时误置）。
+	if ui.usesOneShotInitialFit() {
+		ui.initialFitDone = true
 	}
 	ui.ensureFrameChrome()
 
@@ -61,7 +69,11 @@ func (ui *WindowsUI) fitWindowToVideo() (bool, bool) {
 	sdlH := clientH - ui.navBarHeight
 
 	effW, effH := srcW, srcH
-	if ui.app.Rotated.Load() {
+	rotPortrait := false
+	if sc := ui.activeScaler(); sc != nil {
+		rotPortrait = sc.IsRotPortrait()
+	}
+	if dispRotated(ui.app.Rotated.Load(), rotPortrait, srcW, srcH) {
 		effW, effH = srcH, srcW
 	}
 
@@ -91,23 +103,24 @@ func (ui *WindowsUI) fitWindowToVideo() (bool, bool) {
 		newClientH = newSdlH + ui.navBarHeight
 	}
 
-	// 上界 clamp 到工作区，避免撑出屏幕
+	// 上界等比内接到工作区，避免单边截断破坏视频比例出现黑边
 	if workW, workH, ok := ui.workArea(); ok {
-		maxClientW := workW - ui.frameChromeW
-		maxClientH := workH - ui.frameChromeH
-		if newClientW > maxClientW {
-			newClientW = maxClientW
-		}
-		if newClientH > maxClientH {
-			newClientH = maxClientH
-		}
+		maxSdlW := workW - ui.frameChromeW - sideW
+		maxSdlH := workH - ui.frameChromeH - ui.navBarHeight
+		fitW, fitH := clampVideoSizeKeepAspect(newClientW-sideW, newClientH-ui.navBarHeight, effW, effH, maxSdlW, maxSdlH)
+		newClientW = fitW + sideW
+		newClientH = fitH + ui.navBarHeight
 	}
 
-	// 回写基准尺寸（面板态折算），供 REBUILD / Rotate / MinMaxInfo 使用
+	// 回写基准尺寸（收起态完整客户区宽/高，含 sideCollapsedW），供 REBUILD / Rotate / MinMaxInfo 使用
 	if ui.panelExpanded {
-		ui.baseWinW = newClientW - (ui.sideExpandedW - ui.sideCollapsedW)
+		delta := ui.panelDelta
+		if delta <= 0 {
+			delta = ui.sideExpandedW - ui.sideCollapsedW
+		}
+		ui.baseWinW = newClientW - delta
 	} else {
-		ui.baseWinW = newClientW - sideW
+		ui.baseWinW = newClientW
 	}
 	ui.baseWinH = newClientH
 
@@ -126,8 +139,13 @@ func (ui *WindowsUI) fitWindowToVideo() (bool, bool) {
 		return true, false
 	}
 
+	// 居中单台窗口微调宽度时保持中心不动，避免视觉向左偏移
+	newLeft := rc.Left
+	if *flagWinX == winPosUnset {
+		newLeft = rc.Left + (oldW-frameW)/2
+	}
 	procSetWindowPos.Call(uintptr(ui.hParent), 0,
-		uintptr(rc.Left), uintptr(rc.Top), uintptr(frameW), uintptr(frameH), SWP_NOZORDER)
+		uintptr(newLeft), uintptr(rc.Top), uintptr(frameW), uintptr(frameH), SWP_NOZORDER)
 	return true, true
 }
 

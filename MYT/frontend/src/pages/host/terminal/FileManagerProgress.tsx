@@ -47,9 +47,10 @@ function buildDisplayTasks(tasks: TaskQueueItem[], deviceIP: string): DisplayTas
   return lastDone ? [...running, lastDone] : running
 }
 
+/** 文件传输进度条组件（列表行 + 总进度双层展示）。 */
 function FileManagerProgress({ deviceIP }: { deviceIP: string }) {
   const { t } = useTranslation()
-  const { tasks, removeTask } = useTaskQueue()
+  const { tasks, cancelTask, removeTask } = useTaskQueue()
   const [expanded, setExpanded] = useState(false)
 
   const displayTasks = useMemo(() => buildDisplayTasks(tasks, deviceIP), [tasks, deviceIP])
@@ -70,12 +71,28 @@ function FileManagerProgress({ deviceIP }: { deviceIP: string }) {
       {running.map(({ task, dir, dp }) => {
         const total = dp?.total ?? task.total
         const doneCount = (dp?.completed ?? task.completed) + (dp?.failed ?? task.failed)
-        const pct = total > 0 ? Math.round(doneCount / total * 100) : 0
+        // 主进度折算：纯计数基准在单文件任务恒 0%（0/1 项 0%——用户实测问题），
+        // 复用任务队列 blendedPct 口径（useTaskQueueEvents：已完成数 + 当前文件
+        // 事件进度折算 1/total），APK 安装阶段事件 progress 80→85→100 也随之推进。
+        const evPct = Math.min(100, Math.max(0, dp?.currentProgress ?? 0))
+        const pct = total > 0
+          ? Math.min(100, Math.round((doneCount + (doneCount < total ? evPct / 100 : 0)) / total * 100))
+          : 0
         return (
           <div key={task.id} className="flex items-center gap-3">
             {dir === 'up'
               ? <Upload className="size-3.5 shrink-0 text-indigo-500" />
               : <Download className="size-3.5 shrink-0 text-indigo-500" />}
+            {/* 取消按钮（进行中条目）：cancelTask 双通道——ac.abort() 停后续文件循环 +
+                CancelUpload(taskId) 断 Go 侧在途 HTTP；后端任务翻 canceled 终态后可移除 */}
+            <button
+              onClick={() => cancelTask(task.id)}
+              aria-label={t('host:terminal.fileManager.cancel')}
+              title={t('host:terminal.fileManager.cancel')}
+              className="shrink-0 size-5 flex items-center justify-center rounded text-gray-400 hover:text-rose-500 hover:bg-gray-100 transition-colors"
+            >
+              <X className="size-3.5" />
+            </button>
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-0.5">
                 <span className="shrink-0 text-gray-600">
@@ -90,6 +107,8 @@ function FileManagerProgress({ deviceIP }: { deviceIP: string }) {
               {dp?.currentFile && (
                 <div className="mt-0.5 flex items-center gap-2 min-w-0">
                   <span className="truncate text-gray-500" title={dp.currentFile}>{dp.currentFile}</span>
+                  {/* 安装阶段子步骤（后端 message → currentMessage）：「正在安装（大文件需要一些时间）」 */}
+                  {dp.currentMessage && <span className="shrink-0 text-gray-400">{dp.currentMessage}</span>}
                   {fmtSpeed(dp.speed) && <span className="shrink-0 text-gray-400 tabular-nums">{fmtSpeed(dp.speed)}</span>}
                   {dp.uploaded != null && dp.totalBytes != null && dp.totalBytes > 0 && (
                     <span className="shrink-0 text-gray-400 tabular-nums">
@@ -111,9 +130,11 @@ function FileManagerProgress({ deviceIP }: { deviceIP: string }) {
               {lastDone.dir === 'up'
                 ? <Upload className="size-3.5 shrink-0 text-gray-400" />
                 : <Download className="size-3.5 shrink-0 text-gray-400" />}
-              {lastDone.task.failed > 0
-                ? <span className="text-rose-600">{t('host:terminal.fileManager.doneWithFailures', { ok: lastDone.task.completed, fail: lastDone.task.failed })}</span>
-                : <span className="text-emerald-600">{t('host:terminal.fileManager.doneAllSuccess', { ok: lastDone.task.completed })}</span>}
+              {lastDone.task.status === 'canceled'
+                ? <span className="text-gray-500">{t('host:terminal.fileManager.canceled')}</span>
+                : lastDone.task.failed > 0
+                  ? <span className="text-rose-600">{t('host:terminal.fileManager.doneWithFailures', { ok: lastDone.task.completed, fail: lastDone.task.failed })}</span>
+                  : <span className="text-emerald-600">{t('host:terminal.fileManager.doneAllSuccess', { ok: lastDone.task.completed })}</span>}
               <span className="truncate text-gray-400" title={t('host:terminal.fileManager.viewInTaskQueue')}>
                 {t('host:terminal.fileManager.viewInTaskQueue')}
               </span>

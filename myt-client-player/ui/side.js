@@ -1,4 +1,4 @@
-var state={clarity:2,topmost:false,rotated:false,ctrlList:[],allCtrlList:[],deviceAddr:'',connState:'idle',controlled:false,primaryAddr:'',selfAddr:'',camSource:''};
+var state={clarity:2,topmost:false,rotated:false,ctrlList:[],allCtrlList:[],deviceAddr:'',connState:'idle',controlled:false,primaryAddr:'',selfAddr:'',camSource:'',sidePlatform:''};
 var expanded=false;
 var activeTab='clarity';
 var ipLocBusy=false;
@@ -138,12 +138,37 @@ document.addEventListener('click',function(e){
   if(e.target.id==='contact-btn')doAddContact();
   if(e.target.id==='cam-btn')doToggleCameraPush();
   if(e.target.id==='speaker-btn'){
+    // macOS 播放器音频走系统输出，无独立听筒静音能力（DarwinUI.SetSpeakerOff 为空桩）
+    if(state.sidePlatform==='darwin'){
+      var spStatus=$('#speaker-status');
+      if(spStatus){spStatus.textContent='听筒静音暂不支持 macOS';spStatus.className='status-msg err';}
+      return;
+    }
     var btn=$('#speaker-btn');
     var off=btn.classList.contains('speaker-on');
     send({cmd:'speaker_toggle',arg:off?'1':'0'});
   }
-  if(e.target.id==='upload-dropzone'||e.target.closest('#upload-dropzone'))
-    send({cmd:'upload_file',autogrant:uploadAutoGrant()}); // 走系统文件对话框（Go 直读文件，不经 base64，支持任意大小）
+  if(e.target.id==='upload-dropzone'||e.target.closest('#upload-dropzone')){
+    var td=uploadTargetDir();
+    if(td===null)return; // 校验失败：uploadTargetDir 已在状态区报错，不发消息
+    send({cmd:'upload_file',autogrant:uploadAutoGrant(),targetdir:td}); // 走系统文件对话框（Go 直读文件，不经 base64，支持任意大小）
+  }
+  if(e.target.id==='upload-dir-pick'){
+    var drop=$('#upload-dir-drop');
+    if(drop&&drop.classList.contains('open')){closeUploadDirDrop();}
+    else{openUploadDirDrop();}
+  }
+  var dOpt=e.target.closest('.dir-drop-opt');
+  if(dOpt){
+    // 点击目录项：回填输入框 + 刷新路径文案 + 持久化（upload_targetdir），关闭浮层
+    var dir=dOpt.getAttribute('data-dir');
+    var inp=$('#upload-dir');
+    if(inp&&dir){inp.value=dir;updateUploadDirHints();send({cmd:'upload_targetdir',arg:dir});}
+    closeUploadDirDrop();
+  }else if(!e.target.closest('#dir-select-wrap')){
+    // 点击浮层/按钮以外区域关闭（含 mousedown 在文档任意处）
+    closeUploadDirDrop();
+  }
 });
 document.addEventListener('keyup',function(e){
   if(e.target.id==='ip-input'&&e.key==='Enter')doSetIPLocation();

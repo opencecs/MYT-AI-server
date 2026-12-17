@@ -14,11 +14,12 @@ func (a *App) setConnState(state int, retry int) {
 	atomic.StoreInt32(&a.ConnState, int32(state))
 	atomic.StoreInt32(&a.ConnRetry, int32(retry))
 
+	text, _ := a.overlay.OnConnState(state, retry, a.overlayQuiet.Load())
 	if r := a.activeRenderer(); r != nil {
-		if state == ConnConnected {
+		if text == overlayWaitingFrameText {
 			r.SetOverlay("")
 		} else {
-			r.SetOverlay(connStateText(state, retry))
+			r.SetOverlay(text)
 		}
 	}
 
@@ -184,6 +185,31 @@ func (a *App) reconnectRTSP() {
 	case <-a.RTSP.WaitDone():
 	case <-time.After(2 * time.Second):
 	}
+
+	// 留出短退避窗口让采集端完成 TEARDOWN -> encoder_unregister_client -> StopCapture
+	// 将 venc_started 归零，避免新 SETUP 撞上 if(venc_started) return 0 导致新清晰度码率不生效。
+	select {
+	case <-time.After(220 * time.Millisecond):
+	case <-a.shutdownCh:
+		return
+	}
+
+	// 清空旧流残留音频缓冲，避免重连过渡吐出旧音频
+	if aud := a.Audio.Load(); aud != nil {
+		aud.Clear()
+	}
+
+	// 切清晰度复用解码器与 naluCh：先清旧流残留帧 + Flush 旧 DPB + 强制等新流 IDR，
+	// 彻底防止旧流尾巴与新流开头的 P 帧混入同一解码上下文引发瞬时花屏。
+	if cleared := drainAllNalu(a.naluCh); cleared > 0 {
+		logf("[clarity] drained %d stale frames before reconnect\n", cleared)
+	}
+	if dec := a.Decoder.Load(); dec != nil {
+		dec.Flush()
+	}
+	resetErrorFrameFilter()
+	a.resetRendererProbeWindow()
+	gateForceWaitIDR("clarity-switch")
 
 	// 关键：同步最新 playarg 到 RTSP 客户端（Connect 读 r.Playarg 注入 SETUP body，
 	// 只在 setupRTSPCallbacks 里同步过一次——漏了这步重连发的还是旧档位，

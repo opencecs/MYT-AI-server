@@ -6,10 +6,12 @@ import { SIM_FIELDS, NET_FIELDS, KERNEL_FIELDS, DRM_FIELDS, GPU_FIELDS, PM_FIELD
 type StringMap = Record<string, string>
 type Json = Record<string, unknown>
 
+/** 把未知输入收敛为普通对象（null/数组外类型回落空对象）。 */
 function asMap(v: unknown): Json | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null
 }
 
+/** 把未知输入收敛为字符串（null/undefined 回落空串）。 */
 function asStr(v: unknown): string {
   return typeof v === 'string' ? v : (v === null || v === undefined ? '' : String(v))
 }

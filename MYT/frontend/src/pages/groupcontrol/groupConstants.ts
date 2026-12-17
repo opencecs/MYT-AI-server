@@ -1,3 +1,5 @@
+
+// groupConstants（groupcontrol）：模块文件。
 import { AdbShortcut } from './groupTypes'
 
 /** ADB 快捷命令列表 */

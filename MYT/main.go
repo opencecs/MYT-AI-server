@@ -1,19 +1,27 @@
 package main
 
 import (
+	"github.com/moyunteng/myt/services/miscsvc"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/moyunteng/myt/internal/config"
+	"github.com/moyunteng/myt/internal/sdkapi"
 	"github.com/moyunteng/myt/internal/updater"
 	"github.com/moyunteng/myt/internal/util"
 )
 
 func main() {
+	// 软内存上限（512MiB）：避免截图/大批量操作高峰后 Go 堆内存长期不归还操作系统；
+	// 仅在未显式配置 GOMEMLIMIT 时启用，不阻碍极端峰值运行（Go 软上限不会触发人为 OOM）。
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(512 << 20)
+	}
 	// 禁止所有 HTTP 请求走系统代理（必须在任何 HTTP 请求之前执行）
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		t.Proxy = nil
@@ -33,8 +41,8 @@ func main() {
 	util.AttachConsole()
 
 	// --update 模式：提权更新进程，不启动 Wails
-	if isUpdateMode() {
-		zipPath, pid := parseUpdateFlags()
+	if miscsvc.IsUpdateMode() {
+		zipPath, pid := miscsvc.ParseUpdateFlags()
 		if zipPath != "" {
 			updater.RunUpdateMode(zipPath, pid)
 		}
@@ -53,10 +61,10 @@ func main() {
 	updater.CheckIncompleteUpdate()
 
 	// --restart-from-update 模式：清理上次更新遗留的 .old 文件
-	if isRestartFromUpdate() {
+	if miscsvc.IsRestartFromUpdate() {
 		go updater.CleanupOldFiles()
 		go updater.CleanupElevatedUpdate()
-		cleanInternalArgs()
+		miscsvc.CleanInternalArgs()
 	}
 
 	// 初始化配置
@@ -80,6 +88,16 @@ func main() {
 	}
 
 	initLogger(cm.LogsDir())
+	// 运行时日志级别按持久化配置初始化（设置页 LogLevel：error 静默 util.Debugf）
+	util.SetRuntimeLevel(cm.GetLogLevel())
+	// 初始化开机/重启刷新 Boot ID 的全局请求头注入开关
+	sdkapi.SetRefreshBootID(cm.GetRefreshBootID())
+
+	// 启动前检测 WebView2 Runtime：缺失或版本过旧（<111）时自动尝试本地离线安装，
+	// 未装且无本地离线包时弹原生提示并优雅退出，避免 Wails 窗口白屏或静默失败。
+	if !miscsvc.EnsureWebviewRuntime(rootDir) {
+		return
+	}
 
 	// 组装服务
 	r := setupServices(cm, rootDir, enableDebug)

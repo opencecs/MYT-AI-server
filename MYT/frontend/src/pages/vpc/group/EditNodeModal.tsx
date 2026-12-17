@@ -3,13 +3,14 @@ import { useTranslation } from 'react-i18next'
 import VpcModal from '../shared/VpcModal'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcNode, VpcProfile } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
+import { showToast } from '../../../components/ui/Toast'
 
 /** 编辑弹窗表单状态（全部为字符串，insecure 用下拉表达） */
 interface EditForm {
   remarks: string
   server: string
   serverPort: string
+  username: string
   password: string
   security: string
   network: string
@@ -24,6 +25,14 @@ interface EditForm {
   insecure: string // 'true' | 'false' | ''
 }
 
+const SECURITY_OPTIONS = ['tls', 'reality', 'none'] as const
+const NETWORK_OPTIONS = ['tcp', 'ws', 'grpc', 'xhttp', 'httpupgrade', 'h2', 'kcp', 'quic'] as const
+const TRIMMED_KEYS: ReadonlySet<keyof EditForm> = new Set(['remarks', 'server', 'serverPort'])
+const STRING_PROFILE_KEYS = [
+  'username', 'password', 'security', 'network', 'host', 'path',
+  'headerType', 'flow', 'method', 'sni', 'alpn', 'fingerprint',
+] as const
+
 /** 从节点现有 profile JSON 解析初始表单值 */
 function parseForm(node: VpcNode): EditForm {
   let p: Partial<VpcProfile> = {}
@@ -32,6 +41,7 @@ function parseForm(node: VpcNode): EditForm {
     remarks: node.remarks || '',
     server: p.server || '',
     serverPort: p.serverPort || '',
+    username: p.username || '',
     password: p.password || '',
     security: p.security || '',
     network: p.network || '',
@@ -47,24 +57,38 @@ function parseForm(node: VpcNode): EditForm {
   }
 }
 
-/** 表单 → profile（空值字段不下发，由设备端保留原值） */
-function toProfile(form: EditForm): VpcProfile {
+function normVal(form: EditForm, key: keyof EditForm): string {
+  return TRIMMED_KEYS.has(key) ? form[key].trim() : form[key]
+}
+
+/** 检测表单相对初始状态是否有任意字段修改 */
+function hasFormChanged(form: EditForm, initial: EditForm): boolean {
+  return (Object.keys(initial) as (keyof EditForm)[]).some(k => normVal(form, k) !== normVal(initial, k))
+}
+
+/** 表单 → profile（以原 profile 为底，仅覆写被修改的字段，完整保留 configType、Reality、WireGuard、Hysteria2、中转等全部字段） */
+function toProfile(form: EditForm, initial: EditForm, node: VpcNode): VpcProfile {
+  let raw: Partial<VpcProfile> = {}
+  try { raw = JSON.parse(node.profile) || {} } catch { /* 解析失败时按空对象处理 */ }
   const p: VpcProfile = {
+    ...raw,
     server: form.server.trim(),
     serverPort: form.serverPort.trim(),
   }
-  if (form.password) p.password = form.password
-  if (form.security) p.security = form.security
-  if (form.network) p.network = form.network
-  if (form.host) p.host = form.host
-  if (form.path) p.path = form.path
-  if (form.headerType) p.headerType = form.headerType
-  if (form.flow) p.flow = form.flow
-  if (form.method) p.method = form.method
-  if (form.sni) p.sni = form.sni
-  if (form.alpn) p.alpn = form.alpn
-  if (form.fingerprint) p.fingerprint = form.fingerprint
-  if (form.insecure) p.insecure = form.insecure === 'true'
+  const trimmedRemarks = form.remarks.trim()
+  if (trimmedRemarks !== initial.remarks.trim()) {
+    p.remarks = trimmedRemarks
+  }
+  for (const key of STRING_PROFILE_KEYS) {
+    if (form[key] !== initial[key]) {
+      p[key] = form[key]
+    }
+  }
+  if (form.insecure !== initial.insecure) {
+    if (form.insecure === 'true') p.insecure = true
+    else if (form.insecure === 'false') p.insecure = false
+    else delete p.insecure
+  }
   return p
 }
 
@@ -81,7 +105,8 @@ interface Props {
 /** 编辑 VPC 节点弹窗（PUT /mytVpc） */
 export default function EditNodeModal({ selectedIP, node, onClose, onRefresh }: Props) {
   const { t } = useTranslation()
-  const [form, setForm] = useState<EditForm>(() => parseForm(node))
+  const [initialForm] = useState<EditForm>(() => parseForm(node))
+  const [form, setForm] = useState<EditForm>(() => initialForm)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -96,15 +121,26 @@ export default function EditNodeModal({ selectedIP, node, onClose, onRefresh }: 
     if (!selectedIP) return
     if (!serverValid) { showToast(t('vpc:edit.serverRequired'), 'error'); return }
     if (!portValid) { showToast(t('vpc:edit.portInvalid'), 'error'); return }
+    // 未修改任何字段时免提交，直接关闭，不对已绑定云机造成任何干扰
+    if (!hasFormChanged(form, initialForm)) {
+      showToast(t('vpc:toast.updateSuccess'))
+      onClose()
+      return
+    }
     setSaving(true)
     try {
-      await VpcApi.UpdateVpcConfig(selectedIP, node.id, form.remarks.trim(), toProfile(form))
+      await VpcApi.UpdateVpcConfig(selectedIP, node.id, form.remarks.trim(), toProfile(form, initialForm, node))
       showToast(t('vpc:toast.updateSuccess'))
       onClose()
       onRefresh()
-    } catch { showToast(t('vpc:toast.updateFailed'), 'error') }
-    finally { setSaving(false) }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : ''
+      showToast(detail ? `${t('vpc:toast.updateFailed')}: ${detail}` : t('vpc:toast.updateFailed'), 'error')
+    } finally { setSaving(false) }
   }
+
+  const securityHasCustom = form.security !== '' && !(SECURITY_OPTIONS as readonly string[]).includes(form.security)
+  const networkHasCustom = form.network !== '' && !(NETWORK_OPTIONS as readonly string[]).includes(form.network)
 
   return (
     <VpcModal title={t('vpc:edit.title')} onClose={onClose}
@@ -130,26 +166,31 @@ export default function EditNodeModal({ selectedIP, node, onClose, onRefresh }: 
               <input value={form.serverPort} onChange={set('serverPort')} className={inputCls} />
             </div>
           </div>
-          <div>
-            <label className={labelCls}>{t('vpc:edit.password')}</label>
-            <input value={form.password} onChange={set('password')} className={inputCls} />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className={labelCls}>{t('vpc:edit.username')}</label>
+              <input value={form.username} onChange={set('username')} className={inputCls} />
+            </div>
+            <div>
+              <label className={labelCls}>{t('vpc:edit.password')}</label>
+              <input value={form.password} onChange={set('password')} className={inputCls} />
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className={labelCls}>{t('vpc:edit.security')}</label>
               <select value={form.security} onChange={set('security')} className={inputCls}>
                 <option value="">{t('vpc:edit.keepOriginal')}</option>
-                <option value="tls">tls</option>
-                <option value="none">none</option>
+                {SECURITY_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                {securityHasCustom && <option value={form.security}>{form.security}</option>}
               </select>
             </div>
             <div>
               <label className={labelCls}>{t('vpc:edit.network')}</label>
               <select value={form.network} onChange={set('network')} className={inputCls}>
                 <option value="">{t('vpc:edit.keepOriginal')}</option>
-                <option value="ws">ws</option>
-                <option value="tcp">tcp</option>
-                <option value="grpc">grpc</option>
+                {NETWORK_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                {networkHasCustom && <option value={form.network}>{form.network}</option>}
               </select>
             </div>
           </div>

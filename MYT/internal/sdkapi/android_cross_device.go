@@ -78,7 +78,7 @@ func CrossDeviceMove(ctx context.Context, srcClient, dstClient *Client, androidN
 		query.Set("indexNum", fmt.Sprintf("%d", targetSlot))
 	}
 
-	uploadURL := dstClient.buildURL("/android/import?" + query.Encode())
+	uploadURL := dstClient.buildURL(dstClient.pathFor("/android/import") + "?" + query.Encode())
 	uploadReq, err := http.NewRequestWithContext(ctx, "POST", uploadURL, dlResp.Body)
 	if err != nil {
 		return fmt.Errorf("创建上传请求失败: %w", err)
@@ -89,7 +89,7 @@ func CrossDeviceMove(ctx context.Context, srcClient, dstClient *Client, androidN
 	}
 	dstClient.setAuth(uploadReq)
 
-	ulClient := &http.Client{Timeout: 30 * time.Minute, Transport: DeviceTransport}
+	ulClient := &http.Client{Timeout: 30 * time.Minute, Transport: deviceRoundTripper}
 	uploadResp, err := ulClient.Do(uploadReq)
 	if err != nil {
 		return fmt.Errorf("上传到目标设备失败: %w", err)

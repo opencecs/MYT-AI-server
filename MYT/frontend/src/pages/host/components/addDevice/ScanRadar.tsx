@@ -1,3 +1,5 @@
+
+// ScanRadar（addDevice）：组件文件。
 /**
  * 扫描雷达可视化：三环 + 中心点 + conic 扫掠。
  * idle 时静默（灰）；scanning 时激活（描边变蓝 + 扫掠旋转），并为每台已发现设备
@@ -9,6 +11,7 @@ const BLIP_SPOTS: Array<[number, number]> = [
   [32, 22], [68, 34], [22, 58], [58, 68], [78, 18], [42, 40], [66, 76], [14, 36],
 ]
 
+/** 添加设备弹窗的扫描雷达动画（active 时旋转扫描线，blipCount 控制光点数）。 */
 export default function ScanRadar({ active, blipCount }: { active: boolean; blipCount: number }) {
   const blips = Math.max(0, Math.min(blipCount, BLIP_SPOTS.length))
   return (

@@ -27,8 +27,9 @@ import (
 // 线程安全：标记位全部 atomic；OnPacketsLost 回调在 gortsplib 读循环 goroutine
 // 触发，Poll/Guard/Release 在帧管线/看门狗 goroutine 触发。
 type frameGate struct {
-	mu           sync.Mutex // 保护 armed 看门狗定时器与 armedAt
+	mu           sync.Mutex // 保护 armed 看门狗定时器、timerGen 代际与 armedAt
 	armed        *time.Timer
+	timerGen     uint64
 	armedAt      time.Time
 	contaminated atomic.Bool // 参考链污染：P/B 帧不投递，等 IDR 重同步
 	firstIDRSeen atomic.Bool // 会话内是否已见过 IDR（首个 IDR 前不门控，不挡冷启动首帧）
@@ -36,16 +37,17 @@ type frameGate struct {
 	gateEnabled  atomic.Bool // 门控总开关（连接建立时开启，断连关闭）
 }
 
-// gateIDRTimeout 冻结等待 IDR 的最长时限。GOP 实测 4~11s（压测报告），取 8s
-// 居中偏紧：若 IDR 迟到则放行渲染恢复旧行为（花屏但不永久黑屏）。该阈值只管
-// 门控自身，与 stall 看门狗（15s，靠 lastFrame）独立，互不干扰。
-const gateIDRTimeout = 8 * time.Second
+// gateIDRTimeout 冻结等待 IDR 的最长时限。采集端 omx_sc 配置 i-frame-interval=10s，
+// 取 11s 覆盖完整 10s 自然 GOP（避免第 8~10s 先放行 2s 花屏帧再等到 IDR），
+// 同时避免永久黑屏。与 stall 看门狗（15s，靠 lastFrame）独立，互不干扰。
+const gateIDRTimeout = 11 * time.Second
 
 var gate frameGate
 
 // gateOn 开启门控（连接成功时调用）。每个新会话参考链从 IDR 起步，清历史状态。
 func gateOn() {
 	gate.mu.Lock()
+	gate.timerGen++
 	if gate.armed != nil {
 		gate.armed.Stop()
 		gate.armed = nil
@@ -60,6 +62,7 @@ func gateOn() {
 // gateOff 关闭门控（断连时调用）：停看门狗、复位全部标志。
 func gateOff() {
 	gate.mu.Lock()
+	gate.timerGen++
 	if gate.armed != nil {
 		gate.armed.Stop()
 		gate.armed = nil
@@ -70,17 +73,57 @@ func gateOff() {
 	gate.gateEnabled.Store(false)
 }
 
-// gateOnPacketsLost gortsplib 丢包回调：丢失 RTP 包说明参考链可能已断裂（丢的
-// 可能只是当前帧的后续分片，也可能是 P 帧参考数据——事后无法区分），统一置
-// 污染标志并冻结。lost 为本次丢失的包数。
+// gateOnPacketsLost 视频轨 RTP 序号缺口回调：丢失视频 RTP 包说明参考链可能已断裂
+// （丢的可能是当前帧后续分片，也可能是 P 帧参考数据），统一置污染标志并冻结等 IDR。
 func gateOnPacketsLost(lost uint64) {
-	gateMarkContaminated("rtp-lost", int(lost))
+	if lost == 0 {
+		return
+	}
+	videoStats.RtpVideoLost.Add(int64(lost))
+	gateMarkContaminated("rtp-video-lost", int(lost))
 }
 
-// gateOnDecodeError RTP 解码错误计数（rtsp_setup.go 的 rtpDec.Decode 静默 return
-// 路径）：分片重组失败同样意味着参考链数据缺口，与丢包等价处理。
+// gateOnDecodeError 视频 RTP 解码错误计数（rtsp_setup.go 的 rtpDec.Decode 错误路径）：
+// 分片重组失败同样意味着参考链数据缺口，与丢包等价处理。
 func gateOnDecodeError() {
+	videoStats.RtpDecodeErr.Add(1)
 	gateMarkContaminated("rtp-decode-error", 1)
+}
+
+// gateOnNaluDrop 解码队列满丢弃 P/B 帧后触发参考链污染门控：
+// H.264 P 帧链式参考，丢掉任意 P 帧后继续送入后续 P 帧必出花屏，应冻结至下一个 IDR。
+func gateOnNaluDrop() {
+	gateMarkContaminated("nalu-drop", 1)
+}
+
+// gateForceWaitIDR 切流/重连专用（清晰度切换、tebox 内部重连）：
+// 强制进入污染等待态，拦截新流首个 IDR 前可能混入的孤立 P/B 帧；
+// 新流首帧即为 IDR 时会在 gateOnIDR 立即放行，零额外延迟。
+func gateForceWaitIDR(reason string) {
+	gate.gateEnabled.Store(true)
+	gate.firstIDRSeen.Store(true)
+	gate.droppedCount.Store(0)
+	if gate.contaminated.CompareAndSwap(false, true) {
+		videoStats.GateFreezes.Add(1)
+		logf("[gate] %s，等待新流 IDR 重同步\n", reason)
+	}
+	gate.mu.Lock()
+	gate.armLocked()
+	gate.mu.Unlock()
+}
+
+// armLocked 在持 gate.mu 时武装/续期看门狗：递增 timerGen 代际，确保已过期触发的旧回调
+// 不会误解除新一轮冻结。
+func (g *frameGate) armLocked() {
+	if g.armed != nil {
+		g.armed.Stop()
+	}
+	g.timerGen++
+	gen := g.timerGen
+	g.armedAt = time.Now()
+	g.armed = time.AfterFunc(gateIDRTimeout, func() {
+		gateGuardTick(gen)
+	})
 }
 
 // gateMarkContaminated 置污染标志并武装 IDR 看门狗。已处于污染态时不重复打日志
@@ -95,32 +138,32 @@ func gateMarkContaminated(reason string, lost int) {
 		return
 	}
 	if gate.contaminated.CompareAndSwap(false, true) {
+		videoStats.GateFreezes.Add(1)
 		logf("[gate] 参考链污染（%s 丢 %d 包），冻结渲染等 IDR 重同步\n", reason, lost)
 	}
 	gate.mu.Lock()
-	if gate.armed != nil {
-		gate.armed.Reset(gateIDRTimeout)
-	} else {
-		gate.armed = time.AfterFunc(gateIDRTimeout, gateGuardTick)
-		gate.armedAt = time.Now()
-	}
+	gate.armLocked()
 	gate.mu.Unlock()
 }
 
 // gateGuardTick 门控看门狗：冻结超过 gateIDRTimeout 仍无 IDR（IDR 迟到或设备
 // 端长 GOP），放行渲染恢复「有帧即渲染」的旧行为——最坏退化为旧行为（花屏），
 // 不永久黑屏。阈值刻意不踩 stall 体系的 5s 心跳周期（见 onStallTick 注释）。
-func gateGuardTick() {
+func gateGuardTick(gen uint64) {
 	gate.mu.Lock()
+	if gate.timerGen != gen {
+		gate.mu.Unlock()
+		return
+	}
 	gate.armed = nil
 	started := gate.armedAt
+	wasContaminated := gate.contaminated.Swap(false)
 	gate.mu.Unlock()
-	if !gate.contaminated.Load() {
+	if !wasContaminated {
 		return
 	}
 	logf("[gate] 冻结 %.1fs 仍无 IDR，放行渲染（回退旧行为，等下个 IDR）\n",
 		time.Since(started).Seconds())
-	gate.contaminated.Store(false)
 }
 
 // gatePoll 帧投递前查询：返回 true 表示该帧应当被门控拦截（不投递渲染）。
@@ -139,6 +182,7 @@ func gateOnIDR() bool {
 	wasContaminated := gate.contaminated.Swap(false)
 	if wasContaminated {
 		gate.mu.Lock()
+		gate.timerGen++
 		if gate.armed != nil {
 			gate.armed.Stop()
 			gate.armed = nil

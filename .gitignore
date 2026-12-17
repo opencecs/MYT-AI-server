@@ -4,9 +4,35 @@ bin/
 *.app
 *.syso
 
-# camdemo 是 go:embed 源，必须入库（例外于 bin/ 和 *.exe）
-!camdemo/
-!camdemo/**/
+# 编译中间产物与临时文件（不影响 camdemo 的 embed 白名单：仅 exe/dll/h 等）
+*.o
+*.obj
+*.pdb
+*.exp
+*.lib
+*.tmp
+*.bak
+*.orig
+*.pyc
+__pycache__/
+
+# camerapush/camdemo 是 go:embed 源，必须入库（例外于 bin/ 和 *.exe）
+# 逐段 unignore：父目录被忽略时，先恢复目录本身，子项才能生效
+MYT/services/camerapush/camdemo/*
+!MYT/services/camerapush/camdemo/ffmpeg_minimal/
+!MYT/services/camerapush/camdemo/windows_pusher/
+MYT/services/camerapush/camdemo/ffmpeg_minimal/*
+!MYT/services/camerapush/camdemo/ffmpeg_minimal/bin/
+!MYT/services/camerapush/camdemo/ffmpeg_minimal/include/
+!MYT/services/camerapush/camdemo/ffmpeg_minimal/share/
+MYT/services/camerapush/camdemo/windows_pusher/*
+!MYT/services/camerapush/camdemo/windows_pusher/Release_native/
+# ffmpeg_minimal/lib 静态库内嵌编译机绝对路径（含本机用户名），永不入库
+MYT/services/camerapush/camdemo/ffmpeg_minimal/lib/
+# player 侧 Windows COFF 静态库内嵌编译机路径（含本机用户名），同上次合并不入库
+myt-client-player/ffdecode/third_party/ffmpeg-8.1/lib/
+!MYT/services/camerapush/camdemo/ffmpeg_minimal/bin/ffmpeg.exe
+!MYT/services/camerapush/camdemo/windows_pusher/Release_native/WindowsPusher.exe
 
 # 依赖
 node_modules/
@@ -14,20 +40,27 @@ frontend/dist/
 frontend/bindings/
 MYT/frontend/dist/
 MYT/frontend/bindings/
+MYT/frontend/vite.config.ts.timestamp-*.mjs
 .venv/
 
-# 构建缓存
+# 构建缓存与分发产物
 MYT/.task/checksum/
+MYT/dist/
+MYT/build/windows/nsis/runtime/
 
-# 运行时数据（仅匹配MYT根目录下的运行时目录）
+# 运行时数据（仅匹配 MYT 根目录下的运行时目录）
 MYT/config/
 MYT/data/
 MYT/cache/
 MYT/logs/
+MYT/firmware/
 
 # 系统文件
 .DS_Store
 .thumbs.db
+
+# macOS 签名证书（绝不入库）
+*.p12
 
 # IDE
 .idea/
@@ -35,8 +68,17 @@ MYT/logs/
 *.swp
 *.swo
 
-# Claude
+# Claude / 工具会话目录
 .claude/
+.codex/
+.codegraph/
+.omo/
+.pi-subagents/
+.playwright-mcp/
+.dev/
+.lxcode/
+.zcode/
+.verify-tmp/
 FFmpeg-n8.1/
 FFmpeg-n8.1.tar.gz
 discuss/
@@ -54,8 +96,12 @@ hermes/release-alpine/bundle/myt-agent-*.tar.gz
 hermes/release-alpine/custom-wheels/
 
 # 本地运行产物与工具配置（不入库）
-.zcode/
 logs/
+logs_stress/
+tmp-diag/
+# 仅根目录的 MSVC 中间产物；不加 / 锚定会误伤 myt-client-player/d3d11render.dll（go:embed）与 ffdecode 源码
+/d3d11render.*
+/d3d11render_wgc.obj
 MYT/embedded/
 MYT/d3d11render.dll
 MYT/go_legacy_ffdecode.dll
@@ -72,47 +118,30 @@ MYT/go.sum.bak
 # 分发包产物（不进 git）
 go_legacy_release*.zip
 
-# 工具/会话临时目录
-.omo/
-.pi-subagents/
-.playwright-mcp/
-
-# 调试临时脚本
-.dev/
-
-# LxCode session data
-.lxcode/
-
-# FFmpeg ������������Դ��+������������ҿ�����������ֻ���� ffmpeg_minimal/bin/ffmpeg.exe��
-MYT/camdemo/ffmpeg_build/
+# FFmpeg 构建工作区（源码+编译产物，体积大且可再生）
+MYT/services/camerapush/camdemo/ffmpeg_build/
+# 旧 camdemo 路径（已迁 MYT/services/camerapush/camdemo）：scripts/build_ffmpeg.sh 仍写此处，留规则防残留再入
+/MYT/camdemo/
+/camdemo/
 
 # tebox 本地构建测试产物
 build-tebox-test/
 
+# 固件数据（不入库）
+/firmware/
+
 # 敏感调试产物与内部文档（防再犯）
-.codex/
-hermes/
 MYT/docs/
 *.pcap
 *.env
 
-# 根 camdemo/ 是开发调试残留目录，一律忽略；仅保留 embed 源目录
-# （逐段 unignore：父目录被忽略时，先恢复目录本身，子项才能生效）
-camdemo/*
-!camdemo/ffmpeg_minimal
-!camdemo/windows_pusher
-camdemo/ffmpeg_minimal/*
-!camdemo/ffmpeg_minimal/bin/
-camdemo/windows_pusher/*
-!camdemo/windows_pusher/Release_native/
-MYT/camdemo/*
-!MYT/camdemo/ffmpeg_minimal/
-!MYT/camdemo/windows_pusher/
-MYT/camdemo/ffmpeg_minimal/*
-!MYT/camdemo/ffmpeg_minimal/bin/
-MYT/camdemo/windows_pusher/*
-!MYT/camdemo/windows_pusher/Release_native/
-# ffmpeg_minimal/lib/ 静态库内嵌编译机路径，永不入库
-MYT/camdemo/ffmpeg_minimal/lib/
-!MYT/camdemo/ffmpeg_minimal/bin/ffmpeg.exe
-!MYT/camdemo/windows_pusher/Release_native/WindowsPusher.exe
+# 合并/脱敏等一次性临时脚本
+desens_*.py
+
+# 临时调试产物
+/_tmp_check/
+/_tmp_tut/
+/.cdp-test/
+/MYT/scripts/out/
+/containers.json
+/mirror_v2.json

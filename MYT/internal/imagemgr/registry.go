@@ -83,7 +83,9 @@ func fetchHash(tag *ImageTag) error {
 	req.Header.Add("Accept", "application/vnd.docker.distribution.manifest.v2+json")
 	req.Header.Add("Accept", "application/vnd.docker.distribution.manifest.list.v2+json")
 	req.Header.Add("Accept", "application/vnd.docker.distribution.manifest.v1+json")
-	resp, err := http.DefaultClient.Do(req)
+	// 专用 client（ResponseHeaderTimeout 30s）：消灭下载前在 HEAD 上的无限挂起。
+	// fetchHash 失败可忽略（调用方已有兜底），但不能让整个下载卡死在这
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -190,7 +192,7 @@ func doAuth(ctx context.Context, tag *ImageTag, info string) (*Manifest, error) 
 	return fetchManifest(ctx, tag)
 }
 
-func downloadAndAddToTar(ctx context.Context, tw *cancelableTarWriter, imageTag *ImageTag, descriptor Descriptor, tarName string, progressCallback func(float64)) error {
+func downloadAndAddToTar(ctx context.Context, tw *cancelableTarWriter, imageTag *ImageTag, descriptor Descriptor, tarName string, progressCallback func(float64), lastActive *int64, totalBytes *int64) error {
 	url := fmt.Sprintf("%s://%s/v2/%s/blobs/%s", getProtocol(imageTag), imageTag.Host, imageTag.Name, descriptor.Digest)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -199,7 +201,9 @@ func downloadAndAddToTar(ctx context.Context, tw *cancelableTarWriter, imageTag 
 	if imageTag.AuthInfo.Token != "" {
 		req.Header.Add("Authorization", "Bearer "+imageTag.AuthInfo.Token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// 专用下载 client（ResponseHeaderTimeout 30s）：接读看门狗兜底连接停滞，
+	// 与 HTTP 直链路同口径；http.DefaultClient 无任何超时，会造成下载前永久挂起
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -211,8 +215,10 @@ func downloadAndAddToTar(ctx context.Context, tw *cancelableTarWriter, imageTag 
 		return err
 	}
 	pr := &ProgressReader{
-		Reader: resp.Body,
-		Size:   descriptor.Size,
+		Reader:     resp.Body,
+		Size:       descriptor.Size,
+		lastActive: lastActive,
+		totalBytes: totalBytes,
 		Callback: func(progress float64) {
 			if progressCallback != nil {
 				progressCallback(progress)

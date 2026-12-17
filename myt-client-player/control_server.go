@@ -18,6 +18,9 @@ import (
 	"sync"
 )
 
+// blowMu 吹一吹会话串行化：点击密集时避免上一会话收尾中起新会话被幂等短路。
+var blowMu sync.Mutex
+
 // startControlServer 启动本地控制 HTTP server（-control-port > 0 时调用）。
 func startControlServer(app *App, port int) {
 	if port <= 0 {
@@ -53,6 +56,14 @@ func startControlServer(app *App, port int) {
 			_, _ = w.Write(pngBytes)
 		})
 
+		mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+			writeControlJSON(w, http.StatusOK, map[string]any{
+				"connected": app.Connected.Load(),
+				"video":     videoStats.Snapshot(),
+				"push":      pushStats.Snapshot(),
+			})
+		})
+
 		mux.HandleFunc("POST /close", func(w http.ResponseWriter, r *http.Request) {
 			if app.RequestClose == nil {
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{
@@ -61,6 +72,27 @@ func startControlServer(app *App, port int) {
 				return
 			}
 			app.RequestClose()
+			writeControlJSON(w, http.StatusOK, map[string]any{"ok": true})
+		})
+
+		mux.HandleFunc("POST /mic_blow", func(w http.ResponseWriter, r *http.Request) {
+			if app.CamPusher == nil || !app.CamPusher.BlowAvailable() {
+				writeControlJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error": "camera push unavailable (tcp port missing)",
+				})
+				return
+			}
+			// 串行化：上一口吹气会话收尾中再次点击会被 apply 幂等吞掉
+			blowMu.Lock()
+			defer blowMu.Unlock()
+			// 吹一吹 = 纯音频短会话：Start("", __blow__, "") 起 audio-only 路，
+			// 0.9s 样本发完即自动收尾（audioOnlyLoop 收尾清期望态）
+			if err := app.CamPusher.Start("", blowMicSentinel, ""); err != nil {
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{
+					"error": fmt.Sprintf("blow start failed: %v", err),
+				})
+				return
+			}
 			writeControlJSON(w, http.StatusOK, map[string]any{"ok": true})
 		})
 

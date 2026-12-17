@@ -52,7 +52,7 @@ func (ui *SimpleUI) UploadFileBase64(string, string)     {}
 func (ui *SimpleUI) BroadcastPrimary(string)             {}
 func (ui *SimpleUI) ListCameras() []string               { return nil }
 func (ui *SimpleUI) ListMics() []string                  { return nil }
-func (ui *SimpleUI) StartCameraPush(string, string, string) bool { return false }
+func (ui *SimpleUI) StartCameraPush(string, string, string, string) bool { return false }
 func (ui *SimpleUI) StopCameraPush()                     {}
 func (ui *SimpleUI) SetSpeakerOff(bool)                  {}
 func (ui *SimpleUI) IsSpeakerOff() bool                  { return false }

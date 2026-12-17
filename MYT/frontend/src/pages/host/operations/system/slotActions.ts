@@ -1,10 +1,11 @@
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as ScreenshotService from '../../../../../bindings/github.com/moyunteng/myt/services/devicesvc/screenshotservicewrapper'
+import * as ScreencastService from '../../../../../bindings/github.com/moyunteng/myt/services/screencastsvc/screencastservicewrapper'
 import { AndroidInfo } from '../../../../types/index'
-import { getDeviceId } from '../../../../utils/deviceId'
-import { emitSlotStatus } from '../../../../utils/wailsEvent'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
-import { useTaskQueue, waitForTaskEnd } from '../../../../hooks/taskQueue/useTaskQueue'
+import { getDeviceId } from '../../../../utils/device/deviceId'
+import { emitSlotStatus } from '../../../../utils/net/wailsEvent'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
+import { useTaskQueue, waitForTaskEnd, registerTaskAbort, unregisterTaskAbort } from '../../../../hooks/taskQueue/useTaskQueue'
 
 /** 开机/切换云机走任务队列。
  *  - 仅开机（type='start'）：有后端 handler，由后端 executor 执行，前端只提交并等待结果
@@ -68,25 +69,72 @@ export async function runSwitchOrStartTask(
 
   // start 有后端 handler（后端 executor 执行）；switchAndroid 无 handler（前端编排执行）
   if (type === 'switchAndroid') {
+    const ac = new AbortController()
+    registerTaskAbort(taskId, ac)
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     let completed = 0, failed = 0
-    for (const s of steps) {
-      try {
-        await s.fn()
-        completed++
-      } catch {
-        failed++
+    const failedTargets: Array<{ deviceIp: string; machineName: string; error: string }> = []
+    const targetProgress: Record<string, { status: 'pending' | 'running' | 'done' | 'failed'; progress: number; stage?: string; error?: string }> = {}
+    try {
+      for (const [idx, s] of steps.entries()) {
+        if (ac.signal.aborted) break
+        targetProgress[String(idx)] = { status: 'running', progress: 20, stage: s.label }
+        updateTask(taskId, { targetProgress: { ...targetProgress } })
+        try {
+          await s.fn()
+          completed++
+          targetProgress[String(idx)] = { status: 'done', progress: 100, stage: 'done' }
+        } catch (err) {
+          if (ac.signal.aborted) break
+          failed++
+          const msg = err instanceof Error ? err.message : String(err)
+          failedTargets.push({ deviceIp: s.deviceIp, machineName: s.name, error: msg })
+          targetProgress[String(idx)] = { status: 'failed', progress: 0, stage: 'failed', error: msg }
+        }
+        if (failed > 0 || ac.signal.aborted) break
+        if (idx + 1 < steps.length) {
+          const progress = Math.min(99, Math.round((completed + failed) / steps.length * 100))
+          updateTask(taskId, { progress, completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, status: 'running' })
+        }
       }
-      const progress = Math.round((completed + failed) / steps.length * 100)
-      updateTask(taskId, { progress, completed, failed, status: 'running' })
-      if (failed > 0) break
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, endTime: Date.now() })
+        return false
+      }
+      const ok = failed === 0
+      updateTask(taskId, {
+        status: ok ? 'completed' : 'failed',
+        progress: 100,
+        completed,
+        failed,
+        failedTargets: [...failedTargets],
+        targetProgress: { ...targetProgress },
+        ...(ok ? {} : { error: failedTargets[0]?.error || '' }),
+        endTime: Date.now(),
+      })
+      if (ok) refreshProjectionTitle(targetIP, target)
+      return ok
+    } catch (err) {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', completed, failed, failedTargets: [...failedTargets], targetProgress: { ...targetProgress }, endTime: Date.now() })
+      } else {
+        updateTask(taskId, { status: 'failed', error: err instanceof Error ? err.message : String(err), endTime: Date.now() })
+      }
+      return false
+    } finally {
+      unregisterTaskAbort(taskId)
     }
-    const ok = failed === 0
-    updateTask(taskId, { status: ok ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now() })
-    return ok
   }
 
   // 后端执行：等待终态
   const task = await waitForTaskEnd(taskId)
-  return !!task && task.status === 'completed'
+  const ok = !!task && task.status === 'completed'
+  if (ok) refreshProjectionTitle(targetIP, target)
+  return ok
+}
+
+/** 切换/开机成功后刷新投屏窗口标题：窗口按「设备_坑位」复用（不重建），
+ *  标题只在启动时算一次，不刷新会停留在旧实例的名称/备注。 */
+function refreshProjectionTitle(deviceIP: string, target: AndroidInfo) {
+  ScreencastService.UpdateProjectionTitleByInstanceID(deviceIP, target.indexNum, target.id).catch(() => {})
 }

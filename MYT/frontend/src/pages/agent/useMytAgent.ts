@@ -1,12 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as MytAgentService from '../../../bindings/github.com/moyunteng/myt/mytagentservice'
+import * as MytAgentService from '../../../bindings/github.com/moyunteng/myt/services/mytagent/mytagentservice'
 import { isLoginRequiredError, useAuth } from '../../hooks/useAuth'
-import type { AgentConnInfo, ChatMessage, ToolCall, ConnState, HistoryRecord, ContextInfo, ScreenCastItemData } from './agentTypes'
-import { AgentWsClient } from './agentWs'
-import { genId, recordToMessage } from './useMytAgentHelpers'
-import { useHandleScreencast, useSyncScreencastSessions } from './useScreencastSessions'
-import { useAgentEvents } from './useAgentEvents'
+import type { AgentConnInfo, ChatMessage, ToolCall, ConnState, ContextInfo, ScreenCastItemData } from './agentTypes'
+import { AgentWsClient } from './chat/agentWs'
+import { genId } from './useMytAgentHelpers'
+import { useHandleScreencast, useSyncScreencastSessions } from './screencast/useScreencastSessions'
+import { useAgentEvents } from './chat/useAgentEvents'
+import { useAgentHistory } from './history/useAgentHistory'
 
 /** MYT Agent 对话主 hook */
 export function useMytAgent() {
@@ -15,16 +16,15 @@ export function useMytAgent() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [connState, setConnState] = useState<ConnState>('idle')
   const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
+  useEffect(() => { sendingRef.current = sending }, [sending])
   const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null)
-  const [hasMoreHistory, setHasMoreHistory] = useState(false)
   const [screencastItems, setScreencastItems] = useState<ScreenCastItemData[]>([])
   const [connInfo, setConnInfo] = useState<AgentConnInfo | null>(null)
   const clientRef = useRef<AgentWsClient | null>(null)
   const connInfoRef = useRef<AgentConnInfo | null>(null)
   const assistantMsgRef = useRef<ChatMessage | null>(null)
   const messagesRef = useRef<ChatMessage[]>([])
-  const oldestIdRef = useRef<number>(0)
-  const loadingMoreRef = useRef(false)
 
   // 保持 messagesRef 同步
   useEffect(() => { messagesRef.current = messages }, [messages])
@@ -186,49 +186,6 @@ export function useMytAgent() {
     updateAssistant({ status: 'done' })
   }, [updateAssistant])
 
-  // 加载历史（首次连接后）
-  const loadHistory = useCallback(async () => {
-    if (!clientRef.current) return
-    try {
-      const res = await clientRef.current.send('session.history', { limit: 15 }) as { messages?: HistoryRecord[]; has_more?: boolean } | null
-      const records = res?.messages || []
-      setHasMoreHistory(res?.has_more ?? records.length >= 15)
-      if (records.length > 0) {
-        const firstId = parseInt(records[0].id, 10)
-        if (!isNaN(firstId)) oldestIdRef.current = firstId
-        const msgs: ChatMessage[] = []
-        for (const rec of records) {
-          const m = recordToMessage(rec)
-          if (m) msgs.push(m)
-        }
-        setMessages(msgs)
-      }
-    } catch (e) { console.error('[loadHistory] failed:', e) }
-  }, [])
-
-  // 加载更多历史（向上翻页）
-  const loadMoreHistory = useCallback(async () => {
-    if (loadingMoreRef.current || !hasMoreHistory || !clientRef.current) return
-    loadingMoreRef.current = true
-    try {
-      const beforeId = oldestIdRef.current
-      if (!beforeId) return
-      const res = await clientRef.current.send('session.history', { limit: 15, before_id: beforeId }) as { messages?: HistoryRecord[]; has_more?: boolean } | null
-      const records = res?.messages || []
-      setHasMoreHistory(res?.has_more ?? records.length >= 15)
-      if (records.length === 0) return
-      const firstId = parseInt(records[0].id, 10)
-      if (!isNaN(firstId)) oldestIdRef.current = firstId
-      const newMsgs: ChatMessage[] = []
-      for (const rec of records) {
-        const m = recordToMessage(rec)
-        if (m) newMsgs.push(m)
-      }
-      setMessages((prev) => [...newMsgs, ...prev])
-    } catch (e) { console.error('[loadMoreHistory] failed:', e) }
-    finally { loadingMoreRef.current = false }
-  }, [hasMoreHistory])
-
   // 刷新上下文信息
   const refreshContext = useCallback(async () => {
     if (!clientRef.current) return
@@ -238,85 +195,15 @@ export function useMytAgent() {
     } catch { /* ignore */ }
   }, [])
 
-  // 重置会话上下文（保留聊天记录）
-  const resetSession = useCallback(() => {
-    clientRef.current?.sendNoWait('session.reset')
-    refreshContext()
-  }, [refreshContext])
-
-  // 撤回指定用户消息及其后的所有消息（默认撤回最后一条用户消息）
-  const recall = useCallback(async (msgId?: string) => {
-    if (sending) return  // 生成中不能撤回
-    const prev = messagesRef.current
-    let targetIdx = -1
-    if (msgId) {
-      for (let i = 0; i < prev.length; i++) {
-        if (prev[i].id === msgId && prev[i].role === 'user') { targetIdx = i; break }
-      }
-    } else {
-      for (let i = prev.length - 1; i >= 0; i--) {
-        if (prev[i].role === 'user') { targetIdx = i; break }
-      }
-    }
-    if (targetIdx < 0) return
-
-    // 统计从 targetIdx 到末尾的用户消息数（chat.recall 一次只撤一条）
-    let recallCount = 0
-    for (let i = targetIdx; i < prev.length; i++) {
-      if (prev[i].role === 'user') recallCount++
-    }
-
-    // 先发 RPC，成功后再更新 UI
-    try {
-      for (let i = 0; i < recallCount; i++) {
-        await clientRef.current?.send('chat.recall')
-      }
-    } catch (e) {
-      console.warn('[recall] failed:', e)
-      return
-    }
-
-    // 删除 DB 历史记录（chat_messages 表），否则网页端仍能看到
-    const recalled = prev[targetIdx]
-    if (recalled.dbId) {
-      try { await clientRef.current?.send('chat.deleteHistory', { from_id: recalled.dbId }) }
-      catch (e) { console.warn('[recall] delete DB record failed:', e) }
-    }
-
-    setMessages(prev.slice(0, targetIdx))
-    // 通知输入框退回撤回的文本
-    window.dispatchEvent(new CustomEvent('message-recalled', { detail: prev[targetIdx]?.text || '' }))
-    refreshContext()
-  }, [sending, refreshContext])
-
-  // 清空聊天记录（本地 + 后端）
-  const clearHistory = useCallback(async () => {
-    setMessages([])
-    setHasMoreHistory(false)
-    oldestIdRef.current = 0
-    const info = connInfoRef.current
-    if (info) {
-      try { await MytAgentService.HttpProxy('DELETE', '/api/chat/history', '') } catch { /* ignore */ }
-    }
-    refreshContext()
-  }, [refreshContext])
-
-  // 搜索聊天记录（REST GET /api/chat/history）
-  const searchHistory = useCallback(async (query: string, page: number, dateFrom?: string, dateTo?: string) => {
-    const info = connInfoRef.current
-    if (!info) return { messages: [] as HistoryRecord[], total: 0 }
-    const params = new URLSearchParams()
-    if (query) params.set('q', query)
-    params.set('page', String(page))
-    params.set('limit', '20')
-    if (dateFrom) params.set('from', dateFrom)
-    if (dateTo) params.set('to', dateTo)
-    try {
-      const res = await MytAgentService.HttpProxy('GET', `/api/chat/history?${params}`, '')
-      const data = JSON.parse(res)
-      return { messages: (data.messages || data.list || []) as HistoryRecord[], total: data.total || 0 }
-    } catch { return { messages: [], total: 0 } }
-  }, [])
+  // 历史操作（loadHistory/loadMoreHistory/recall/clearHistory/searchHistory）
+  // 抽至 history/useAgentHistory.ts；refs 由本 hook 持有传入（单一事实源）
+  const history = useAgentHistory({
+    clientRef, connInfoRef, messagesRef,
+    isSending: () => sendingRef.current,
+    refreshContext,
+    setMessages,
+  })
+  const { hasMoreHistory, loadHistory, loadMoreHistory, recall, clearHistory, searchHistory } = history
 
   // 处理投屏事件（已拆分到 useScreencastSessions.ts）
   const handleScreencast = useHandleScreencast(setScreencastItems, connInfoRef)
@@ -325,10 +212,16 @@ export function useMytAgent() {
   // 新事件处理（审批、表单、子Agent、通知等）
   const clearMessagesLocal = useCallback(() => {
     setMessages([])
-    setHasMoreHistory(false)
-    oldestIdRef.current = 0
+    history.setHasMoreHistory(false)
+    history.oldestIdRef.current = 0
   }, [])
   const agentEvents = useAgentEvents(setMessages, setSending, clearMessagesLocal, loadHistory)
+
+  // 重置会话上下文（保留聊天记录）
+  const resetSession = useCallback(() => {
+    clientRef.current?.sendNoWait('session.reset')
+    refreshContext()
+  }, [refreshContext])
 
   // 手动重连：客户端重连前会自己取新 token（修复拿 URL 里过期 JWT 无限重连的问题）
   // 重连成功后处理（历史/上下文/投屏同步）由 onStatus 回调统一负责

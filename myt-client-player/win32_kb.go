@@ -131,7 +131,7 @@ func (ui *WindowsUI) sendWheelGesture(wheelX, wheelY int32, dir int32, count int
 
 func (ui *WindowsUI) handleWin32Keyboard(msg uint32, wParam, lParam uintptr) {
 	vk := int(wParam & 0xFFFF)
-	pressed := msg == WM_KEYDOWN
+	pressed := msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN
 
 	sym := vkToSDLSymWin(vk)
 	scancode := uint16(vkToSDLScancodeWin(vk))
@@ -188,6 +188,7 @@ func (ui *WindowsUI) handleWin32Keyboard(msg uint32, wParam, lParam uintptr) {
 					ui.kmCaptureID = ""
 					ui.kmCaptureSlot = -1
 					ui.mu.Unlock()
+					ui.repaintKeymapOverlay()
 				} else {
 					ui.KeymapBindCode(code, capSlot)
 					ui.repaintKeymapOverlay()

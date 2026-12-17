@@ -1,3 +1,5 @@
+
+// agentTheme（agent）：模块文件。
 /** MYT Agent 对话页主题配色（冷调浅色，与 myt-agent webui 对齐） */
 export const agentC = {
   bg: '#F4F7FB',

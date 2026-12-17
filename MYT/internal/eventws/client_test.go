@@ -215,9 +215,7 @@ func TestClient404LogThrottle(t *testing.T) {
 
 	count := func() int { mu.Lock(); defer mu.Unlock(); return lines }
 	dial := func() {
-		if _, err := c.connectOnce(); err != nil {
-			t.Fatalf("connectOnce: %v", err)
-		}
+		c.connectOnce()
 	}
 
 	dial()

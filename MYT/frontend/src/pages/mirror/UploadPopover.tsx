@@ -1,3 +1,5 @@
+// 镜像上传气泡。
+
 import { useTranslation } from 'react-i18next'
 
 interface UploadState {
@@ -13,6 +15,7 @@ interface Props {
   cancelAll: (mirrorId: string) => void
 }
 
+/** 镜像上传气泡：选择本机镜像文件并开始上传（进度走 useImageProgress）。 */
 export function UploadPopover({ mirrorId, uploads, cancelDevice, cancelAll }: Props) {
   const { t } = useTranslation()
   const devices = uploads[mirrorId]

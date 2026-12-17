@@ -1,3 +1,5 @@
+
+// TaskQueueGlyphs（任务队列组件）：组件文件。
 /** 任务队列通用线框图标（面板头部/空态与入口按钮共用，stroke 跟随 currentColor） */
 export function ClockGlyph({ size = 12 }: { size?: number }) {
   return (

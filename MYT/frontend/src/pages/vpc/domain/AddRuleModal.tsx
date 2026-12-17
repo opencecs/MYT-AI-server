@@ -1,14 +1,16 @@
+// 新增域名规则弹窗。
+
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Globe } from 'lucide-react'
 import * as VpcApi from '../../../api/vpcApi'
 import { VpcNodeRule } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
+import { showToast } from '../../../components/ui/Toast'
 import VpcModal from '../shared/VpcModal'
 import TargetPickerList from '../shared/TargetPickerList'
 import DomainRuleEditor from '../shared/DomainRuleEditor'
 import { DomainRule, buildDomains, parseDomainRule, filterSelectableRules } from '../shared/VpcDomainShared'
-import { DomainRow, RuleKind, rulesForContainer } from './useDomainOverview'
+import { DomainRow, RuleKind, rulesForContainer } from './hooks/useDomainOverview'
 
 export type AddRuleMode = 'filter' | 'direct' | 'global'
 

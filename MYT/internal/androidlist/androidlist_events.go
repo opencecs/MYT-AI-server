@@ -4,7 +4,10 @@
 // 与 REST 刷新（选择/手动）共用 MergeAndroidList 与 onUpdated 通知链，前端零改动。
 //
 // 通知节流：一次开机序列连发 4-6 帧（create/stop/die/start + boot×4），逐帧 emit 会打前端——
-// notifySoon 用 100ms 合并窗口，窗口内多帧只 emit 一次。
+// notifySoon 用 1s 合并窗口，窗口内多帧只 emit 一次。事件携带全量列表（前端按引用
+// 稳定合并，未变化条目不重渲染），300 台规模下 100ms 窗口实测仍可达 10 条/s
+// （stats 20s 周期错峰 + lifecycle 事件），1s 窗口把它压到 1-2 条/s；
+// 前端状态秒级收敛（容器状态本身秒级变化，感知无差异）。
 package androidlist
 
 import (
@@ -14,17 +17,18 @@ import (
 
 	"github.com/moyunteng/myt/internal/config"
 	"github.com/moyunteng/myt/internal/eventws"
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // notifyDebounce 事件通知合并窗口
-const notifyDebounce = 100 * time.Millisecond
+const notifyDebounce = time.Second
 
 // OnHello hello 帧：记录设备 SDK 版本（身份字段现阶段只记日志，二期 devicedetail 接入）。
 func (s *Service) OnHello(deviceID, host string, h *eventws.HelloFrame) {
 	if h == nil || h.SDKVersion == "" {
 		return
 	}
-	log.Printf("[androidlist] 设备 %s WS 建连：sdkVersion=%s proto=%d", deviceID, h.SDKVersion, h.Proto)
+	util.Debugf("[androidlist] 设备 %s WS 建连：sdkVersion=%s proto=%d", deviceID, h.SDKVersion, h.Proto)
 }
 
 // OnSnapshot snapshot 帧：整体覆盖该设备的容器列表（与 REST 查询同构转换）。
@@ -38,18 +42,25 @@ func (s *Service) OnSnapshot(deviceID, host string, snap *eventws.SnapshotFrame)
 	if snap == nil {
 		return
 	}
+	mode := s.configManager.GetDeployMode()
+	ip := hostWithoutPort(host)
+	// 模式与通道形态双重守卫：local↔public 同一设备 deviceID 相同，
+	// public 连接的 host == deviceID，local 连接的 host 为局域网 IP:8000；不匹配即跨模式残余帧。
+	if (mode == "public" && ip != deviceID) || (mode == "local" && ip == deviceID) || (mode != "local" && mode != "public") {
+		log.Printf("[androidlist] 设备 %s snapshot 通道(%s)与当前模式(%s)不匹配，丢弃残余帧", deviceID, ip, mode)
+		return
+	}
 	if s.configManager.GetDevice(deviceID) == nil {
 		log.Printf("[androidlist] 设备 %s 不在当前模式设备列表，丢弃 snapshot 帧（模式切换残余）", deviceID)
 		return
 	}
-	ip := hostWithoutPort(host)
 	list := make([]config.AndroidInfo, 0, len(snap.Data.List))
 	for _, item := range snap.Data.List {
 		list = append(list, snapshotItemToCache(item, deviceID, ip))
 	}
 	s.configManager.MergeAndroidList([]config.DeviceAndroidResult{
 		{DeviceID: deviceID, Androids: list},
-	}, time.Time{}, nil) // WS snapshot：设备端权威数据，无条件覆盖（无「REST 旧快照回退」问题）
+	}, time.Time{}) // WS snapshot：设备端权威数据，无条件覆盖（无「REST 旧快照回退」问题）
 	s.recordSuccess(deviceID)
 	log.Printf("[androidlist] 设备 %s snapshot：seq=%d count=%d", deviceID, snap.Seq, len(list))
 	s.notifySoon()
@@ -61,26 +72,24 @@ func (s *Service) OnContainerEvent(deviceID, host string, ev *eventws.EventFrame
 	if ev == nil || data.ContainerID == "" {
 		return
 	}
+	mode := s.configManager.GetDeployMode()
+	ip := hostWithoutPort(host)
+	if (mode == "public" && ip != deviceID) || (mode == "local" && ip == deviceID) || (mode != "local" && mode != "public") {
+		return
+	}
 
 	// 截图联动前置：先查容器的 IP/坑位号（destroy 会删缓存条目，必须先查）。
-	// 仅状态转换事件联动（start/stop/die/destroy）——boot 过程容器 running，
-	// 截图 1s 轮询在自然抓画面，无需逐事件触发。
 	var shotIP string
 	var shotIdx int
 	var shotFound bool
 	switch ev.Action {
 	case "start", "stop", "die", "destroy":
-		for _, a := range s.configManager.GetAndroidsByDevice(deviceID) {
-			if a.ID == data.ContainerID {
-				shotIP, shotIdx, shotFound = a.IP, a.IndexNum, true
-				break
-			}
-		}
+		shotIP, shotIdx, shotFound = s.findContainerSlot(deviceID, data.ContainerID)
 	}
-	// 状态转换后的截图处理（invalidate 清旧图 + 下一轮重抓；立即触发由 fireScreenshotEvent 做）
+	// 状态转换后的截图处理：stop/die/destroy 仅清旧图不立即重抓；start 清旧图并触发单槽位抓图。
 	fire := func() {
 		if shotFound {
-			s.fireScreenshotEvent(shotIP, shotIdx)
+			s.fireScreenshotEvent(shotIP, shotIdx, true, ev.Action == "start")
 		}
 	}
 
@@ -92,9 +101,19 @@ func (s *Service) OnContainerEvent(deviceID, host string, ev *eventws.EventFrame
 			fire()
 		}
 		return
+	case "rename":
+		if data.Name != "" && s.configManager.PatchAndroidName(deviceID, data.ContainerID, data.Name) {
+			log.Printf("[androidlist] 设备 %s 容器改名：%s → %s", deviceID, data.ContainerID, data.Name)
+			s.notifySoon()
+		}
+		return
 	case "oom":
 		// 状态不变（running），告警标记——本期记日志
 		log.Printf("[androidlist] ⚠ 设备 %s 容器 OOM：%s(%s)", deviceID, data.Name, data.ContainerID)
+		return
+	case "crashloop":
+		// 单机 system_server 持续崩溃被 SDK 降权隔离告警
+		log.Printf("[androidlist] ⚠ 设备 %s 容器崩溃死循环已被 SDK 临时降权：%s(%s)", deviceID, data.Name, data.ContainerID)
 		return
 	}
 
@@ -105,9 +124,16 @@ func (s *Service) OnContainerEvent(deviceID, host string, ev *eventws.EventFrame
 	if data.Status != "" {
 		status = data.Status // 事件 data 自带状态优先（服务端权威）
 	}
-	if s.configManager.PatchAndroidStatus(deviceID, data.ContainerID, status) {
+	if hit, missingAddr := s.configManager.PatchAndroidStatus(deviceID, data.ContainerID, status); hit {
 		log.Printf("[androidlist] 设备 %s 容器状态 %s→%s：%s", deviceID, ev.Action, status, data.Name)
 		s.notifySoon()
+		// 条目缺可达地址（新建容器入缓存时 ContainerIP/PortBindings 尚未回填）：
+		// 触发一次全量补拉回填地址，否则截图目标集永远选不中该容器（一直加载中）。
+		// 补拉后地址已有，后续事件不再缺地址，不循环。host 是 ip:port，须去端口。
+		if missingAddr {
+			util.Debugf("[androidlist] 设备 %s 容器 %s 条目缺地址，补拉全量回填", deviceID, data.ContainerID)
+			s.queryDeviceAsyncNoBackoff(deviceID, host)
+		}
 		fire()
 		return
 	}
@@ -115,49 +141,87 @@ func (s *Service) OnContainerEvent(deviceID, host string, ev *eventws.EventFrame
 	// 新容器事件比离线探测更重要：这次补拉失败不能计入离线退避——设备只是
 	// 暂时超时，退避 30s 会让「新建容器」的后续事件全部无查询兜底（老 SDK
 	// 无 WS 快照、WS 断开期间，新容器在手动刷新前一直不出现在列表）。
-	log.Printf("[androidlist] 设备 %s 收到未知容器事件（%s %s），拉全量补齐", deviceID, ev.Action, data.ContainerID)
+	if s.configManager.GetDevice(deviceID) == nil {
+		return
+	}
+	util.Debugf("[androidlist] 设备 %s 收到未知容器事件（%s %s），拉全量补齐", deviceID, ev.Action, data.ContainerID)
 	s.queryDeviceAsyncNoBackoff(deviceID, host)
 }
 
-// fireScreenshotEvent 触发截图联动：清该坑位缓存（避免显示过期画面）+ 立即重抓一轮。
-func (s *Service) fireScreenshotEvent(deviceIP string, indexNum int) {
+// findContainerSlot 按容器 ID（兼容容器名）查找其设备 IP 与坑位号。
+func (s *Service) findContainerSlot(deviceID, containerID string) (ip string, indexNum int, found bool) {
+	for _, a := range s.configManager.GetAndroidsByDevice(deviceID) {
+		if a.ID == containerID || (a.Name != "" && a.Name == containerID) {
+			return a.IP, a.IndexNum, true
+		}
+	}
+	return "", 0, false
+}
+
+// fireScreenshotEvent 触发截图联动：invalidate=true 清坑位缓存；triggerFetch=true 立即单槽位抓图。
+func (s *Service) fireScreenshotEvent(deviceIP string, indexNum int, invalidate bool, triggerFetch bool) {
 	s.mu.Lock()
 	fn := s.onScreenshotEvent
 	s.mu.Unlock()
 	if fn != nil {
-		fn(deviceIP, indexNum)
+		fn(deviceIP, indexNum, invalidate, triggerFetch)
 	}
 }
 
-// OnBootEvent boot 事件：开机过程状态映射（queued/booting→starting 等）。
-// 状态权威原则：container 事件是最终真相，boot 只是过程展示——
-// boot 映射的目标状态若与 container 已确立的状态冲突，以先到者为准（seq 顺序保证不乱序）。
+// OnBootEvent boot 事件：开机过程状态映射（queued/booting→starting，completed/ready/timeout→running 等）。
+// 开机就绪（completed/ready/timeout）时主动触发单槽位抓图（不清旧图，绕过定时轮询开关），
+// 解决关闭定时截图或开机期 9082 连败后停在旧画面/加载中需手动刷新的问题。
 func (s *Service) OnBootEvent(deviceID string, ev *eventws.EventFrame, data eventws.BootEventData, uiStatus string) {
 	if data.ContainerID == "" {
 		return
 	}
-	if s.configManager.PatchAndroidStatus(deviceID, data.ContainerID, uiStatus) {
+	// boot 是 lifecycle 事件之后的过程补丁（地址缺失补拉由 lifecycle 路径负责），这里只打状态
+	if hit, _ := s.configManager.PatchAndroidStatus(deviceID, data.ContainerID, uiStatus); hit {
 		log.Printf("[androidlist] 设备 %s 开机进度 %s→%s", deviceID, ev.Action, uiStatus)
 		s.notifySoon()
+		if ev != nil && (ev.Action == "completed" || ev.Action == "ready" || ev.Action == "timeout") {
+			if ip, idx, ok := s.findContainerSlot(deviceID, data.ContainerID); ok {
+				s.fireScreenshotEvent(ip, idx, false, true)
+			}
+		}
 	}
 }
 
-// OnStatsEvent container/stats 事件：批量补丁容器数值 + 标签（幂等周期数据）。
-// tags 兜底由设备端保证（nil→[]），客户端侧保留 nil 语义：老设备帧无 tags 字段
-// → 不覆盖缓存（避免把已有标签抹掉）；非 nil（含空数组）→ 权威覆盖。
+// OnStatsEvent container/stats 事件：批量补丁容器数值 + 标签 + 兜底权威状态/名称。
+// 5s 周期自带一次状态纠偏：若某容器因漏掉 boot/lifecycle 事件卡在 starting/stopped，
+// 收到权威 status=running 后自动翻回 running 并触发单槽位抓图。
 func (s *Service) OnStatsEvent(deviceID string, ev *eventws.EventFrame, stats []eventws.ContainerStatsItem) {
+	if len(stats) == 0 {
+		return
+	}
+	// 记录补丁前处于非 running 态的容器，用于检测 stats 兜底翻为 running 时补抓桌面图
+	prevNonRunning := make(map[string]config.AndroidInfo)
+	for _, a := range s.configManager.GetAndroidsByDevice(deviceID) {
+		if a.Status != "running" {
+			prevNonRunning[a.ID] = a
+		}
+	}
 	patches := make([]config.AndroidStatsPatch, 0, len(stats))
 	for _, st := range stats {
 		patches = append(patches, config.AndroidStatsPatch{
 			ContainerID: st.ContainerID,
+			Name:        st.Name,
+			Status:      st.Status,
 			CPUUsage:    st.CPUUsage,
 			MemUsage:    st.MemUsage,
 			DiskUsage:   st.DiskUsage,
 			Tags:        st.Tags,
 		})
 	}
-	if s.configManager.PatchAndroidStats(deviceID, patches) > 0 {
+	if hit, changed := s.configManager.PatchAndroidStats(deviceID, patches); hit > 0 && changed {
 		s.notifySoon()
+		if len(prevNonRunning) > 0 {
+			for _, a := range s.configManager.GetAndroidsByDevice(deviceID) {
+				if _, wasNotRunning := prevNonRunning[a.ID]; wasNotRunning && a.Status == "running" {
+					s.fireScreenshotEvent(a.IP, a.IndexNum, false, true)
+				}
+			}
+		}
 	}
 }
 
@@ -165,7 +229,7 @@ func (s *Service) OnStatsEvent(deviceID string, ev *eventws.EventFrame, stats []
 func (s *Service) OnSystemStats(deviceID string, ev *eventws.EventFrame, raw json.RawMessage) {}
 
 // OnTagsChangedEvent system/tagsChanged 事件：设备端标签写操作成功后的秒级推送
-//（data=变更后的本机标签名扁平全集，跨容器去重、不含容器归属）。
+// （data=变更后的本机标签名扁平全集，跨容器去重、不含容器归属）。
 //
 // 落库策略（结构核实结论，设备端 wsevents.HelloIdentity.Tags / tagsChanged 载荷均为
 // DistinctTagNames 扁平字典）：扁平全集无法按容器覆盖缓存 Tags（会破坏容器归属），
@@ -182,15 +246,18 @@ func (s *Service) OnTagsChangedEvent(deviceID string, ev *eventws.EventFrame, ta
 	s.queryDeviceAsync(deviceID, s.deviceQueryHost(deviceID))
 }
 
-// deviceQueryHost 标签字典变化触发的全量刷新用的设备地址：local 取缓存条目 IP；
-// public 设备（IP 为空）传 deviceID——QueryDevice 对空 ip 走网关透传补拉路径。
+// deviceQueryHost 标签字典变化触发的全量刷新用的设备地址：优先查设备表取真实 IP
+// （local 即使 0 容器也能取到真实 IP；public 设备 IP 恒为空串，QueryDevice 走网关透传）。
 func (s *Service) deviceQueryHost(deviceID string) string {
+	if dev := s.configManager.GetDevice(deviceID); dev != nil {
+		return dev.IP
+	}
 	for _, a := range s.configManager.GetAndroidsByDevice(deviceID) {
 		if a.IP != "" {
 			return a.IP
 		}
 	}
-	return deviceID
+	return ""
 }
 
 // snapshotItemToCache eventws.SnapshotItem → config.AndroidInfo
@@ -214,7 +281,7 @@ func snapshotItemToCache(item eventws.SnapshotItem, deviceID, ip string) config.
 		NetworkName: item.NetworkName, PortBindings: portBindings,
 		ContainerIP: item.IPAddress, ModelPath: item.ModelPath,
 		CPUUsage: item.CPUUsage, MemUsage: item.MemUsage, MemLimit: item.MemLimit, DiskUsage: item.DiskUsage,
-		Tags: item.Tags,
+		Tags: item.Tags, AndroidType: item.AndroidType,
 	}
 }
 
@@ -263,7 +330,7 @@ func (s *Service) queryDeviceAsyncNoBackoff(deviceID, host string) {
 	}()
 }
 
-// notifySoon 事件通知节流：100ms 合并窗口内多次调用只触发一次 onUpdated。
+// notifySoon 事件通知节流：1s 合并窗口内多次调用只触发一次 onUpdated（见 notifyDebounce）。
 func (s *Service) notifySoon() {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()

@@ -1,11 +1,13 @@
+// VPC 网卡面板。
+
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Plus, Pencil, Trash2, HardDrive } from 'lucide-react'
 import * as VpcApi from '../../../api/vpcApi'
 import { PrivateNic, PublicNicData } from '../../../types/index'
-import { showToast } from '../../../components/Toast'
-import { useConfirm } from '../../../hooks/useConfirm'
-import ConfirmDialog from '../../../components/ConfirmDialog'
+import { showToast } from '../../../components/ui/Toast'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
 import SectionCard from '../shared/SectionCard'
 import EmptyState from '../shared/EmptyState'
 import VpcModal from '../shared/VpcModal'
@@ -21,6 +23,15 @@ const inputCls = 'w-full text-xs px-2 py-1.5 border border-gray-200 rounded-lg o
 const iconBtn = 'p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-md transition-colors cursor-pointer'
 const iconBtnDanger = 'p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors cursor-pointer'
 
+// 从网卡信息里取 gw/subnet：优先 IPAM.Config，其次扁平字段
+function parseNic(raw: Record<string, unknown> | null | undefined): { gw: string; subnet: string } {
+  if (!raw || typeof raw !== 'object') return { gw: '', subnet: '' }
+  const config = (raw.IPAM as Record<string, unknown>)?.Config as Record<string, string>[] | undefined
+  if (config?.[0]) return { gw: config[0].Gateway || '', subnet: config[0].Subnet || '' }
+  return { gw: (raw.gw || raw.gateway) as string || '', subnet: raw.subnet as string || '' }
+}
+
+/** VPC 网卡面板：设备网卡列表与桥接配置。 */
 function VpcNicSection({ selectedIP }: Props) {
   const { t } = useTranslation()
   const [tab, setTab] = useState<NicTab>('private')
@@ -65,15 +76,6 @@ function VpcNicSection({ selectedIP }: Props) {
       ])
       const list: PublicNicData[] = []
       if (nicInfo) {
-        const parseNic = (raw: Record<string, unknown>) => {
-          let gw = '', subnet = ''
-          if (typeof raw === 'object' && raw !== null) {
-            const config = (raw.IPAM as Record<string, unknown>)?.Config as Record<string, string>[] | undefined
-            if (config?.[0]) { gw = config[0].Gateway || ''; subnet = config[0].Subnet || '' }
-            else { gw = (raw.gw || raw.gateway) as string || ''; subnet = raw.subnet as string || '' }
-          }
-          return { gw, subnet }
-        }
         if (nicInfo.netWork_eth0) {
           const p = parseNic(nicInfo.netWork_eth0)
           list.push({ gw: p.gw, subnet: p.subnet, type: 'physical', isNew: false })
@@ -127,12 +129,22 @@ function VpcNicSection({ selectedIP }: Props) {
     } catch { showToast(t('vpc:toast.deleteFailed'), 'error') }
   }
 
+  // 提交前实时拉取设备当下网卡信息再写入——页面加载时的快照可能已过期
+  // （如换网线后网段变化），CreateMacVlan 用旧快照会建出错网段的 MacVlan
   const handleUpdateMacVlan = async (nic: PublicNicData) => {
     if (!selectedIP) return
     setPubSubmitting(true)
     try {
-      if (nic.isNew) await VpcApi.CreateMacVlan(selectedIP, nic.gw, nic.subnet)
-      else await VpcApi.UpdateMacVlan(selectedIP, nic.gw, nic.subnet)
+      if (nic.isNew) {
+        const netInfo = await VpcApi.GetNetworkInfo(selectedIP)
+        if (!netInfo?.gateway || !netInfo?.networkCIDR) throw new Error('no network info')
+        await VpcApi.CreateMacVlan(selectedIP, netInfo.gateway, netInfo.networkCIDR)
+      } else {
+        const nicInfo = await VpcApi.GetPublicNicInfo(selectedIP)
+        const current = parseNic(nicInfo?.macVlan)
+        if (!current.gw || !current.subnet) throw new Error('no macvlan info')
+        await VpcApi.UpdateMacVlan(selectedIP, current.gw, current.subnet)
+      }
       showToast(t('vpc:toast.updateSuccess'))
       loadPublicNics()
     } catch { showToast(t('vpc:toast.updateFailed'), 'error') }

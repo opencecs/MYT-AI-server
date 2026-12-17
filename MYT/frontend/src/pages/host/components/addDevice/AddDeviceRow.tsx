@@ -1,3 +1,5 @@
+// 待添加设备行（发现结果列表行）。
+
 import { memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { DeviceState } from '../../../../types/index'

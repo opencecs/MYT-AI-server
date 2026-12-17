@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Events } from '@wailsio/runtime'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as V2Service from '../../../../bindings/github.com/moyunteng/myt/v2servicewrapper'
-import * as V4Service from '../../../../bindings/github.com/moyunteng/myt/v4servicewrapper'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as V2Service from '../../../../bindings/github.com/moyunteng/myt/services/v2hostsvc/v2servicewrapper'
+import * as V4Service from '../../../../bindings/github.com/moyunteng/myt/services/v4hostsvc/v4servicewrapper'
 
 // 终端传输层：同一套终端 UI（TerminalModal）下的两种数据源。
 //   - local / public：设备 SDK 的 WebSocket exec 网关 ws://{ip}:8000/link/exec
@@ -29,6 +29,8 @@ interface Options {
   containerName: string
   /** 取当前终端尺寸（WS 登录后首次同步 / v2 会话建立后首次同步用） */
   getSize: () => { cols: number; rows: number } | null
+  /** 门控：xterm/fitAddon 就绪前不建连（否则 OPEN 帧只能带 80x24 兑底尺寸） */
+  enabled?: boolean
   onOutput: (data: Uint8Array) => void
   /** 连接断开/出错后由本 hook 延迟回调，宿主据此关闭弹窗 */
   onClosed: () => void
@@ -53,8 +55,9 @@ function base64ToBytes(b64: string): Uint8Array {
   return out
 }
 
+/** 终端会话 hook：建立 WS shell 连接 + xterm 输入输出桥接 + 会话清理。 */
 export function useTerminalSession(opts: Options): TerminalSession {
-  const { isV2, isV4, deviceID, containerName } = opts
+  const { isV2, isV4, deviceID, containerName, enabled = true } = opts
   const isAdb = isV2 || !!isV4
   const [status, setStatus] = useState<TerminalStatus>('connecting')
   const [error, setError] = useState('')
@@ -71,6 +74,10 @@ export function useTerminalSession(opts: Options): TerminalSession {
   const resizeRef = useRef<((cols: number, rows: number) => void) | null>(null)
 
   useEffect(() => {
+    // xterm 未就绪不建连：建连时读不到 fitAddon 真实尺寸（80x24 兑底），
+    // mksh 启动后 readline 按旧宽度重绘且不响应 SIGWINCH → 回显错位
+    if (!enabled) return
+
     let disposed = false
     const closeLater = () => {
       setTimeout(() => { if (!disposed) closedRef.current() }, 3000)
@@ -86,8 +93,18 @@ export function useTerminalSession(opts: Options): TerminalSession {
       }
       const sendResize = () => {
         const dims = sizeRef.current()
-        if (dims) sendJson({ type: 'resize', cols: dims.cols, rows: dims.rows })
+        // 0 值帧会把设备端 PTY 砸成 0×0（实测），非零才外发
+        if (dims && dims.cols > 0 && dims.rows > 0) sendJson({ type: 'resize', cols: dims.cols, rows: dims.rows })
       }
+
+      // v244 固件竞态缓解（link/exec 链路）：login 后 ~300ms 内到达的 resize 帧
+      // 会把 PTY 锁死 0×0 且后续 resize 无法救回（≥3s 晚发则 4/4 生效）。
+      // 故 onopen 不立即发 resize：起 2.5s 定时器到点发当时缓存尺寸；期间收到
+      // 首个 shell 输出（PTY 已就绪）可提前补发一次。窗口内的外部 resize 忽略。
+      const RESIZE_GUARD_MS = 2500
+      let openedAt = 0
+      let firstResizeSent = false
+      let resizeTimer: ReturnType<typeof setTimeout> | null = null
 
       // 密码：先读 localStorage，再向后端补取（WS 连接同步，先连后补）
       let wsUrl = `${wsProtocol}${deviceID}:8000/link/exec`
@@ -119,9 +136,15 @@ export function useTerminalSession(opts: Options): TerminalSession {
         ws.binaryType = 'arraybuffer'
         ws.onopen = () => {
           if (disposed) return
+          openedAt = Date.now()
           setStatus('connected')
           sendJson({ type: 'login', container_id: containerName, shell: '/bin/sd' })
-          sendResize()
+          // 不立即 sendResize()：避开 v244 固件 PTY 启动竞态窗（见上方注释）
+          resizeTimer = setTimeout(() => {
+            if (disposed) return
+            firstResizeSent = true
+            sendResize() // 到点实时读 sizeRef，拿的是当时最新缓存尺寸
+          }, RESIZE_GUARD_MS)
           heartbeat = setInterval(() => sendJson({ type: 'heartbeat' }), 30000)
         }
         ws.onmessage = (event) => {
@@ -133,6 +156,16 @@ export function useTerminalSession(opts: Options): TerminalSession {
           // SDK 的连接提示不入终端（原实现同款）
           if (new TextDecoder().decode(bytes).includes('connected to container')) return
           outputRef.current(bytes)
+          // 优化：首个 shell 输出说明 PTY/shell 已就绪（就绪后 resize 即生效），
+          // 提前发一次 resize 并取消定时器（一次性，防重复）
+          if (!firstResizeSent && openedAt > 0 && Date.now() - openedAt < RESIZE_GUARD_MS) {
+            firstResizeSent = true
+            if (resizeTimer) {
+              clearTimeout(resizeTimer)
+              resizeTimer = null
+            }
+            sendResize()
+          }
         }
         ws.onclose = () => {
           if (disposed) return
@@ -149,10 +182,17 @@ export function useTerminalSession(opts: Options): TerminalSession {
       void connect()
 
       writeRef.current = data => sendJson({ type: 'stdin', data })
-      resizeRef.current = (cols, rows) => sendJson({ type: 'resize', cols, rows })
+      resizeRef.current = (cols, rows) => {
+        // 0 值不得外发（ResizeObserver 中间帧 / 异常 fit 可能算出 0）
+        if (cols <= 0 || rows <= 0) return
+        // 建连竞态窗守卫：首帧 resize 未发出前（建连后 2.5s 内）忽略外部 resize
+        if (openedAt > 0 && !firstResizeSent && Date.now() - openedAt < RESIZE_GUARD_MS) return
+        sendJson({ type: 'resize', cols, rows })
+      }
 
       return () => {
         disposed = true
+        if (resizeTimer) clearTimeout(resizeTimer)
         if (heartbeat) clearInterval(heartbeat)
         if (ws && ws.readyState === WebSocket.OPEN) ws.close()
       }
@@ -215,8 +255,11 @@ export function useTerminalSession(opts: Options): TerminalSession {
     }
     resizeRef.current = (cols, rows) => {
       if (!sid) return
-      if (isV4) V4Service.ResizeV4Terminal(sid, cols, rows).catch(() => {})
-      else V2Service.ResizeV2Terminal(sid, cols, rows).catch(() => {})
+      // 0 值不得外发（与 WS 分支同守卫）
+      if (cols > 0 && rows > 0) {
+        if (isV4) V4Service.ResizeV4Terminal(sid, cols, rows).catch(() => {})
+        else V2Service.ResizeV2Terminal(sid, cols, rows).catch(() => {})
+      }
     }
 
     return () => {
@@ -230,7 +273,7 @@ export function useTerminalSession(opts: Options): TerminalSession {
         else V2Service.CloseV2Terminal(id).catch(() => {})
       }
     }
-  }, [isAdb, isV4, deviceID, containerName])
+  }, [isAdb, isV4, deviceID, containerName, enabled])
 
   const write = useCallback((data: string) => writeRef.current?.(data), [])
   const resize = useCallback((cols: number, rows: number) => resizeRef.current?.(cols, rows), [])

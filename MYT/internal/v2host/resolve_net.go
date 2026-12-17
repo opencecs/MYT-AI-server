@@ -27,7 +27,7 @@ func ipByARPMAC(serial string) string {
 			continue
 		}
 		// 行内第一个 IPv4 即 ARP 条目的 IP（Windows 行形如
-		// "  10.10.2.46          c8:5b:40-..."，Unix 行形如 "? (10.10.2.46) at c8:5b..."）
+		// "  192.0.2.46          c8:5b:40-..."，Unix 行形如 "? (192.0.2.46) at c8:5b..."）
 		if ip := firstIPv4(line); ip != "" {
 			return ip
 		}

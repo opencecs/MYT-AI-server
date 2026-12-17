@@ -53,6 +53,8 @@ static void panelResize(GtkWidget* fixed, GtkWidget* video, GtkWidget* nav,
 import "C"
 
 import (
+	"encoding/json"
+	"fmt"
 	"net"
 	"os/exec"
 	"regexp"
@@ -104,6 +106,12 @@ func (ui *LinuxUI) evalPanelJS(js string) {
 	cs := C.CString(js)
 	defer C.free(unsafe.Pointer(cs))
 	C.sideEvalJS(ui.webView, cs)
+}
+
+// EvalUploadDirs 将设备目录列表发送到侧边栏（目标目录选择器）。
+func (ui *LinuxUI) EvalUploadDirs(dirs []string) {
+	b, _ := json.Marshal(dirs)
+	ui.evalPanelJS(fmt.Sprintf("if(window.updateUploadDirs)updateUploadDirs(%s)", string(b)))
 }
 
 // ─── MessageHost（W5 实装；语义来源见文件头注释）──────────────────────────
@@ -211,7 +219,7 @@ func (ui *LinuxUI) BroadcastPrimary(addr string) { broadcastPrimaryLinux(addr) }
 // ListCameras/ListMics/CameraPush* 对齐 darwin 空桩（摄像头推流不在 Linux MVP2 范围）。
 func (ui *LinuxUI) ListCameras() []string               { return nil }
 func (ui *LinuxUI) ListMics() []string                  { return nil }
-func (ui *LinuxUI) StartCameraPush(string, string, string) bool { return false }
+func (ui *LinuxUI) StartCameraPush(string, string, string, string) bool { return false }
 func (ui *LinuxUI) StopCameraPush()                     {}
 func (ui *LinuxUI) SetSpeakerOff(bool)                  {}
 func (ui *LinuxUI) IsSpeakerOff() bool                  { return false }

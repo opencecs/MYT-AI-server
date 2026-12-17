@@ -3,6 +3,8 @@ package screencast
 import (
 	"fmt"
 	"log"
+	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -21,6 +23,7 @@ type SlotRef struct {
 	IndexNum int
 }
 
+// String 返回 "IP:indexNum" 形式的投屏槽位标识。
 func (r SlotRef) String() string {
 	return fmt.Sprintf("%s_%d", r.DeviceIP, r.IndexNum)
 }
@@ -65,7 +68,21 @@ const (
 
 	// 排列兜底（防 0/负，与 player layout_constants.go minBaseW 一致）
 	MinBaseW = 40.0
+
+	// 单台竖屏画面高度基准（保持与历史高度一致：scale=0.7 时画面高 798px）；
+	// 宽度按视频真实竖屏比例（默认 VideoAspect=720/1280 → 449x798）计算，
+	// 不再硬按旧壳子 480x798（0.6015）制造左右 15px 比例错位。
+	singlePortraitPicH = 798.0 / 0.7
 )
+
+// normalizeSinglePortraitAspect 归一化单台竖屏目标宽高比（w/h）：
+// 无效值或越界（<0.35 或 >0.90）回退标准 9:16（VideoAspect=0.5625）。
+func normalizeSinglePortraitAspect(aspect float64) float64 {
+	if aspect < 0.35 || aspect > 0.90 {
+		return VideoAspect
+	}
+	return aspect
+}
 
 // currentLandscape 当前批量投屏会话的横竖屏方向（批量/单台启动时设置，
 // 排列按钮 doArrangePlayerWindows 读取）。与 SetSideW 同款会话级语义：
@@ -127,6 +144,18 @@ type WindowLayout struct {
 	Fill  bool    // 画面拉伸填满 SDL 区（跳过 letterbox 比例，轻微变形）——单台竖屏对齐壳子画面比例用
 }
 
+// SessionKind 投屏会话类型（SessionKind 字段取值）。
+type SessionKind string
+
+const (
+	// SessionKindLocal 本地/V2 RTSP 直连投屏。
+	SessionKindLocal SessionKind = "local"
+	// SessionKindPublic 公网网关透传投屏（RTSP 直连容器端口组）。
+	SessionKindPublic SessionKind = "public"
+	// SessionKindTebox V4 tebox 实例投屏。
+	SessionKindTebox SessionKind = "tebox"
+)
+
 // ProjectionConfig 投屏参数（嵌入 RTSPParams + MatrixParams + WindowLayout，
 // 字段通过 Go 结构体嵌入自动提升，现有代码 cfg.VideoPort 等访问无需修改）
 type ProjectionConfig struct {
@@ -136,13 +165,18 @@ type ProjectionConfig struct {
 	TeboxParams
 
 	Title      string
-	Controlled bool   // 此窗口是被控窗口（禁止移动/调整大小）
-	InitDelay  int    // 启动延迟（毫秒），批量投屏时递增以错开 D3D11VA 初始化
-	NotifyPort int    // 首帧就绪通知 UDP 端口（父进程错开启动用，0=禁用）
-	NoSidebar  bool   // 禁用侧边栏（不启动 WebView2，省 ~80MB/窗口）
-	GpuAccel   bool   // GPU 硬件加速解码（默认 false，关闭后走 CPU 软解）
-	WebURL     string // WebView2 加载的 URL（公网投屏模式）
-	Landscape  bool   // 横屏模式（true=横屏，false=竖屏）
+	Controlled bool // 此窗口是被控窗口（禁止移动/调整大小）
+
+	// SessionKind 会话类型显式标注（local/public/tebox），退出回调按它分派
+	// 重启策略——不再用 publicSessions 表 + WebURL + CastMode 信号组合反推。
+	// 过渡期兜底：Kind 为空时回落到旧三信号反推（见 SetOnProjectionExit）。
+	SessionKind SessionKind
+	InitDelay   int    // 启动延迟（毫秒），批量投屏时递增以错开 D3D11VA 初始化
+	NotifyPort  int    // 首帧就绪通知 UDP 端口（父进程错开启动用，0=禁用）
+	NoSidebar   bool   // 禁用侧边栏（不启动 WebView2，省 ~80MB/窗口）
+	GpuAccel    bool   // GPU 硬件加速解码（默认 false，关闭后走 CPU 软解）
+	WebURL      string // WebView2 加载的 URL（公网投屏模式）
+	Landscape   bool   // 横屏模式（true=横屏，false=竖屏）
 
 	// 容器安装上下文（侧边栏上传 APK 后安装用，与 MYT 客户端 UploadToCloud 同路径）：
 	// ContainerName 目标云机容器名；SdkHost 设备 SDK 宿主地址（8000 端口固定）；
@@ -163,16 +197,21 @@ type ProjectionConfig struct {
 	// 摄像头推流（由主程序传入 WindowsPusher.exe 路径和设备 camera TCP 端口）
 	CamPushExe string // WindowsPusher.exe 路径（空=不启用摄像头推流侧边栏功能）
 	CamTCPPort int    // 设备 camera TCP 端口（0=不启用）
+	// CamWhipPort fkcam WHIP ingest 端口（复用 10006/tcp 摄像头推流端口，新口径请看 CamWhipSignal/CamWhipMedia）。
+	CamWhipPort int
+	// CamWhipSignal WHIP 信令 host:port（复用容器 10006/tcp 可达地址；空=不启用 WHIP，播放器恒走 TLV）。
+	CamWhipSignal string
+	// CamWhipMedia WHIP 媒体目标 host:port（容器 UDP 10007 宿主映射口；仅 bridge/NAT 映射场景填充以 munge Answer，macvlan 直连留空兼容新老镜像）。
+	CamWhipMedia string
 }
 
 // macvlan直连：容器IP + 10000/10001
 // 端口映射：宿主机IP + portBindings映射端口（或公式计算）
 func CalcProjectionParams(android config.AndroidInfo, deviceIP string) ProjectionConfig {
 	isMacvlan := ports.IsMacvlanDirect(android.NetworkName, android.PortBindings)
-	// 宽松直连判断：网络名含 "myt" 且容器有独立 IP，即使 portBindings 非空也尝试直连。
-	// 某些 myt 网络容器有部分端口映射条目（如 9082/tcp），但投屏端口 10000/10001 走容器 IP 直连。
-	// IsMacvlanDirect 要求 portBindings 完全为空会漏判这种情况，导致 fallback 到公式端口连不上。
-	isMytWithContainerIP := strings.Contains(strings.ToLower(android.NetworkName), "myt") && android.ContainerIP != ""
+	// 宽松直连判断：仅真正 macvlan 网络（myt/macvlan*，排除私有网卡 myt_bridge_*）且容器有独立 IP，
+	// 即使 portBindings 非空也尝试直连。
+	isMytWithContainerIP := ports.IsMacvlanNetworkName(android.NetworkName) && android.ContainerIP != ""
 	if util.DebugEnabled {
 		log.Printf("[screencast/ports:DEBUG] CalcProjectionParams: ip=%s index=%d networkName=%s containerIP=%s isMacvlan=%v isMytWithContainerIP=%v portBindings=%v",
 			android.IP, android.IndexNum, android.NetworkName, android.ContainerIP, isMacvlan, isMytWithContainerIP, android.PortBindings)
@@ -193,6 +232,9 @@ func CalcProjectionParams(android config.AndroidInfo, deviceIP string) Projectio
 				DeviceIP:    vd.Host,
 			},
 			CamTCPPort:    camD.Port,
+			CamWhipPort:   ports.PortCameraTCP,
+			CamWhipSignal: net.JoinHostPort(android.ContainerIP, strconv.Itoa(ports.PortCameraTCP)),
+			// macvlan 直连不设 CamWhipMedia（不 munge Answer）：新版 vircam 自行返回容器IP:10007，老版返回随机口，均直通。
 			ContainerName: android.Name,
 			SdkHost:       deviceIP,
 		}
@@ -223,6 +265,9 @@ func CalcProjectionParams(android config.AndroidInfo, deviceIP string) Projectio
 					DeviceIP:    vd.Host,
 				},
 				CamTCPPort:    camD.Port,
+				CamWhipPort:   ports.PortCameraTCP,
+				CamWhipSignal: net.JoinHostPort(android.ContainerIP, strconv.Itoa(ports.PortCameraTCP)),
+				// macvlan 宽松直连不设 CamWhipMedia，兼容新老镜像
 				ContainerName: android.Name,
 				SdkHost:       deviceIP,
 			}
@@ -244,6 +289,30 @@ func CalcProjectionParams(android config.AndroidInfo, deviceIP string) Projectio
 		log.Printf("[screencast/ports:DEBUG] → 端口映射: video=%s:%d control=%s:%d api=%s:%d cam=%s:%d", videoAddr.Host, videoAddr.Port, controlAddr.Host, controlAddr.Port, apiAddr.Host, apiAddr.Port, camAddr.Host, camAddr.Port)
 	}
 
+	// WHIP ingest 端口复用寻址（信令复用 10006/tcp 摄像头推流端口，媒体走 10007/udp）：
+	// - macvlan 带 portmap.conf（isMytWithContainerIP 且已有 10000/10001 映射）：
+	//   若 portBindings 同时含 10006 与 10007，走宿主映射口 deviceIP:sigPort / deviceIP:mediaPort；
+	//   否则回退容器独立 LAN IP:10006 直连（不设 CamWhipMedia，兼容新老镜像）。
+	// - bridge/NAT（!isMytWithContainerIP）：仅 portBindings 同时具备 10006 与 10007 映射才启用，
+	//   缺任一映射则全置空/0（老容器无端口映射时 WHIP 置灰、恒走 TCP）。
+	sigPort := ports.GetMappedPortAny(android.PortBindings, strconv.Itoa(ports.PortCameraTCP))
+	mediaPort := ports.GetMappedPortAny(android.PortBindings, strconv.Itoa(ports.PortCameraUDP))
+	var whipPort int
+	var whipSignal, whipMedia string
+	if isMytWithContainerIP {
+		if sigPort > 0 && mediaPort > 0 {
+			whipPort = sigPort
+			whipSignal = net.JoinHostPort(deviceIP, strconv.Itoa(sigPort))
+			whipMedia = net.JoinHostPort(deviceIP, strconv.Itoa(mediaPort))
+		} else {
+			// 旧 conf 缺映射时回退容器独立 LAN IP 直连；不设 CamWhipMedia 避免强 munge 破坏老镜像随机端口
+			whipSignal = net.JoinHostPort(android.ContainerIP, strconv.Itoa(ports.PortCameraTCP))
+		}
+	} else if sigPort > 0 && mediaPort > 0 {
+		whipPort = sigPort
+		whipSignal = net.JoinHostPort(deviceIP, strconv.Itoa(sigPort))
+		whipMedia = net.JoinHostPort(deviceIP, strconv.Itoa(mediaPort))
+	}
 	return ProjectionConfig{
 		RTSPParams: RTSPParams{
 			VideoPort:   videoAddr.Port,
@@ -252,6 +321,9 @@ func CalcProjectionParams(android config.AndroidInfo, deviceIP string) Projectio
 			DeviceIP:    videoAddr.Host,
 		},
 		CamTCPPort:    camAddr.Port,
+		CamWhipPort:   whipPort,
+		CamWhipSignal: whipSignal,
+		CamWhipMedia:  whipMedia,
 		ContainerName: android.Name,
 		SdkHost:       deviceIP,
 	}
@@ -262,8 +334,8 @@ func CtrlAddr(android config.AndroidInfo, deviceIP string) string {
 	if ports.IsMacvlanDirect(android.NetworkName, android.PortBindings) && android.ContainerIP != "" {
 		return ports.ControlDirect(android).String()
 	}
-	// myt 宽松直连 fallback：端口映射中查不到 10001 但网络名含 "myt" 且有容器 IP
-	if strings.Contains(strings.ToLower(android.NetworkName), "myt") && android.ContainerIP != "" {
+	// myt 宽松直连 fallback：端口映射中查不到 10001 但属于真正 macvlan 网络且有容器 IP
+	if ports.IsMacvlanNetworkName(android.NetworkName) && android.ContainerIP != "" {
 		if ports.GetMappedPortAny(android.PortBindings, "10001") == 0 {
 			return ports.ControlDirect(android).String()
 		}

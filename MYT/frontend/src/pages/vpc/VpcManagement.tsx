@@ -1,7 +1,10 @@
-import { useState, memo } from 'react'
+// VPC 管理页壳（五个子 Tab）。
+
+import { useState, useEffect, memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FolderTree, Network, Globe, ArrowLeftRight, EthernetPort, RefreshCw } from 'lucide-react'
-import DeviceSidebar from '../../components/DeviceSidebar'
+import DeviceSidebar from '../../components/sidebar/DeviceSidebar'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
 import { useVpcData } from './hooks/useVpcData'
 import { useDomainRouteOverviews } from './hooks/useDomainRouteOverviews'
 import VpcGroupSection from './group/VpcGroupSection'
@@ -21,9 +24,17 @@ const tabs: { key: TabKey; label: string; icon: typeof FolderTree }[] = [
   { key: 'nic', label: 'tab.nic', icon: EthernetPort },
 ]
 
+/** VPC 管理页壳：分组/规则/域名/路由/网卡五个子 Tab。 */
 function VpcManagement() {
   const { t } = useTranslation()
+  const { mode } = useDeployMode()
+  const isV2 = mode === 'v2'
+  // V2 宿主 8000（myt-sdk-go-v2）无 /mytBridge、/macvlan、/server/network 网卡端点，V2 下隐藏网卡子 Tab
+  const visibleTabs = isV2 ? tabs.filter(tab => tab.key !== 'nic') : tabs
   const [activeTab, setActiveTab] = useState<TabKey>('groups')
+  useEffect(() => {
+    if (isV2 && activeTab === 'nic') setActiveTab('groups')
+  }, [isV2, activeTab])
   const { selectedIP, setSelectedIP, groups, rules, loading, refresh } = useVpcData()
   // 域名/中转总览数据提升到本层常驻（主 tab 为条件渲染，section 卸载重建时
   // 数据不清零、不重查首帧即渲染；与 groups/rules 同待遇），消除切 tab 闪骨架
@@ -47,7 +58,7 @@ function VpcManagement() {
 
   return (
     <div className="h-full flex">
-      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} />
+      <DeviceSidebar selectedIP={selectedIP} onSelect={setSelectedIP} activeTab="vpc" />
       <div className="flex-1 flex flex-col min-w-0">
         {/* 顶部工具栏：标题 + 统计徽章 + 刷新 */}
         <div className="flex items-center justify-between px-5 py-3 bg-white border-b border-gray-100">
@@ -72,7 +83,7 @@ function VpcManagement() {
 
         {/* 主 tab：图标 + 下划线式 */}
         <div className="flex border-b border-gray-100 px-5 gap-1">
-          {tabs.map(tab => {
+          {visibleTabs.map(tab => {
             const Icon = tab.icon
             const active = activeTab === tab.key
             return (

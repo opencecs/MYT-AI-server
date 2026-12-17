@@ -1,19 +1,16 @@
+// iSCSI Target 管理面板（LUN/会话/磁盘）。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { IscsiManager } from './useIscsiManager'
-import ConfirmDialog from '../../components/ConfirmDialog'
+import type { IscsiTarget } from './useIscsiTarget'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import { showToast } from '../../components/ui/Toast'
 import { formatMB, formatBytes, nextDiskName, storageLabel, useDraggable } from './targetPanelUtils'
 
 interface Props {
-  target: {
-    status: { running: boolean; iqn: string; portal: string }
-    disks: { name: string; lun: number; size_gb: number; iqn: string; storagePath: string }[]
-    loading: boolean
-    refreshDisks: () => Promise<void>
-    createDisk: (name: string, sizeGB: number, storageDir: string) => Promise<void>
-    deleteDisk: (name: string, force?: boolean) => Promise<void>
-    resizeDisk: (deviceIP: string, name: string, newSizeGB: number) => Promise<boolean>
-  }
+  target: IscsiTarget
   mgr: IscsiManager
   occupiedDisks: Record<string, string>
   onRefreshOccupied: () => void
@@ -21,10 +18,12 @@ interface Props {
   deviceIP: string
 }
 
+/** 加载中圆形 spinner（尺寸/描边固定）。 */
 export function Spinner() {
   return <svg className="animate-spin h-3.5 w-3.5" viewBox="0 0 24 24" fill="none"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
 }
 
+/** iSCSI Target 管理面板：LUN/连接状态/磁盘列表展示与操作。 */
 export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, deviceIP }: Props) {
   const { t } = useTranslation()
   const [showCreate, setShowCreate] = useState(false)
@@ -33,7 +32,8 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
   const [storageDir, setStorageDir] = useState('')
   const [resizing, setResizing] = useState<string | null>(null)
   const [resizeSize, setResizeSize] = useState(0)
-  const [confirm, setConfirm] = useState<{ title: string; message: string; onConfirm: () => void } | null>(null)
+  // 二次确认（useConfirm 收编：本面板常驻且自渲染 ConfirmDialog，可自持）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
   const drag = useDraggable()
 
   const { disks, loading } = target
@@ -45,10 +45,17 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
     ? mgr.localDisks.reduce((best, d) => d.freeBytes > best.freeBytes ? d : best, mgr.localDisks[0])
     : null
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
     if (!diskName.trim()) return
+    const intSize = Math.floor(diskSize)
+    if (intSize <= 0 || intSize !== diskSize) {
+      showToast(t('diskless:toast.enterIntegerDiskSize'), 'error')
+      return
+    }
     const dir = storageDir || (defaultStorageDrive ? defaultStorageDrive.drive : '')
-    target.createDisk(diskName.trim(), diskSize, dir)
+    const ok = await target.createDisk(diskName.trim(), intSize, dir)
+    if (!ok) return
+    await mgr.refreshLocalDisks()
     setDiskName('')
     setDiskSize(10)
     setShowCreate(false)
@@ -56,37 +63,42 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
 
   const handleResize = async () => {
     if (!resizing || resizeSize <= 0) return
-    // 联动设备 = 占用（挂载）该盘的云设备：occupiedDisks[iqn] 即挂载者 IP；
-    // 无人挂载时为空 → 只扩 Target 端。注意不能传本机网卡 IP（那是 portal 地址，不是设备地址）
     const disk = disks.find(d => d.name === resizing)
-    const resizeDeviceIP = disk ? occupiedDisks[disk.iqn] || '' : ''
-    const ok = await target.resizeDisk(resizeDeviceIP, resizing, resizeSize)
+    if (!disk) return
+    const intSize = Math.floor(resizeSize)
+    if (intSize !== resizeSize || intSize <= Math.ceil(disk.size_gb)) {
+      showToast(t('diskless:toast.resizeSizeTooSmall', { current: disk.size_gb % 1 ? disk.size_gb.toFixed(1) : disk.size_gb }), 'error')
+      return
+    }
+    const resizeDeviceIP = occupiedDisks[disk.iqn] || ''
+    const ok = await target.resizeDisk(resizeDeviceIP, resizing, intSize)
     if (!ok) return
     await mgr.refreshStorageMode()
     await mgr.refreshSessions()
+    await mgr.refreshLocalDisks()
     onRefreshOccupied()
     setResizing(null)
   }
 
   const handleDelete = (name: string, iqn: string) => {
-    const occupiedBy = occupiedDisks[iqn]
-    if (occupiedBy) {
-      setConfirm({
-        title: t('diskless:target.forceDeleteTitle'),
-        message: t('diskless:target.forceDeleteConfirm', { device: occupiedBy }),
-        onConfirm: () => { target.deleteDisk(name, true); setConfirm(null) },
-      })
+    const hasSession = Object.prototype.hasOwnProperty.call(occupiedDisks, iqn)
+    const occupiedBy = occupiedDisks[iqn] || t('diskless:target.unknownDevice')
+    const afterDelete = async () => {
+      const ok = await target.deleteDisk(name, hasSession)
+      if (!ok) return
+      onRefreshOccupied()
+      await mgr.refreshSessions()
+      await mgr.refreshStorageMode()
+      await mgr.refreshLocalDisks()
+    }
+    if (hasSession) {
+      ask(t('diskless:target.forceDeleteTitle'), t('diskless:target.forceDeleteConfirm', { device: occupiedBy }), afterDelete)
       return
     }
-    setConfirm({
-      title: t('diskless:target.deleteDiskTitle'),
-      message: t('diskless:target.deleteDiskConfirm', { name }),
-      onConfirm: () => { target.deleteDisk(name); setConfirm(null) },
-    })
+    ask(t('diskless:target.deleteDiskTitle'), t('diskless:target.deleteDiskConfirm', { name }), afterDelete)
   }
 
   const handleUnmount = () => {
-    // 优先从 sessions 获取 IQN/portal，兜底从 occupiedDisks 推导
     let iqn = ''
     let portal = ''
     const s = mgr.sessions[0]
@@ -94,9 +106,6 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
       iqn = s.iqn
       portal = s.portal
     } else {
-      // sessions 为空时，从 occupiedDisks 找当前选中设备占用的 IQN。
-      // occupiedDisks 的 value 是挂载该盘的云设备 IP，必须与设备 IP 匹配——
-      // 匹配不到就提示无法卸载，绝不退化取任意盘（可能是其他设备挂载的）
       for (const [q, ip] of Object.entries(occupiedDisks)) {
         if (deviceIP && ip === deviceIP) {
           iqn = q
@@ -106,21 +115,11 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
       if (iqn) portal = `${mgr.targetIP}:3260`
     }
     if (!iqn) {
-      setConfirm({
-        title: t('diskless:target.cannotUnmountTitle'),
-        message: t('diskless:target.cannotUnmountMsg'),
-        onConfirm: () => setConfirm(null),
-      })
+      showToast(t('diskless:target.cannotUnmountMsg'), 'error')
       return
     }
     const occupiedBy = occupiedDisks[iqn]
-    setConfirm({
-      title: t('diskless:target.unmountTitle'),
-      message: occupiedBy
-        ? t('diskless:target.unmountConfirmOccupied', { device: occupiedBy })
-        : t('diskless:target.unmountConfirm'),
-      onConfirm: () => { setConfirm(null); mgr.umountIscsi(portal, iqn).then(ok => { if (ok) onRefreshOccupied() }) },
-    })
+    ask(t('diskless:target.unmountTitle'), occupiedBy ? t('diskless:target.unmountConfirmOccupied', { device: occupiedBy }) : t('diskless:target.unmountConfirm'), () => { mgr.umountIscsi(portal, iqn).then(ok => { if (ok) onRefreshOccupied() }) })
   }
 
   const selectedDriveInfo = mgr.localDisks.find(d => d.drive === (storageDir || defaultStorageDrive?.drive))
@@ -134,6 +133,11 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
         {target.status.portal && (
           <span className="text-[10px] text-gray-400 font-mono">{target.status.portal}</span>
         )}
+        {!target.status.running && (
+          <button onClick={() => target.startTarget()} disabled={loading} className="ml-2 px-2 py-0.5 text-[11px] rounded border border-blue-200 text-blue-600 hover:bg-blue-50 disabled:opacity-50 cursor-pointer">
+            {t('diskless:target.startService')}
+          </button>
+        )}
       </div>
 
       <div className="flex-1 grid grid-cols-2 gap-4 min-h-0">
@@ -141,7 +145,7 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
         <div className="border border-gray-200 rounded-lg overflow-hidden flex flex-col min-h-0">
           <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between shrink-0">
             <span className="text-xs font-medium text-gray-700">{t('diskless:target.virtualDisks')}</span>
-            <button onClick={() => { setShowCreate(true); setDiskName(nextDiskName(disks)); setStorageDir(defaultStorageDrive ? defaultStorageDrive.drive : '') }} className="px-2.5 py-1 text-xs rounded-md bg-blue-500 text-white hover:bg-blue-600 cursor-pointer">+ {t('diskless:target.create')}</button>
+            <button onClick={() => { mgr.refreshLocalDisks(); setShowCreate(true); setDiskName(nextDiskName(disks)); setStorageDir(defaultStorageDrive ? defaultStorageDrive.drive : '') }} className="px-2.5 py-1 text-xs rounded-md bg-blue-500 text-white hover:bg-blue-600 cursor-pointer">+ {t('diskless:target.create')}</button>
           </div>
 
           <div className="flex-1 overflow-auto min-h-0">
@@ -150,10 +154,13 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
             ) : (
               <div className="divide-y divide-gray-100">
                 {disks.map(d => {
-                  const occupiedBy = occupiedDisks[d.iqn]
-                  // 当前设备已挂载此磁盘（从 sessions 中判断，更可靠）
+                  const hasSession = Object.prototype.hasOwnProperty.call(occupiedDisks, d.iqn)
+                  const occupiedIP = occupiedDisks[d.iqn] || ''
+                  const occupiedBy = occupiedIP || t('diskless:target.unknownDevice')
                   const currentSession = mgr.sessions.find(s => s.iqn === d.iqn)
                   const isSelfMounted = !!currentSession
+                  const isOtherOccupied = !isSelfMounted && hasSession
+                  const isThin = d.type === 'thin'
                   return (
                     <div key={d.name} className="px-4 py-3 flex items-center justify-between hover:bg-gray-50/50">
                       <div className="flex items-center gap-3">
@@ -165,48 +172,47 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
                             <span className="text-gray-300">|</span>
                             <span>{storageLabel(d.storagePath) || t('diskless:target.default')}</span>
                             {isSelfMounted && <><span className="text-gray-300">|</span><span className="text-green-600">{t('diskless:target.mounted')}</span></>}
-                            {!isSelfMounted && occupiedBy && <><span className="text-gray-300">|</span><span className="text-orange-500">{t('diskless:target.inUseBy', { device: occupiedBy })}</span></>}
+                            {isOtherOccupied && <><span className="text-gray-300">|</span><span className="text-orange-500">{t('diskless:target.inUseBy', { device: occupiedBy })}</span></>}
                           </div>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
                         {resizing === d.name ? (
                           <>
-                            <input type="number" value={resizeSize} onChange={e => setResizeSize(Number(e.target.value))} min={d.size_gb + 1} className="w-20 text-xs border border-gray-200 rounded-md px-2 py-1 focus:outline-none focus:border-blue-400" />
+                            <input type="number" step={1} value={resizeSize} onChange={e => setResizeSize(Number(e.target.value))} min={Math.ceil(d.size_gb) + 1} className="w-20 text-xs border border-gray-200 rounded-md px-2 py-1 focus:outline-none focus:border-blue-400" />
                             <span className="text-xs text-gray-400">GB</span>
                             <button onClick={handleResize} disabled={loading} className="px-2.5 py-1 text-xs rounded-md bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 cursor-pointer">{t('button.confirm')}</button>
                             <button onClick={() => setResizing(null)} className="px-2.5 py-1 text-xs rounded-md border border-gray-200 text-gray-500 hover:bg-gray-50 cursor-pointer">{t('button.cancel')}</button>
                           </>
                         ) : (
                           <>
-                            {!isSelfMounted && occupiedBy && (
+                            {!isSelfMounted && occupiedIP && (
                               <button
                                 onClick={() => {
-                                  setConfirm({
-                                    title: t('diskless:target.remoteUnmountTitle'),
-                                    message: t('diskless:target.remoteUnmountConfirm', { device: occupiedBy }),
-                                    onConfirm: async () => {
-                                      setConfirm(null)
-                                      // 远程卸载走任务队列（占用方设备执行，有进度、可查历史）
-                                      const ok = await mgr.remoteUmountIscsi(occupiedBy, `${mgr.targetIP}:3260`, d.iqn)
-                                      if (ok) {
-                                        onRefreshOccupied()
-                                        mgr.refreshSessions()
-                                      }
-                                    },
+                                  ask(t('diskless:target.remoteUnmountTitle'), t('diskless:target.remoteUnmountConfirm', { device: occupiedIP }), async () => {
+                                    const ok = await mgr.remoteUmountIscsi(occupiedIP, `${mgr.targetIP}:3260`, d.iqn)
+                                    if (ok) {
+                                      onRefreshOccupied()
+                                      mgr.refreshSessions()
+                                    }
                                   })
                                 }}
                                 disabled={loading}
                                 className="px-2.5 py-1 text-xs rounded-md border border-orange-200 text-orange-600 hover:bg-orange-50 disabled:opacity-50 cursor-pointer"
                               >{t('diskless:target.remoteUnmount')}</button>
                             )}
-                            <button onClick={() => { setResizing(d.name); setResizeSize(d.size_gb + 10) }} disabled={loading} className="px-2.5 py-1 text-xs rounded-md border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-50 cursor-pointer">{t('diskless:target.expand')}</button>
+                            <button
+                              onClick={() => { setResizing(d.name); setResizeSize(Math.ceil(d.size_gb) + 10) }}
+                              disabled={loading || isThin}
+                              title={isThin ? t('diskless:target.thinResizeUnsupported') : ''}
+                              className={`px-2.5 py-1 text-xs rounded-md border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-50 ${isThin ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                            >{t('diskless:target.expand')}</button>
                             <button
                               onClick={() => handleDelete(d.name, d.iqn)}
                               disabled={loading || isSelfMounted}
-                              className={`px-2.5 py-1 text-xs rounded-md border cursor-pointer ${isSelfMounted ? 'border-gray-100 text-gray-300 cursor-not-allowed' : occupiedBy ? 'border-orange-200 text-orange-600 hover:bg-orange-50' : 'border-red-200 text-red-500 hover:bg-red-50'}`}
-                              title={isSelfMounted ? t('diskless:target.selfMountedTooltip') : occupiedBy ? t('diskless:target.inUseTooltip', { device: occupiedBy }) : ''}
-                            >{occupiedBy ? t('diskless:target.forceDelete') : t('diskless:target.delete')}</button>
+                              className={`px-2.5 py-1 text-xs rounded-md border cursor-pointer ${isSelfMounted ? 'border-gray-100 text-gray-300 cursor-not-allowed' : hasSession ? 'border-orange-200 text-orange-600 hover:bg-orange-50' : 'border-red-200 text-red-500 hover:bg-red-50'}`}
+                              title={isSelfMounted ? t('diskless:target.selfMountedTooltip') : hasSession ? t('diskless:target.inUseTooltip', { device: occupiedBy }) : ''}
+                            >{hasSession ? t('diskless:target.forceDelete') : t('diskless:target.delete')}</button>
                           </>
                         )}
                       </div>
@@ -296,7 +302,7 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
               </div>
               <div>
                 <label className="block text-xs text-gray-500 mb-1">{t('diskless:target.diskSize')}</label>
-                <input type="number" value={diskSize} onChange={e => setDiskSize(Number(e.target.value))} min={1} className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-400" />
+                <input type="number" step={1} value={diskSize} onChange={e => setDiskSize(Number(e.target.value))} min={1} className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-400" />
                 {notEnoughSpace && <div className="text-[10px] text-red-500 mt-1">{t('diskless:target.notEnoughSpace', { available: formatBytes(selectedDriveInfo!.freeBytes) })}</div>}
               </div>
               <div>
@@ -325,15 +331,11 @@ export function TargetPanel({ target, mgr, occupiedDisks, onRefreshOccupied, dev
         </div>
       )}
 
-      {/* 二次确认弹窗 */}
-      {confirm && (
-        <ConfirmDialog
-          title={confirm.title}
-          message={confirm.message}
-          confirmLabel={t('button.confirm')}
-          onConfirm={confirm.onConfirm}
-          onCancel={() => setConfirm(null)}
-        />
+      {/* 二次确认弹窗（useConfirm 消费） */}
+      {confirmAction && (
+        <ConfirmDialog title={confirmAction.title} message={confirmAction.message} confirmLabel={t('button.confirm')}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)} />
       )}
     </div>
   )

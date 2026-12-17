@@ -224,6 +224,7 @@ interface IsometricPersonFullProps extends IsometricPersonProps {
   style?: FigureStyle;
 }
 
+/** 等距视角人物插画（three.js 渲染），variant 控制服色、size 控制画布尺寸。 */
 export const IsometricPerson: React.FC<IsometricPersonFullProps> = ({
   variant = 'blue',
   size = 40,

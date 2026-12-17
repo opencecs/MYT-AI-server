@@ -232,6 +232,7 @@ func BuildPointsClick(points int, x, y [5]uint16, action uint16, screenW, screen
 	buf := *pool32.Get().(*[]byte)
 	binary.BigEndian.PutUint16(buf[0:], 32)
 	buf[2] = MsgPointsClick
+	buf[3] = 0
 	binary.BigEndian.PutUint16(buf[4:], uint16(points))
 	for i := 0; i < 5; i++ {
 		binary.BigEndian.PutUint16(buf[6+i*2:], x[i])
@@ -241,6 +242,13 @@ func BuildPointsClick(points int, x, y [5]uint16, action uint16, screenW, screen
 	binary.BigEndian.PutUint16(buf[28:], screenW)
 	binary.BigEndian.PutUint16(buf[30:], screenH)
 	return buf
+}
+
+// BuildPointsClickEx 按设备端精确线协议构造 5 指多点触控事件（32 字节）：
+// buf[26] = nid（变更触点槽位 0..4），buf[27] = action（ActionPointerDown=5 / ActionPointerUp=6 / ActionMove=2）。
+// 最后一个触点抬起时 points 必须传 0（对照 h5.lgair.wt.all.min-2.3.js:1272）。
+func BuildPointsClickEx(points int, x, y [5]uint16, nid uint8, action uint8, screenW, screenH uint16) []byte {
+	return BuildPointsClick(points, x, y, (uint16(nid)<<8)|uint16(action), screenW, screenH)
 }
 
 // BuildDevCmd creates a device command event message (20 bytes).

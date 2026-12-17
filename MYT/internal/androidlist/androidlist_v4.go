@@ -50,7 +50,7 @@ func (s *Service) queryV4Device(deviceID, ip string) {
 	}
 	s.configManager.MergeAndroidList([]config.DeviceAndroidResult{
 		{DeviceID: deviceID, Androids: androids},
-	}, start, nil)
+	}, start)
 	s.recordSuccess(deviceID)
 	log.Printf("[androidlist] ★ v4 容器查询完成 device=%s ip=%s count=%d 耗时=%v", deviceID, ip, len(androids), time.Since(start))
 	s.mu.Lock()

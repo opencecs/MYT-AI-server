@@ -38,12 +38,15 @@ import (
 )
 
 func newConn(host, user, password string, h Handlers) *conn {
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &conn{
 		host:              host,
 		user:              user,
 		password:          password,
 		handlers:          h,
 		done:              make(chan struct{}),
+		runCtx:            runCtx,
+		runCancel:         runCancel,
 		dialTimeout:       dialTimeout,
 		watchdogTimeout:   watchdogTimeout,
 		backoffInitial:    backoffInitial,
@@ -89,7 +92,15 @@ func (c *conn) touch() { c.lastActivity.Store(time.Now().UnixNano()) }
 func (c *conn) Stop() {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		c.closeForRetry()
+		if c.runCancel != nil {
+			c.runCancel()
+		}
+		c.writeMu.Lock()
+		ws := c.ws
+		c.writeMu.Unlock()
+		if ws != nil {
+			ws.CloseNow()
+		}
 	})
 }
 
@@ -172,7 +183,11 @@ func (c *conn) dialOptions() *websocket.DialOptions {
 func (c *conn) connectOnce() (healthy, retryImmediate bool) {
 	c.snapshotSeen.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), c.dialTimeout)
+	baseCtx := c.runCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, c.dialTimeout)
 	ws, resp, dialErr := websocket.Dial(ctx, c.dialURL(), c.dialOptions())
 	cancel()
 	if dialErr != nil {
@@ -181,14 +196,21 @@ func (c *conn) connectOnce() (healthy, retryImmediate bool) {
 	}
 
 	c.writeMu.Lock()
-	c.ws = ws
+	select {
+	case <-c.done:
+		c.writeMu.Unlock()
+		ws.CloseNow()
+		return false, false
+	default:
+		c.ws = ws
+	}
 	c.writeMu.Unlock()
 	c.touch()
 	defer func() {
 		c.writeMu.Lock()
 		c.ws = nil
 		c.writeMu.Unlock()
-		ws.Close(websocket.StatusNormalClosure, "bye")
+		ws.CloseNow()
 	}()
 
 	ws.SetReadLimit(maxReadLimit)
@@ -215,8 +237,12 @@ func (c *conn) connectOnce() (healthy, retryImmediate bool) {
 
 // readLoop 读循环：只收帧入队，零业务逻辑。任意数据帧刷新存活时间戳。
 func (c *conn) readLoop(ws *websocket.Conn, frameCh chan<- []byte) error {
+	baseCtx := c.runCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	for {
-		_, r, err := ws.Reader(context.Background())
+		_, r, err := ws.Reader(baseCtx)
 		if err != nil {
 			return err
 		}
@@ -258,7 +284,7 @@ func (c *conn) watchdog(ws *websocket.Conn, stop <-chan struct{}, done chan<- st
 				c.host, c.watchdogTimeout)
 			c.log("⏰ %s 无帧无 ping——判通道死亡，断开重连", c.watchdogTimeout)
 			c.reportState(StateOffline)
-			ws.Close(websocket.StatusGoingAway, "watchdog")
+			ws.CloseNow()
 			return
 		}
 	}
@@ -268,6 +294,11 @@ func (c *conn) watchdog(ws *websocket.Conn, stop <-chan struct{}, done chan<- st
 func (c *conn) consume(frameCh <-chan []byte, done chan<- struct{}) {
 	defer close(done)
 	for data := range frameCh {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		f, err := parseFrame(data)
 		if err != nil || f == nil {
 			continue // 解析失败/未知帧：忽略（前向兼容），连接不动

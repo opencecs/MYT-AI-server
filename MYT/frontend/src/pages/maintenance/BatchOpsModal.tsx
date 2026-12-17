@@ -1,11 +1,14 @@
+// 批量操作弹窗（SDK 升级/移除设备）。
+
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useModalEnter } from '../../hooks/useModalAnimation'
-import ConfirmDialog from '../../components/ConfirmDialog'
-import { MIN_SDK_VERSION } from '../../hooks/useSdkVersions'
-import { useDeployMode } from '../../hooks/useDeployMode'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import { MIN_SDK_VERSION, sdkVerdict } from '../../hooks/sdk/useSdkVersions'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
 import { useBatchOps, rowKey } from './useBatchOps'
-import { makeArithmeticChallenge } from '../../utils/arithmeticChallenge'
+import { makeArithmeticChallenge } from '../../utils/auth/arithmeticChallenge'
 
 interface Props {
   /** 设备 SDK 版本缓存（useSdkVersions：WS hello 实时推送 + 页面挂载批量查询兜底） */
@@ -23,10 +26,14 @@ export default function BatchOpsModal({ sdkVersions, onClose }: Props) {
   // 同款语义——内联调用会在每次渲染时重生成，导致用户输入到一半题目被换掉。
   const [challenge] = useState(() => makeArithmeticChallenge())
   const {
-    loading, rows, checked, submitting, confirmRemove, confirmFormatDisk,
-    setConfirmRemove, setConfirmFormatDisk, toggle, toggleAll, selectOffline, selectAuthPending,
-    upgradableChecked, onlineCheckedCount, submitUpgrade, submitRemove, submitFormatDisk,
+    loading, rows, checked, submitting,
+    toggle, toggleAll, selectOffline, selectAuthPending,
+    upgradableChecked, onlineCheckedCount, submitUpgrade, submitSuperSdkAction, submitRemove, submitFormatDisk, exportCheckedIPs,
   } = useBatchOps(sdkVersions, onClose)
+  // 二次确认（useConfirm 收编；challenge 算术题在弹窗挂载时生成一次，随 ask 传入）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askRemove = () => ask(t('maintenance:batchOps.removeTitle'), t('maintenance:batchOps.removeMsg', { count: checked.size }), submitRemove, t('button.delete'))
+  const askFormatDisk = () => ask(t('maintenance:batchOps.formatTitle'), t('maintenance:batchOps.formatMsg', { count: onlineCheckedCount }), submitFormatDisk, t('maintenance:format.confirmFormat'), challenge)
 
   const stateLabel = (state: number) =>
     state === 0 ? t('status.online') : state === 2 ? t('status.authFailed') : t('status.offline')
@@ -35,7 +42,7 @@ export default function BatchOpsModal({ sdkVersions, onClose }: Props) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[520px] max-h-[75vh] flex flex-col modal-content">
+      <div className="bg-white rounded-lg shadow-xl w-[680px] max-h-[75vh] flex flex-col modal-content">
         <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">
           <h3 className="text-sm font-semibold text-gray-800">{t('maintenance:batchOps.title')}</h3>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
@@ -77,13 +84,24 @@ export default function BatchOpsModal({ sdkVersions, onClose }: Props) {
                       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${stateDot(row.device.state)}`} />
                       <span className="text-xs text-gray-800 truncate flex-1" title={row.ip}>{row.ip}</span>
                       <span className="text-[10px] text-gray-400 shrink-0">{stateLabel(row.device.state)}</span>
-                      {/* v2 模式隐藏版本徽标：V2 SDK 版本是 string，int 化无意义且与
-                          「版本只在版本管理弹窗展示」口径一致（useSdkVersions v2 不查） */}
-                      {mode !== 'v2' && (
+                      {/* v2 模式分别展示 81 超级 SDK 与 8000 V2 SDK 独立状态 */}
+                      {mode === 'v2' ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded ${row.device.super_sdk_ready === true ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'}`}>
+                            81:{row.device.super_sdk_ready === true ? '就绪' : '未装'}
+                          </span>
+                          <span className={`text-[10px] font-mono ${row.upgradable ? 'text-amber-600' : 'text-gray-400'}`}>
+                            8000:{row.v2Current ? `v${row.v2Current}` : '未装'}
+                            {row.upgradable && row.v2Latest ? `→v${row.v2Latest}` : ''}
+                          </span>
+                        </div>
+                      ) : (
                         <span className={`text-[10px] shrink-0 ${row.upgradable ? 'text-amber-600' : 'text-gray-400'}`}>
                           v{row.current || '?'}
                           {row.upgradable
-                            ? row.latest != null ? ` → v${row.latest}` : ` → ≥${MIN_SDK_VERSION}`
+                            ? row.latest != null && row.latest > row.current ? ` → v${row.latest}`
+                              : sdkVerdict(row.current) === 'bad' ? ` → ${t('maintenance:batchOps.upgradeBad')}`
+                              : ` → ≥${MIN_SDK_VERSION}`
                             : ''}
                         </span>
                       )}
@@ -97,48 +115,66 @@ export default function BatchOpsModal({ sdkVersions, onClose }: Props) {
 
         <div className="flex justify-end gap-2 px-4 py-3 border-t border-gray-200">
           <button onClick={onClose} className="px-3 py-1.5 text-xs bg-gray-100 text-gray-600 rounded hover:bg-gray-200">{t('button.cancel')}</button>
+          {/* 导出列表：把勾选设备的 IP 导出为 txt（系统保存对话框）。
+              仅 local 模式显示：public/v2 的 IP 不是可直连局域网地址、v4(tebox) 无此诉求 */}
+          {mode === 'local' && (
+            <button
+              onClick={exportCheckedIPs}
+              disabled={loading || submitting || checked.size === 0}
+              className="px-3 py-1.5 text-xs bg-white text-gray-600 border border-gray-200 rounded hover:bg-gray-50 disabled:opacity-40"
+            >
+              {t('maintenance:batchOps.exportList', { count: checked.size })}
+            </button>
+          )}
           <button
-            onClick={() => setConfirmRemove(true)}
+            onClick={askRemove}
             disabled={loading || submitting || checked.size === 0}
             className="px-3 py-1.5 text-xs bg-red-500 text-white rounded hover:bg-red-600 disabled:opacity-40"
           >
             {t('maintenance:batchOps.remove', { count: checked.size })}
           </button>
-          <button
-            onClick={() => setConfirmFormatDisk(true)}
-            disabled={loading || submitting || onlineCheckedCount === 0}
-            className="px-3 py-1.5 text-xs bg-red-500 text-white rounded hover:bg-red-600 disabled:opacity-40"
-          >
-            {t('maintenance:batchOps.format', { count: onlineCheckedCount })}
-          </button>
+          {/* 格式化：v2 隐藏（与 DeviceMenuItems 单台口径对齐：p.v2 不渲染格式化——
+              V2 主机磁盘格式化走 81 dc 无对应端点，G3 审计） */}
+          {mode !== 'v2' && (
+            <button
+              onClick={askFormatDisk}
+              disabled={loading || submitting || onlineCheckedCount === 0}
+              className="px-3 py-1.5 text-xs bg-red-500 text-white rounded hover:bg-red-600 disabled:opacity-40"
+            >
+              {t('maintenance:batchOps.format', { count: onlineCheckedCount })}
+            </button>
+          )}
+          {mode === 'v2' && (
+            <button
+              onClick={submitSuperSdkAction}
+              disabled={loading || submitting || onlineCheckedCount === 0}
+              className="px-3 py-1.5 text-xs bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-40"
+            >
+              {submitting ? t('maintenance:batchOps.submitting') : `超级 SDK 81 (${onlineCheckedCount})`}
+            </button>
+          )}
           <button
             onClick={submitUpgrade}
             disabled={loading || submitting || upgradableChecked === 0}
             className="px-3 py-1.5 text-xs bg-blue-500 text-white rounded hover:bg-blue-600 disabled:opacity-40"
           >
-            {submitting ? t('maintenance:batchOps.submitting') : t('maintenance:batchOps.upgrade', { count: upgradableChecked })}
+            {submitting
+              ? t('maintenance:batchOps.submitting')
+              : mode === 'v2'
+                ? `V2 SDK 8000 (${upgradableChecked})`
+                : t('maintenance:batchOps.upgrade', { count: upgradableChecked })}
           </button>
         </div>
       </div>
 
-      {confirmRemove && (
+      {confirmAction && (
         <ConfirmDialog
-          title={t('maintenance:batchOps.removeTitle')}
-          message={t('maintenance:batchOps.removeMsg', { count: checked.size })}
-          confirmLabel={t('button.delete')}
-          onConfirm={submitRemove}
-          onCancel={() => setConfirmRemove(false)}
-        />
-      )}
-
-      {confirmFormatDisk && (
-        <ConfirmDialog
-          title={t('maintenance:batchOps.formatTitle')}
-          message={t('maintenance:batchOps.formatMsg', { count: onlineCheckedCount })}
-          confirmLabel={t('maintenance:format.confirmFormat')}
-          challenge={challenge}
-          onConfirm={submitFormatDisk}
-          onCancel={() => setConfirmFormatDisk(false)}
+          title={confirmAction.title}
+          message={confirmAction.message}
+          confirmLabel={confirmAction.confirmLabel}
+          challenge={confirmAction.challenge}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)}
         />
       )}
     </div>

@@ -1,19 +1,22 @@
+// 机型备份 Tab（机型 ZIP 备份/恢复）。
+
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { RefreshCw, Upload, Download, Trash2, Archive } from 'lucide-react'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as ScreenshotService from '../../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
+import { RefreshCw, Upload, Download, Trash2, Archive, FolderOpen } from 'lucide-react'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as ScreenshotService from '../../../../bindings/github.com/moyunteng/myt/services/devicesvc/screenshotservicewrapper'
 import { DeviceState, AndroidInfo } from '../../../types/index'
-import { getDeviceId } from '../../../utils/deviceId'
-import { useDeployMode } from '../../../hooks/useDeployMode'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
-import { showToast } from '../../../components/Toast'
-import { getErrorMessage } from '../../../utils/error'
-import { cast } from '../../../utils/cast'
-import { emitSlotStatus } from '../../../utils/wailsEvent'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
+import { getDeviceId } from '../../../utils/device/deviceId'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import { showToast } from '../../../components/ui/Toast'
+import { getErrorMessage } from '../../../utils/ui/error'
+import { cast } from '../../../utils/screencast/cast'
+import { emitSlotStatus } from '../../../utils/net/wailsEvent'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
 import { useTaskQueue } from '../../../hooks/taskQueue/useTaskQueue'
-import { useDeviceAndroids } from '../../../hooks/useDeviceAndroids'
+import { useDeviceAndroids } from '../../../hooks/device/useDeviceAndroids'
+import { useActiveTab } from '../../../hooks/ui/useNavigation'
 
 interface Props {
   device: DeviceState
@@ -26,9 +29,10 @@ export function PhoneModelBackupTab({ device }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
   const { mode } = useDeployMode()
+  const activeTab = useActiveTab()
   const deviceId = getDeviceId(device, mode)
   // 云机列表 + 刷新机制与主机 tab 对齐（useDeviceAndroids）
-  const androids = useDeviceAndroids(device.device_id)
+  const androids = useDeviceAndroids(device.device_id, activeTab === 'backup')
   const [backups, setBackups] = useState<BackupItem[]>([])
   const [exportTarget, setExportTarget] = useState<AndroidInfo | null>(null)
   const [importTarget, setImportTarget] = useState<AndroidInfo | null>(null)
@@ -56,6 +60,17 @@ export function PhoneModelBackupTab({ device }: Props) {
     } catch (err) { showToast(getErrorMessage(err), 'error') }
   }
 
+  // 下载备份到本地
+  const [downloading, setDownloading] = useState('')
+  const handleDownloadBackup = async (name: string) => {
+    setDownloading(name)
+    try {
+      const localPath = await SdkApiService.DownloadPhoneModelBackup(deviceId, name)
+      showToast(t('backup:phoneModel.downloadDone', { path: localPath }), 'success')
+    } catch (err) { showToast(getErrorMessage(err), 'error') }
+    finally { setDownloading('') }
+  }
+
   // 导出机型（从云机备份）
   const handleExport = async (android: AndroidInfo, suffix: string) => {
     setBusy(android.name)
@@ -69,12 +84,12 @@ export function PhoneModelBackupTab({ device }: Props) {
   }
 
   // 导入机型（切换备份到云机）
-  const handleImport = async (android: AndroidInfo, backupName: string) => {
+  const handleImport = async (android: AndroidInfo, backupName: string, restoreOriginal: boolean) => {
     const taskId = await addTask({ type: 'switchModel', targets: [{ deviceIp: deviceId, name: android.name }], deviceIps: [deviceId], total: 1 })
     updateTask(taskId, { status: 'running', startTime: Date.now() })
     setBusy(android.name)
     try {
-      await SdkApiService.SwitchModel(deviceId, android.name, '', '', backupName, 0, 0, '')
+      await SdkApiService.SwitchModel(deviceId, { Name: android.name, ModelID: '', LocalModel: '', ModelStatic: backupName, Latitude: 0, Longitude: 0, CountryCode: '', RestoreOriginal: restoreOriginal })
       ScreenshotService.InvalidateSlot(deviceId, android.indexNum).catch(() => {})
       emitSlotStatus(`${deviceId}_${android.indexNum}`, 'starting')
       updateTask(taskId, { status: 'completed', progress: 100, completed: 1, endTime: Date.now() })
@@ -86,8 +101,15 @@ export function PhoneModelBackupTab({ device }: Props) {
     } finally { setBusy('') }
   }
 
+  // 打开机型备份本地目录
+  const handleOpenDir = async () => {
+    try {
+      await SdkApiService.OpenPhoneModelBackupDirectory()
+    } catch (err) { showToast(getErrorMessage(err) || t('backup:phoneModel.openDirFailed'), 'error') }
+  }
+
   const fmtDevice = () => {
-    const note = device.alias || device.device_id
+    const note = device.device_name || device.device_id
     return mode === 'public' ? note : `${note} (${device.ip})`
   }
 
@@ -96,10 +118,16 @@ export function PhoneModelBackupTab({ device }: Props) {
       {/* 顶部 */}
       <div className="flex items-center justify-between px-5 py-3 border-b border-gray-200">
         <div className="text-sm text-gray-600 font-medium">{fmtDevice()}</div>
-        <button onClick={() => { loadBackups(); setListOpen(true) }}
-          className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-md text-gray-500 hover:bg-gray-100">
-          <Archive size={13} /> {t('backup:phoneModel.backupList')} ({backups.length})
-        </button>
+        <div className="flex items-center gap-1">
+          <button onClick={handleOpenDir}
+            className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-md text-gray-500 hover:bg-gray-100">
+            <FolderOpen size={13} /> {t('button.openDirectory')}
+          </button>
+          <button onClick={() => { loadBackups(); setListOpen(true) }}
+            className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-md text-gray-500 hover:bg-gray-100">
+            <Archive size={13} /> {t('backup:phoneModel.backupList')} ({backups.length})
+          </button>
+        </div>
       </div>
 
       {/* 卡片网格 */}
@@ -136,14 +164,14 @@ export function PhoneModelBackupTab({ device }: Props) {
       </div>
 
       {listOpen && (
-        <BackupListModal backups={backups} onDelete={handleDeleteBackup} onClose={() => setListOpen(false)} />
+        <BackupListModal backups={backups} downloading={downloading} onDelete={handleDeleteBackup} onDownload={handleDownloadBackup} onClose={() => setListOpen(false)} />
       )}
       {exportTarget && (
         <ExportModal android={exportTarget} onConfirm={(s) => handleExport(exportTarget, s)} onClose={() => setExportTarget(null)} />
       )}
       {importTarget && (
         <ImportModal android={importTarget} backups={backups}
-          onConfirm={(b) => handleImport(importTarget, b)} onClose={() => setImportTarget(null)} />
+          onConfirm={(b, restoreOriginal) => handleImport(importTarget, b, restoreOriginal)} onClose={() => setImportTarget(null)} />
       )}
     </div>
   )
@@ -179,13 +207,14 @@ function ExportModal({ android, onConfirm, onClose }: { android: AndroidInfo; on
   )
 }
 
-// 导入机型弹窗（选备份）
+// 导入机型弹窗（选备份 + 按备份原始数据恢复勾选）
 function ImportModal({ android, backups, onConfirm, onClose }: {
-  android: AndroidInfo; backups: BackupItem[]; onConfirm: (name: string) => void; onClose: () => void
+  android: AndroidInfo; backups: BackupItem[]; onConfirm: (name: string, restoreOriginal: boolean) => void; onClose: () => void
 }) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
   const [selected, setSelected] = useState('')
+  const [restoreOriginal, setRestoreOriginal] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   useModalEnter(rootRef)
   const itemCls = 'w-full px-3 py-2 text-left text-sm hover:bg-blue-50 rounded-lg border border-gray-100'
@@ -206,9 +235,15 @@ function ImportModal({ android, backups, onConfirm, onClose }: {
             </button>
           ))}
         </div>
+        <div className="px-4 pb-3">
+          <label className="flex items-center gap-2 cursor-pointer w-fit">
+            <input type="checkbox" checked={restoreOriginal} onChange={e => setRestoreOriginal(e.target.checked)} className="w-3.5 h-3.5 rounded border-gray-300 text-blue-500 focus:ring-blue-400" />
+            <span className="text-xs text-gray-600">{t('host:batchSwitchModel.restoreOriginal')} <span className="text-gray-300">{t('host:batchSwitchModel.restoreOriginalHint')}</span></span>
+          </label>
+        </div>
         <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
           <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.cancel')}</button>
-          <button onClick={() => selected && onConfirm(selected)} disabled={!selected}
+          <button onClick={() => selected && onConfirm(selected, restoreOriginal)} disabled={!selected}
             className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-50">{t('button.confirm')}</button>
         </div>
       </div>
@@ -216,10 +251,11 @@ function ImportModal({ android, backups, onConfirm, onClose }: {
   )
 }
 
-// 备份列表弹窗（查看 + 删除）
-function BackupListModal({ backups, onDelete, onClose }: { backups: BackupItem[]; onDelete: (name: string) => void; onClose: () => void }) {
+// 备份列表弹窗（查看 + 下载 + 删除）
+function BackupListModal({ backups, downloading, onDelete, onDownload, onClose }: { backups: BackupItem[]; downloading: string; onDelete: (name: string) => void; onDownload: (name: string) => void; onClose: () => void }) {
   const { t } = useTranslation()
   const rootRef = useRef<HTMLDivElement>(null)
+  const [downloadTarget, setDownloadTarget] = useState<string | null>(null)
   useModalEnter(rootRef)
   return (
     <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef} onClick={onClose}>
@@ -234,12 +270,36 @@ function BackupListModal({ backups, onDelete, onClose }: { backups: BackupItem[]
           ) : backups.map(b => (
             <div key={b.name} className="flex items-center justify-between px-3 py-2 border border-gray-100 rounded-lg hover:bg-gray-50">
               <span className="text-sm text-gray-700 truncate">{b.name}</span>
-              <button onClick={() => onDelete(b.name)} className="p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded" title={t('backup:phoneModel.delete')}>
-                <Trash2 size={14} />
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <button onClick={() => setDownloadTarget(b.name)} disabled={downloading === b.name}
+                  className="p-1 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded disabled:opacity-50" title={t('backup:phoneModel.download')}>
+                  {downloading === b.name ? <RefreshCw size={14} className="animate-spin" /> : <Download size={14} />}
+                </button>
+                <button onClick={() => onDelete(b.name)} className="p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded" title={t('backup:phoneModel.delete')}>
+                  <Trash2 size={14} />
+                </button>
+              </div>
             </div>
           ))}
         </div>
+        {downloadTarget && (
+          <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-[60] modal-overlay" onClick={() => setDownloadTarget(null)}>
+            <div className="bg-white rounded-lg shadow-xl w-[340px] modal-content" onClick={e => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b border-gray-100">
+                <h2 className="text-base font-semibold text-gray-800">{t('backup:phoneModel.downloadTitle')}</h2>
+              </div>
+              <div className="p-5">
+                <p className="text-sm text-gray-700 truncate">{downloadTarget}</p>
+                <p className="text-xs text-gray-400 mt-2 leading-relaxed">{t('backup:phoneModel.downloadHint')}</p>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
+                <button onClick={() => setDownloadTarget(null)} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.cancel')}</button>
+                <button onClick={() => { onDownload(downloadTarget); setDownloadTarget(null) }}
+                  className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">{t('backup:phoneModel.download')}</button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )

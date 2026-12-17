@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/moyunteng/myt/internal/config"
 )
@@ -24,6 +25,7 @@ type Service struct {
 	sdkPwdMu sync.RWMutex
 }
 
+// NewService 创建投屏服务。
 func NewService(cm *config.Manager) *Service {
 	return &Service{
 		configMgr:   cm,
@@ -38,10 +40,16 @@ func (s *Service) SetSdkPasswordProvider(fn func(deviceID string) string) {
 	s.sdkPwdMu.Unlock()
 }
 
-// isV2Mode 当前部署模式是否 v2（configMgr 注入即可读，无需额外接线）。
-func (s *Service) isV2Mode() bool {
-	return s.configMgr.GetDeployMode() == "v2"
-}
+// v2Mode V2 部署模式标志（SetV2Mode 由 setup 装配注入）。
+// 共享包不读模式字符串：模式语义变化只改装配点一处。
+var v2Mode atomic.Bool
+
+// SetV2Mode 注入 V2 部署模式标志（setup 装配，模式切换时同步更新；
+// 对齐 maintenance.SetPanelV2Mode 的注入手法）。
+func SetV2Mode(enabled bool) { v2Mode.Store(enabled) }
+
+// isV2Mode 读注入的 V2 模式标志。
+func isV2Mode() bool { return v2Mode.Load() }
 
 func (s *Service) sdkPassword(deviceID string) string {
 	s.sdkPwdMu.RLock()
@@ -98,10 +106,12 @@ func (s *Service) startProjectionInternal(ref SlotRef, cfg ProjectionConfig) err
 	s.projections[key] = proj
 	s.mu.Unlock()
 
-	// 窗口退出后自动从 map 中移除
+	// 窗口退出后自动从 map 中移除（校验指针匹配，避免快速重启同槽位时旧进程退出误删新窗口）
 	proj.SetOnExit(func(exitCode int, failed bool, cfg *ProjectionConfig) {
 		s.mu.Lock()
-		delete(s.projections, key)
+		if s.projections[key] == proj {
+			delete(s.projections, key)
+		}
 		s.mu.Unlock()
 		log.Printf("[screencast] projection auto-removed: %s", key)
 		if s.onExit != nil {
@@ -125,7 +135,7 @@ func WithDeviceIdentifier(title, ip string) string {
 }
 
 // projectionBaseTitle 计算投屏窗口基础标题：备注优先，其次云机名称短名
-//（ContainerDisplayName：`1793348153001_6_1` → `1`，规则对齐前端 containerDisplayName）。
+// （ContainerDisplayName：`1793348153001_6_1` → `1`，规则对齐前端 containerDisplayName）。
 func (s *Service) projectionBaseTitle(android config.AndroidInfo) string {
 	if note := s.configMgr.GetAndroidNote(android.ID); note != "" {
 		return note
@@ -150,7 +160,7 @@ func (s *Service) StartMatrixProjectionWindow(ref SlotRef, android config.Androi
 		cfg.SdkPassword = s.sdkPassword(android.DeviceID)
 	}
 	// V2 主机无 8000 SDK：安装命令走 81 and_api/v1/shell（播放器 sdkExec 按 V2Mode 分支）
-	cfg.V2Mode = s.isV2Mode()
+	cfg.V2Mode = isV2Mode()
 	// 合并额外配置
 	cfg.CtrlList = extra.CtrlList
 	cfg.AllCtrlList = extra.AllCtrlList
@@ -193,7 +203,9 @@ func (s *Service) StartMatrixProjectionWindow(ref SlotRef, android config.Androi
 
 	proj.SetOnExit(func(exitCode int, failed bool, cfg *ProjectionConfig) {
 		s.mu.Lock()
-		delete(s.projections, key)
+		if s.projections[key] == proj {
+			delete(s.projections, key)
+		}
 		s.mu.Unlock()
 		log.Printf("[screencast] matrix projection auto-removed: %s", key)
 		if s.onExit != nil {
@@ -245,6 +257,13 @@ func (s *Service) GetRunningCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.projections)
+}
+
+// UpdateProjectionTitleForInstance 按实例信息重算标题并更新投屏窗口
+// （切换云机/开机后调用）。标题规则与启动时一致（projectionBaseTitle +
+// 设备标识后缀），避免两处规则漂移。
+func (s *Service) UpdateProjectionTitleForInstance(ref SlotRef, instance config.AndroidInfo) {
+	s.UpdateProjectionTitle(ref, WithDeviceIdentifier(s.projectionBaseTitle(instance), instance.IP))
 }
 
 // UpdateProjectionTitle 实时更新投屏窗口标题

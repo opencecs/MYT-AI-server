@@ -1,7 +1,9 @@
+// 域名规则编辑器（shared 收编版）。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Plus } from 'lucide-react'
-import { showToast } from '../../../components/Toast'
+import { showToast } from '../../../components/ui/Toast'
 import { DomainRule, rulePlaceholder, parseDomainRule, sniffIpPrefix, RulePrefixCell } from './VpcDomainShared'
 import PrefixBadge from './PrefixBadge'
 

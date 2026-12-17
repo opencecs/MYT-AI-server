@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moyunteng/myt/internal/config"
+	"github.com/moyunteng/myt/internal/util"
 )
 
 // --- V4（tobox_player）8088 REST 客户端 ---
@@ -36,6 +37,11 @@ const (
 	opTimeout = 60 * time.Second
 	// listTimeout 列表超时：聚合多后端，单后端不可达时服务端会跳过（可能慢几秒）
 	listTimeout = 20 * time.Second
+	// infoTimeout /info 超时：纯本机元数据查询，5s 足够
+	infoTimeout = 5 * time.Second
+	// selfUpgradeTimeout /self/upgrade 同步超时：设备端要下载 SDK zip（~8MB，
+	// 外网速率不可控）+ 三件套校验 + 热替换，给 5min 余量
+	selfUpgradeTimeout = 5 * time.Minute
 	// maxRespSize 响应体读取上限（实例多时列表几十 KB，防异常大包）
 	maxRespSize = 8 << 20
 )
@@ -43,8 +49,9 @@ const (
 // Instance V4 实例信息（GET /android 的 instances 元素，字段见 api.json
 // tobox_player.api.instance.v1.InstanceInfo）。
 //
-// cast_port / control_port 是宿主机 loopback 内部端口，外部播放器走全局
-// 9901/9905 + 握手行，不能直接连——此处仅落库备查。
+// cast_port / control_port 是宿主机 loopback 内部端口，外部播放器不能直接连——
+// 此处仅落库备查。外部连接端口见 HostPorts（云机实例由 host_ports 下发；非云机
+// host_ports=null，回落固定端口，见 CastPortsByInstance）。
 type Instance struct {
 	// Backend 实例所属后端名（列表始终标注；不同后端可有同名 id）
 	Backend string `json:"backend"`
@@ -60,10 +67,19 @@ type Instance struct {
 	CastPort    int32 `json:"cast_port"`
 	ControlPort int32 `json:"control_port"`
 
+	// HostPorts host 侧映射端口（host_ports，云机实例才有；nil=非云机/旧 SDK）。
+	// 播放器直连端口来源，见 CastPortsByInstance。
+	HostPorts *HostPorts `json:"host_ports,omitempty"`
+
 	CPUCores   int32 `json:"cpu_cores"`
 	MemoryMB   int32 `json:"memory_mb"`
 	DiskMB     int32 `json:"disk_mb"`
 	DiskUsedMB int32 `json:"disk_used_mb"`
+
+	// 实例镜像文件绝对路径（tebox-api 旧版不返回则为空）
+	SystemImage    string `json:"system_image"`
+	VendorImage    string `json:"vendor_image"`
+	InitramfsImage string `json:"initramfs_image"`
 }
 
 // ListResult GET /android 的 data 结构
@@ -93,7 +109,7 @@ type InstanceClient struct {
 	http     *http.Client
 }
 
-// NewInstanceClient 创建客户端。host 形如 "10.10.2.142" 或 "10.10.2.142:8088"；
+// NewInstanceClient 创建客户端。host 形如 "192.0.2.142" 或 "192.0.2.142:8088"；
 // user/password 为空时用默认 admin/myt。
 func NewInstanceClient(host, user, password string) *InstanceClient {
 	if user == "" {
@@ -135,6 +151,66 @@ func (c *InstanceClient) List(ctx context.Context) (*ListResult, error) {
 	}
 	if res.Instances == nil {
 		res.Instances = []Instance{}
+	}
+	return &res, nil
+}
+
+// SdkInfo GET /info 的 data 结构（包含四合一基座版本与镜像信息 + SDK 版本与实例总数）。
+// 命名避开 client.go 的 Info（/health 探测结果）。
+type SdkInfo struct {
+	Version       int    `json:"version"`                 // SDK 版本号（整型递增，与 myt-sdk-go 同体系）
+	BaseVersion   string `json:"baseVersion,omitempty"`   // 四合一基座版本号（与发布站 version 对齐，如 1.0.1）
+	BaseImage     string `json:"baseImage,omitempty"`     // 当前 tebox 基座容器使用的镜像引用
+	BaseImageId   string `json:"baseImageId,omitempty"`   // 当前 tebox 基座镜像短摘要（12 位）
+	InstanceCount int    `json:"instanceCount"`           // 该 tebox 上的实例总数（tebox 不可达时为 0）
+}
+
+// GetInfo 查询 SDK 服务信息（GET /info，Basic Auth）。
+func (c *InstanceClient) GetInfo(ctx context.Context) (*SdkInfo, error) {
+	body, err := c.do(ctx, http.MethodGet, "/info", nil, infoTimeout)
+	if err != nil {
+		return nil, err
+	}
+	data, err := unwrapEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	var res SdkInfo
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &res); err != nil {
+			return nil, fmt.Errorf("/info 响应解析失败: %w", err)
+		}
+	}
+	return &res, nil
+}
+
+// SelfUpgradeResult POST /self/upgrade 的 data 结构。
+type SelfUpgradeResult struct {
+	Upgraded    bool   `json:"upgraded"`   // false = 远端版本不高于本地，已是最新
+	Current     int    `json:"current"`    // 本地当前版本号（升级前快照）
+	Latest      int    `json:"latest"`     // newapi 上的最新版本号
+	NewVersion  int    `json:"newVersion"` // 升级后的版本号（未升级时等于 current）
+	RestartHint string `json:"restartHint,omitempty"`
+}
+
+// SelfUpgrade 触发 SDK 自更新（POST /self/upgrade）：设备端从 newapi tebox_sdk
+// 拉最新包校验后热替换自身二进制，进程 2s 后退出由守护脚本拉起新版本。
+// 同步执行（下载+校验+替换，可达数分钟）。要求设备 selfupdate.enabled=true
+// 且 /self/* 独立凭据匹配（默认 admin/myt），否则 403/401 明确报错——不写兜底。
+func (c *InstanceClient) SelfUpgrade(ctx context.Context) (*SelfUpgradeResult, error) {
+	body, err := c.do(ctx, http.MethodPost, "/self/upgrade", map[string]any{}, selfUpgradeTimeout)
+	if err != nil {
+		return nil, err
+	}
+	data, err := unwrapEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	var res SelfUpgradeResult
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &res); err != nil {
+			return nil, fmt.Errorf("/self/upgrade 响应解析失败: %w", err)
+		}
 	}
 	return &res, nil
 }
@@ -276,44 +352,26 @@ func (c *InstanceClient) do(ctx context.Context, method, path string, payload an
 }
 
 // unwrapEnvelope 解开 {code,message,data} 外壳：code!=0 视为业务失败。
+// 判定逻辑统一收敛到 util.ParseEnvelope（V4 约定：成功 code 仅 0、空体成功、
+// 无 code 字段当数据体）。
 func unwrapEnvelope(body []byte) (json.RawMessage, error) {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return nil, nil // 空体视为成功（部分操作无 data）
-	}
-	var env apiEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, fmt.Errorf("响应不是合法 JSON: %w", err)
-	}
-	if len(env.Code) == 0 {
-		// 无 code 字段：直接当数据体返回（兼容非标准响应）
-		return body, nil
-	}
-	var code any
-	_ = json.Unmarshal(env.Code, &code)
-	if !isZeroCode(code) {
-		return nil, fmt.Errorf("接口返回错误: code=%v message=%s", code, env.Message)
+	env, err := util.ParseEnvelope(body, util.EnvelopeOpts{
+		OKCodes:      []int{0},
+		NoCodeIsData: true,
+		EmptyBodyOK:  true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("接口返回错误: %w", err)
 	}
 	return env.Data, nil
 }
 
-// envelopeMessage 从错误响应体提取 message（解析失败返回空）
+// envelopeMessage 从错误响应体提取 message（解析失败返回空）。
+// util.ParseEnvelope 对空体/坏 JSON 报错，这里只要消息——用宽松路径单独解。
 func envelopeMessage(body []byte) string {
 	var env apiEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return ""
 	}
 	return env.Message
-}
-
-// isZeroCode code 是否表示成功（0 或 "0"）
-func isZeroCode(code any) bool {
-	switch v := code.(type) {
-	case float64:
-		return v == 0
-	case string:
-		return v == "0" || v == ""
-	case nil:
-		return true
-	}
-	return false
 }

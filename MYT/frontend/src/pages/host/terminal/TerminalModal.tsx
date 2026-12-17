@@ -3,10 +3,10 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { isMac } from '../../../utils/platform'
+import { isMac } from '../../../utils/auth/platform'
 import '@xterm/xterm/css/xterm.css'
 import { useTerminalSession } from './useTerminalSession'
-import { useDraggable } from '../../../hooks/useDraggable'
+import { useDraggable } from '../../../hooks/ui/anim/useDraggable'
 
 // 终端悬浮窗（唯一实现，local / public / v2 / v4 共用同一套 UI）。
 // 数据源由 useTerminalSession 按模式切换：
@@ -52,6 +52,7 @@ let zCounter = 40
 const Z_MAX = 49
 const nextZ = () => (zCounter < Z_MAX ? ++zCounter : zCounter)
 
+/** 终端弹窗（xterm.js + WS shell）：容器/主机终端会话管理。 */
 function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV4 = false, initialX, initialY, onClose }: Props) {
   const { t } = useTranslation()
   const termRef = useRef<HTMLDivElement>(null)
@@ -59,11 +60,20 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
   const fitAddonRef = useRef<FitAddon | null>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  // xterm/fitAddon 就绪标记：就绪前 useTerminalSession 不建连（建连时才能拿到真实尺寸）
+  const [termReady, setTermReady] = useState(false)
+  const termReadyRef = useRef(false)
+  termReadyRef.current = termReady
+  // connected 后延迟补发 resize 的 timer id（见下方 connected effect 注释）
+  const resizeTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+  // 标题栏尺寸指示器：实时展示 xterm 实际 cols×rows（诊断 PTY 与 xterm 失配用）
+  const [termDims, setTermDims] = useState<{ cols: number; rows: number } | null>(null)
 
   // 终端尺寸（WS 登录后 / ADB 会话建立后首次同步用）
   const getSize = useCallback(() => {
     const dims = fitAddonRef.current?.proposeDimensions()
-    return dims ? { cols: dims.cols, rows: dims.rows } : null
+    // 0 值（容器宽 0 时 propose 返回 0×0 而非抛错）视为无效，源头拦截不发 resize
+    return dims && dims.cols > 0 && dims.rows > 0 ? { cols: dims.cols, rows: dims.rows } : null
   }, [])
 
   // 输出写入 xterm（传输层回调）
@@ -74,7 +84,7 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
   // 连接断开/出错后关闭弹窗（延迟由 hook 控制，与原实现一致）
   const onClosed = useCallback(() => onCloseRef.current(), [])
 
-  const session = useTerminalSession({ isV2, isV4, deviceID: deviceIP, containerName, getSize, onOutput, onClosed })
+  const session = useTerminalSession({ isV2, isV4, deviceID: deviceIP, containerName, getSize, onOutput, onClosed, enabled: termReady })
 
   useEffect(() => {
     if (!termRef.current) return
@@ -86,7 +96,7 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
         background: '#1e1e1e',
         foreground: '#cccccc',
         cursor: '#cccccc',
-        selection: '#444444',
+        selectionBackground: '#444444',
         selectionForeground: '#ffffff',
         black: '#000000',
         red: '#ff4747',
@@ -107,17 +117,22 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
       },
       allowProposedApi: true,
       disableStdin: false,
-      rendererType: 'canvas',
     })
 
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(termRef.current)
-    fitAddon.fit()
+    try {
+      fitAddon.fit()
+    } catch { /* 容器尺寸为 0 时 fit 可能抛错，忽略 */ }
+    setTermDims({ cols: term.cols, rows: term.rows })
     term.focus()
 
     terminalInstance.current = term
     fitAddonRef.current = fitAddon
+    // fit 得到真实非零尺寸才放行会话建连；浮窗进场动画期间容器仍为 0 时，
+    // 由 ResizeObserver 回调里首次拿到非零尺寸时再放行（同值 set 无害，不重复处理）
+    if (term.cols > 0 && term.rows > 0) setTermReady(true)
 
     // 复制支持
     term.onSelectionChange(() => {
@@ -141,11 +156,14 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
         event.stopPropagation()
         navigator.clipboard.readText().then(text => {
           if (text) {
+            // 零宽字符清洗后走 xterm 粘贴机制（term.paste）：按 bracketedPasteMode
+            // 自动包裹 CSI 200~/201~，与 Ctrl+Shift+V/右键粘贴行为统一——
+            // 设备端 readline 收到完整粘贴块，多行不再逐行立即执行
             const clean = text
               .replace(/[\u200B\u200C\u200D\uFEFF\u00A0]/g, '')
               .replace(/\r\n/g, '\n')
               .replace(/\r/g, '\n')
-            if (clean) session.write(clean)
+            if (clean) term.paste(clean)
           }
         }).catch(() => {})
         return false
@@ -166,11 +184,23 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
     })
 
     // fit + PTY 尺寸同步（window resize / 容器 ResizeObserver 共用）
+    // fit 在容器宽 0 或 display:none 瞬间可能抛错——抛错时 xterm 尺寸未更新，
+    // 直接 return 不发 session.resize，避免把旧值发出造成 PTY 与 xterm 失配
     const doFit = () => {
-      if (fitAddonRef.current && terminalInstance.current) {
-        fitAddonRef.current.fit()
-        session.resize(terminalInstance.current.cols, terminalInstance.current.rows)
+      const f = fitAddonRef.current
+      const term = terminalInstance.current
+      if (!f || !term) return
+      try {
+        f.fit()
+      } catch {
+        return
       }
+      // fit 成功但算出 0（容器宽 0 的中间帧）：不发 resize、不更新指示器，
+      // 也不放行建连（等布局稳定后的非零 fit）
+      if (term.cols === 0 || term.rows === 0) return
+      setTermDims({ cols: term.cols, rows: term.rows })
+      session.resize(term.cols, term.rows)
+      if (term.cols > 0 && term.rows > 0 && !termReadyRef.current) setTermReady(true)
     }
     const handleResize = () => doFit()
     window.addEventListener('resize', handleResize)
@@ -187,20 +217,55 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
       try { term.dispose() } catch {}
       terminalInstance.current = null
       fitAddonRef.current = null
+      // 会话设备/容器切换时 xterm 重建，先收回就绪标记让 hook effect 停止建连，
+      // 待新 xterm fit 后重新放行
+      setTermReady(false)
     }
     // session 的 write/resize 是稳定引用；设备/容器切换由 hook 内部重建连接
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceIP, containerName])
 
   // 会话建立后同步一次真实终端尺寸：hook 的 effect 先于本组件 xterm 初始化执行，
-  // 建立连接时拿到的尺寸可能是初始化前的默认值（80x24），这里按实际尺寸校正 PTY
+  // 建立连接时拿到的尺寸可能是初始化前的默认值（80x24），这里按实际尺寸校正 PTY。
+  //
+  // 另外补发两次延迟 resize（400ms / 1000ms）：远端 shell（如 Android mksh）的
+  // readline 在进程启动时读取 PTY 尺寸，connected 时设备端 shell 可能刚 exec
+  // 甚至未启动——此刻发出的 resize 帧（或其触发的 SIGWINCH）会被丢掉，尺寸更新
+  // 只落在内核 PTY，shell 仍按旧宽度重绘（↑ 调历史折行错位、backspace 回显异常）。
+  // 之后用户若不拉伸浮窗就再无 resize 触发，故在 shell 完全启动后再补发；
+  // session.resize 无条件发帧（hook 内无去重短路），重复同值帧无害且必达内核。
   useEffect(() => {
     if (session.status !== 'connected') return
     const term = terminalInstance.current
     if (!term || !fitAddonRef.current) return
-    fitAddonRef.current.fit()
+    try {
+      fitAddonRef.current.fit()
+    } catch { /* 同 doFit：fit 抛错时不发 resize，避免旧值外发 */ }
+    if (term.cols === 0 || term.rows === 0) return
+    setTermDims({ cols: term.cols, rows: term.rows })
     session.resize(term.cols, term.rows)
-  }, [session.status, session.resize])
+    const timers = resizeTimersRef.current
+    timers.forEach(clearTimeout)
+    timers.length = 0
+    const resend = () => {
+      const t = terminalInstance.current
+      const f = fitAddonRef.current
+      if (!t || !f) return
+      try {
+        f.fit()
+      } catch { return }
+      if (t.cols === 0 || t.rows === 0) return
+      setTermDims({ cols: t.cols, rows: t.rows })
+      session.resize(t.cols, t.rows)
+    }
+    timers.push(setTimeout(resend, 400))
+    timers.push(setTimeout(resend, 1000))
+    // 会话切换（deviceIP/containerName 变化）或组件卸载时清掉未触发的补发
+    return () => {
+      timers.forEach(clearTimeout)
+      timers.length = 0
+    }
+  }, [session.status, session.resize, deviceIP, containerName])
 
   // ---- 浮窗定位/拉伸/置顶 ----
   const panelRef = useRef<HTMLDivElement>(null)
@@ -297,6 +362,7 @@ function TerminalModal({ deviceIP, containerName, displayName, isV2 = false, isV
             {session.status === 'connected' && <span className="text-xs text-green-400">{t('host:terminal.connected')}</span>}
             {session.status === 'disconnected' && <span className="text-xs text-red-400">{t('host:terminal.disconnected')}</span>}
             {session.status === 'error' && <span className="text-xs text-red-400">{session.error || t('host:terminal.connectionFailed')}</span>}
+            {termDims && <span className="text-[10px] text-gray-500 font-mono" title="xterm cols×rows">{termDims.cols}×{termDims.rows}</span>}
           </div>
           <button onMouseDown={e => e.stopPropagation()} onClick={onClose}
             className="px-3 py-0.5 text-xs text-gray-400 border border-[#555] rounded hover:bg-red-500 hover:text-white hover:border-red-500 transition-colors">

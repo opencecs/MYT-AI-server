@@ -1,10 +1,12 @@
+// 坑位机选择弹窗（备份目标多选）。
+
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X, Smartphone } from 'lucide-react'
 import { AndroidInfo } from '../../../types/index'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
-import { statusBadge } from '../../host/components/slotDetail/slotViewUtils'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import { statusBadge } from '../../host/components/slot/detail/slotViewUtils'
 
 interface Props {
   slot: number

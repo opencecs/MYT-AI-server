@@ -1,22 +1,25 @@
-import { useState, useEffect, useRef, useLayoutEffect } from 'react'
-import { createPortal } from 'react-dom'
+// 创建云机弹窗（V3 容器/模拟器 + v2 主机）。
+
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import Select from '../../../components/Select'
+import Select from '../../../components/ui/Select'
 import type { DeviceState, SlotExpiry } from '../../../types/index'
-import { useDeployMode } from '../../../hooks/useDeployMode'
-import { getDeviceId } from '../../../utils/deviceId'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../../utils/device/deviceId'
 import { useCreateInstanceForm } from './useCreateInstanceForm'
 import { useDerivedState } from './lib/useCreateInstanceDerived'
 import { useCreateInstanceData } from './useCreateInstanceData'
 import { useCreateInstance } from './useCreateInstance'
-import { useSlotMemory } from '../../../hooks/useSlotMemory'
-import { useSuperSdkInstall } from '../../../hooks/useSuperSdkInstall'
-import { DNS_OPTIONS, SANDBOX_OPTIONS, resolutionOptions, inputCls, labelCls, formatOsVer, toggleCls, toggleDotCls, type DisplayMirror } from './lib/CreateInstanceConstants'
+import { useSlotMemory } from '../../../hooks/slots/useSlotMemory'
+import { useFormMemoryRestore } from './lib/useFormMemoryRestore'
+import { DNS_OPTIONS, SANDBOX_OPTIONS, resolutionOptions, inputCls, labelCls, toggleCls, toggleDotCls } from './lib/CreateInstanceConstants'
 import { CountryAndBridge } from './parts/CountryAndBridge'
 import { NetworkSection, VpcSection, CustomResolutionFields, ContainerToggleOptions } from './parts/ContainerFormFields'
 import { SlotPicker } from './parts/SlotPicker'
 import { CreateProgress, SlotConfirmDialog } from './parts/CreateDialogParts'
-import { useModalEnter, useDropdownEnter } from '../../../hooks/useModalAnimation'
+import { CreateImageDropdown } from './parts/CreateImageDropdown'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
+import { useNavigation } from '../../../hooks/ui/useNavigation'
 
 interface Props {
   device: DeviceState
@@ -29,8 +32,10 @@ interface Props {
 type F = ReturnType<typeof useCreateInstanceForm>
 type D = ReturnType<typeof useDerivedState>
 
+/** 创建云机弹窗（V3 容器/模拟器 + v2 主机）：表单 + 坑位选择 + 任务队列化创建。 */
 function CreateInstanceModal({ device, slotExpiry, defaultSlot, onClose, onCreated }: Props) {
   const { t } = useTranslation()
+  const navigate = useNavigation()
   const { mode } = useDeployMode()
   const isV2 = mode === 'v2'
   const deviceId = getDeviceId(device, mode)
@@ -40,28 +45,39 @@ function CreateInstanceModal({ device, slotExpiry, defaultSlot, onClose, onCreat
   useCreateInstanceData(form, deviceId, device.device_id, device.ip)
   // 「坑位记忆」开关（设置页）：开启时表单默认回填上一次创建选择的坑位
   const [slotMemoryEnabled] = useSlotMemory()
-  // v2 准入放宽：主机未装超级 SDK（81 缺失）时创建不可用——横幅引导一键安装，
-  // 提交任务队列后关闭弹窗（onInstalled 回调），安装完成 devicelist:updated
-  // 回流翻转 super_sdk_ready，用户重进即拿到全新数据（避免与弹窗内的多份 81
-  // 数据加载竞态）
-  const { install: installSuperSdk } = useSuperSdkInstall(onClose)
-  const needSuperSdk = isV2 && device.super_sdk_ready === false
-  const derived = useDerivedState(form, device.device_type, slotExpiry, defaultSlot, device.device_name, device.ip, slotMemoryEnabled)
+  // v2 创建容器与容器列表均已直连主机 2375 Docker API，不再依赖 81 超级 SDK，
+  // 无需因 super_sdk_ready === false 锁死创建按钮。
+  const derived = useDerivedState(form, device.device_type, slotExpiry, defaultSlot, device.device_name, slotMemoryEnabled, device.host_type)
+  // 表单记忆回填（非坑位字段；坑位走 derived 的坑位 effect，defaultSlot 优先）
+  useFormMemoryRestore(form, device.ip, isV2, slotMemoryEnabled, derived.displayMirrors, derived.filteredModels)
   const { handleCreate, handleClose, canCreate } = useCreateInstance({ form, derived, device, deviceId, onCreated, onClose })
+
+  // ===== 购买提醒横幅（只提醒不拦截，2026-11-21）：照 needSuperSdk 模板 =====
+  // 条件①未购买：bind_status 严格 === 0（可选字段/undefined 跳过——未登录无数据不算未购买）
+  // 条件②已勾选坑位过期：expiryMap state===2（state=1 即将到期已有提交时 SlotConfirmDialog 覆盖）
+  // 两条并存只显示未购买（合并为一条，视觉干净）；host/maintenance 两条创建路径共用本弹窗。
+  const unbound = device.bind_status === 0
+  const expiredSlots = form.selectedSlots.filter(idx => derived.expiryMap.get(idx)?.state === 2)
+  const buyReminder = unbound
+    ? { text: t('host:create.buyReminderUnbound') }
+    : expiredSlots.length > 0
+      ? { text: t('host:create.buyReminderExpired', { slots: expiredSlots.join(', ') }) }
+      : null
 
   const rootRef = useRef<HTMLDivElement>(null)
   useModalEnter(rootRef)
   return (
     <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[760px] max-h-[85vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <Header device={device} anySlotHasRunning={derived.anySlotHasRunning} onClose={onClose} />
-        {needSuperSdk && (
+      <div className="bg-white rounded-lg shadow-xl w-[920px] max-h-[85vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
+        <Header device={device} anySlotHasRunning={derived.anySlotHasRunning} onClose={handleClose} />
+        {/* 购买提醒横幅：未购买/勾选实例已过期——右侧「去授权页」跳转，只提醒不拦截 */}
+        {buyReminder && (
           <div className="mx-6 mt-3 mb-1 flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 text-xs text-amber-700">
-            <span className="flex-1">{t('host:superSdk.createBlocked')}</span>
-            <button onClick={() => void installSuperSdk(device)}
+            <span className="flex-1">{buyReminder.text}</span>
+            <button onClick={() => { onClose(); navigate('payment') }}
               className="shrink-0 px-2.5 py-1 rounded-md bg-blue-600 text-white text-xs font-medium
-                hover:bg-blue-700 disabled:opacity-50 transition-colors">
-              {t('host:superSdk.install')}
+                hover:bg-blue-700 transition-colors">
+              {t('host:confirm.bindPrompt.goPayment')}
             </button>
           </div>
         )}
@@ -73,13 +89,14 @@ function CreateInstanceModal({ device, slotExpiry, defaultSlot, onClose, onCreat
         </div>
         {form.error && <div className="mx-6 mb-2 text-xs text-red-500 bg-red-50 p-2 rounded-lg">{form.error}</div>}
         <CreateProgress form={form} />
-        <Footer form={form} handleCreate={handleCreate} handleClose={handleClose} canCreate={canCreate && !needSuperSdk} />
+        <Footer form={form} handleCreate={handleCreate} handleClose={handleClose} canCreate={canCreate} />
       </div>
-      {form.slotConfirm && <SlotConfirmDialog form={form} />}
+      {form.slotConfirm && <SlotConfirmDialog form={form} onCloseForNavigate={onClose} />}
     </div>
   )
 }
 
+/** 弹窗头：设备标识 + 坑位运行提示 + 关闭按钮。 */
 function Header({ device, anySlotHasRunning, onClose }: { device: DeviceState; anySlotHasRunning: boolean; onClose: () => void }) {
   const { t } = useTranslation()
   return (
@@ -96,6 +113,7 @@ function Header({ device, anySlotHasRunning, onClose }: { device: DeviceState; a
   )
 }
 
+/** 数据加载失败提示条（镜像/机型列表部分失败仍可用）。 */
 function LoadErrors({ errors }: { errors: string[] }) {
   const { t } = useTranslation()
   return <div className="mx-6 mt-2 text-xs text-amber-700 bg-amber-50 p-2 rounded-lg">{t('host:create.loadErrors', { errors: errors.join(', ') })}</div>
@@ -105,6 +123,7 @@ const tabCls = 'flex-1 text-center text-xs py-1.5 cursor-pointer transition-colo
 const tabActiveCls = 'text-blue-600 border-b-2 border-blue-500 font-medium'
 const tabInactiveCls = 'text-gray-400 hover:text-gray-600 border-b-2 border-transparent'
 
+/** 创建类型切换 Tab（模拟器/容器）；v2 固定容器不渲染。 */
 function CreateTypeTab({ form }: { form: F }) {
   const { t } = useTranslation()
   return (
@@ -115,6 +134,7 @@ function CreateTypeTab({ form }: { form: F }) {
   )
 }
 
+/** 表单左栏：名称/DNS/沙箱/分辨率/镜像/机型/网络/开关项，按创建类型裁剪。 */
 function FormFields({ form, derived, isV2 }: { form: F; derived: D; isV2: boolean }) {
   const { t } = useTranslation()
   const isSimulator = form.createType === 'simulator'
@@ -166,7 +186,7 @@ function FormFields({ form, derived, isV2 }: { form: F; derived: D; isV2: boolea
       </div>
       <ResolutionAndVersion form={form} isSimulator={isSimulator} />
       {form.resolution === 'custom' && <CustomResolutionFields form={form} />}
-      <MirrorSelect form={form} derived={derived} />
+      <MirrorSelect form={form} derived={derived} isV2={isV2} />
       {isV2 && (
         // v2 表单对齐 V2 Web：安全模式（enforce）开关——81 create 的 enforce 参数
         <label className="flex items-center gap-2 cursor-pointer w-fit">
@@ -175,6 +195,14 @@ function FormFields({ form, derived, isV2 }: { form: F; derived: D; isV2: boolea
         </label>
       )}
       {isSimulator && <ModelSelect form={form} derived={derived} />}
+      {isSimulator && form.modelKind === 'local' && (
+        <div className="grid grid-cols-2 gap-3">
+          <KeepCard checked={form.keepIdentity} onToggle={() => form.setKeepIdentity(!form.keepIdentity)}
+            title={t('host:create.keepIdentity')} hint={t('host:create.keepIdentityHint')} />
+          <KeepCard checked={form.keepMac} onToggle={() => form.setKeepMac(!form.keepMac)}
+            title={t('host:create.keepMac')} hint={t('host:create.keepMacHint')} />
+        </div>
+      )}
       {isSimulator && <CountryAndBridge form={form} />}
       {isSimulator && <ToggleOptions form={form} />}
       {!isSimulator && !isV2 && <NetworkSection form={form} />}
@@ -184,6 +212,7 @@ function FormFields({ form, derived, isV2 }: { form: F; derived: D; isV2: boolea
   )
 }
 
+/** 分辨率选择 + 创建数量（数量上限与坑位数联动）。 */
 function ResolutionAndVersion({ form, isSimulator }: { form: F; isSimulator: boolean }) {
   const { t } = useTranslation()
   return (
@@ -200,16 +229,18 @@ function ResolutionAndVersion({ form, isSimulator }: { form: F; isSimulator: boo
   )
 }
 
-function MirrorSelect({ form, derived }: { form: F; derived: D }) {
+/** 镜像选择器（含本地/在线/自定义镜像，版本过滤由派生层完成）。 */
+function MirrorSelect({ form, derived, isV2 }: { form: F; derived: D; isV2: boolean }) {
   const { t } = useTranslation()
   return (
-    <MirrorDropdown
+    <CreateImageDropdown
       value={form.selectedImage}
       onChange={v => form.setSelectedImage(v)}
       mirrors={derived.displayMirrors}
       hasLoadError={form.loadErrors.includes(t('host:create.errLocalImage'))}
       customUrl={form.customImageUrl}
       onCustomUrlChange={form.setCustomImageUrl}
+      isV2={isV2}
       androidVersion={form.androidVersion}
       onAndroidVersionChange={form.setAndroidVersion}
       availableVersions={derived.availableVersions}
@@ -218,114 +249,7 @@ function MirrorSelect({ form, derived }: { form: F; derived: D }) {
   )
 }
 
-function MirrorDropdown({ value, onChange, mirrors, hasLoadError, customUrl, onCustomUrlChange, androidVersion, onAndroidVersionChange, availableVersions, versionMirrorCount }: {
-  value: string
-  onChange: (url: string) => void
-  mirrors: DisplayMirror[]
-  hasLoadError: boolean
-  customUrl: string
-  onCustomUrlChange: (v: string) => void
-  androidVersion: string
-  onAndroidVersionChange: (v: string) => void
-  availableVersions: string[]
-  versionMirrorCount: Record<string, number>
-}) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
-  const panelRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState({ top: 0, left: 0, width: 0 })
-  const { t } = useTranslation()
-  useDropdownEnter(panelRef, open)
-
-  useEffect(() => {
-    if (!open) return
-    const handler = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node) && panelRef.current && !panelRef.current.contains(e.target as Node)) setOpen(false)
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [open])
-
-  useLayoutEffect(() => {
-    if (!open || !ref.current) return
-    const panelW = 480, panelH = 224
-    const update = () => {
-      const rect = ref.current!.getBoundingClientRect()
-      const spaceBelow = window.innerHeight - rect.bottom
-      const top = spaceBelow < panelH + 8 ? rect.top - panelH - 4 : rect.bottom + 4
-      // 左右两栏需宽面板；超出右边时右对齐避免溢出屏幕
-      let left = rect.left
-      if (left + panelW > window.innerWidth - 8) left = window.innerWidth - panelW - 8
-      if (left < 8) left = 8
-      setPos({ top, left, width: panelW })
-    }
-    update()
-    window.addEventListener('scroll', update, true)
-    window.addEventListener('resize', update)
-    return () => { window.removeEventListener('scroll', update, true); window.removeEventListener('resize', update) }
-  }, [open])
-
-  const selected = mirrors.find(m => m.url === value)
-
-  return (
-    <div ref={ref} className="relative">
-      <label className={labelCls}>{t('host:create.image')}</label>
-      <button type="button" onClick={() => setOpen(!open)}
-        className={`w-full flex items-center justify-between bg-gray-50 text-sm px-3 py-1.5 rounded-lg border text-left ${open ? 'border-blue-400' : 'border-gray-200 hover:border-gray-300'}`}>
-        <span className={selected ? 'text-gray-700' : 'text-gray-400'}>
-          {selected ? <>{selected.name} <span className="text-gray-400">({formatOsVer(selected.os_ver)})</span></> : t('host:create.selectImage')}
-        </span>
-        <svg className={`w-3 h-3 text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" /></svg>
-      </button>
-      {open && createPortal(
-        <div ref={panelRef} style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width, zIndex: 9999 }}
-          className="bg-white border border-gray-200 rounded-lg shadow-xl flex h-56">
-          {/* 左栏：安卓版本 */}
-          <div className="w-20 border-r border-gray-100 overflow-y-auto shrink-0">
-            {availableVersions.map(v => {
-              const count = versionMirrorCount[v] ?? 0
-              const disabled = count === 0
-              return (
-                <button key={v} type="button"
-                  disabled={disabled}
-                  onClick={() => !disabled && onAndroidVersionChange(v)}
-                  className={`w-full px-2 py-1.5 text-left text-sm whitespace-nowrap ${disabled ? 'text-gray-300 cursor-not-allowed' : v === androidVersion ? 'bg-blue-50 text-blue-600 font-medium' : 'text-gray-600 hover:bg-blue-50'}`}>
-                  安卓 {v}
-                </button>
-              )
-            })}
-          </div>
-          {/* 右栏：镜像列表（当前版本过滤后） */}
-          <div className="flex-1 overflow-y-auto">
-            {mirrors.map(m => (
-              <button key={m.id} type="button"
-                onClick={() => { onChange(m.url); setOpen(false) }}
-                className={`w-full px-3 py-1.5 text-left text-sm hover:bg-blue-50 flex items-center gap-2 ${m.url === value ? 'bg-blue-50' : ''}`}>
-                <span className="truncate flex-1">{m.name}</span>
-                <span className={`shrink-0 px-1.5 py-px rounded text-[10px] font-medium ${m.source === 'local' ? 'bg-green-50 text-green-600' : m.source === 'special' ? 'bg-purple-50 text-purple-600' : 'bg-gray-100 text-gray-500'}`}>
-                  {m.source === 'local' ? t('host:create.imageLocal') : m.source === 'special' ? t('host:create.imageSpecial') : t('host:create.imageOnline')}
-                </span>
-              </button>
-            ))}
-            {mirrors.length === 0 && hasLoadError && <div className="px-3 py-2 text-xs text-gray-400">{t('host:create.imageLoadFailed')}</div>}
-            {mirrors.length === 0 && !hasLoadError && <div className="px-3 py-2 text-xs text-gray-400">{t('host:create.noCompatibleImage')}</div>}
-            <button type="button"
-              onClick={() => { onChange('__custom__'); setOpen(false) }}
-              className={`w-full px-3 py-1.5 text-left text-sm border-t border-gray-100 hover:bg-blue-50 ${value === '__custom__' ? 'bg-blue-50 text-blue-600' : 'text-gray-500'}`}>
-              {t('host:create.customImage')}
-            </button>
-          </div>
-        </div>,
-      document.body)}
-      {value === '__custom__' && (
-        <input type="text" value={customUrl} onChange={e => onCustomUrlChange(e.target.value)}
-          placeholder={t('host:create.customImagePlaceholder')}
-          className="mt-1 w-full text-sm px-3 py-1.5 rounded-lg border border-gray-200 outline-none focus:border-blue-400 bg-white" />
-      )}
-    </div>
-  )
-}
-
+/** 机型选择器：在线机型/本地机型双源，随机选项 + 加载失败兜底项。 */
 function ModelSelect({ form, derived }: { form: F; derived: D }) {
   const { t } = useTranslation()
   const loadErrModel = derived.filteredModels.length === 0 && form.loadErrors.includes(t('host:create.errModelList'))
@@ -365,6 +289,7 @@ function ModelSelect({ form, derived }: { form: F; derived: D }) {
   )
 }
 
+/** 模拟器开关项组：Magisk/GMS/安全模式/随机文件/兼容模式（单行开关组）。 */
 function ToggleOptions({ form }: { form: F }) {
   const { t } = useTranslation()
   return (
@@ -399,6 +324,27 @@ function ToggleOptions({ form }: { form: F }) {
   )
 }
 
+/** 卡片式开关（保留设备身份/保留 MAC 地址）：左侧标题+说明，右侧标准 Toggle，整卡可点。 */
+function KeepCard({ checked, onToggle, title, hint }: { checked: boolean; onToggle: () => void; title: string; hint: string }) {
+  return (
+    <label
+      onClick={onToggle}
+      className={`flex items-center gap-3 rounded-lg border px-3.5 py-3 cursor-pointer transition-colors ${
+        checked ? 'border-blue-200 bg-blue-50/40' : 'border-gray-200 bg-gray-50/50'
+      }`}
+    >
+      <div className="flex-1 flex flex-col leading-tight min-w-0">
+        <span className="text-xs text-gray-700">{title}</span>
+        <span className="text-[10px] text-gray-400 mt-0.5">{hint}</span>
+      </div>
+      <div className={toggleCls + (checked ? ' bg-blue-500' : ' bg-gray-200')}>
+        <div className={toggleDotCls + (checked ? ' translate-x-4' : '')} />
+      </div>
+    </label>
+  )
+}
+
+/** 弹窗底栏：取消/创建按钮（创建中显示进度文案并禁用）。 */
 function Footer({ form, handleCreate, handleClose, canCreate }: { form: F; handleCreate: () => void; handleClose: () => void; canCreate: boolean }) {
   const { t } = useTranslation()
   return (

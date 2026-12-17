@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,15 +26,35 @@ type ProgressReader struct {
 	lastPct    float64 // 上次回调时的百分比
 	lastBytes  int64   // 上次回调时的字节数（未知大小时用）
 	lastCall   int64   // 上次回调时间（Unix毫秒）
+
+	// 读活跃时间戳（Unix毫秒）：每次 Read 到数据时原子更新，
+	// 供读看门狗判断 body 是否停滞。nil 表示不跟踪。
+	lastActive *int64 // atomic
+
+	// 累计读到字节数（atomic）：看门狗按检查窗口内的传输增量判断是否停滞（覆盖"极慢滴"场景）。nil 表示不跟踪。
+	totalBytes *int64 // atomic
 }
+
+// 看门狗参数：读空闲超过 idleTimeout、或一个 idleTimeout 窗口内累计传输低于
+// downloadWindowMinBytes，自动取消（不设整体 deadline，大镜像不能误杀）
+const downloadIdleCheckInterval = 10 * time.Second
+const downloadIdleTimeout = 60 * time.Second
+const downloadWindowMinBytes = 10 * 1024 // 60s 窗口内传输量阈值，低于视为停滞（可调）
 
 const progressMinIntervalMs = 500 // 最少间隔 500ms 发一次进度
 const progressMinDelta    = 0.5   // 百分比最少变化 0.5% 才发
 
+// Read 实现 io.Reader：读取时累计进度。
 func (pr *ProgressReader) Read(p []byte) (n int, err error) {
 	n, err = pr.Reader.Read(p)
 	if n > 0 {
 		pr.ReadBytes += int64(n)
+		if pr.lastActive != nil {
+			atomic.StoreInt64(pr.lastActive, time.Now().UnixMilli())
+		}
+		if pr.totalBytes != nil {
+			atomic.AddInt64(pr.totalBytes, int64(n))
+		}
 		if pr.Callback != nil {
 			now := time.Now().UnixMilli()
 			if pr.Size > 0 {
@@ -67,18 +88,29 @@ type DownloadManager struct {
 	cancels map[string]func() // mirrorID -> cancel
 }
 
+// NewDownloadManager 创建下载管理器。
 func NewDownloadManager() *DownloadManager {
 	return &DownloadManager{
 		cancels: make(map[string]func()),
 	}
 }
 
+// HasActive 上报某镜像是否已有进行中的下载（单飞锁判断用，不改变 map 状态）
+func (dm *DownloadManager) HasActive(mirrorID string) bool {
+	dm.mu.Lock()
+	defer dm.mu.Unlock()
+	_, ok := dm.cancels[mirrorID]
+	return ok
+}
+
+// SetCancel 注册取消通道。
 func (dm *DownloadManager) SetCancel(mirrorID string, cancel func()) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 	dm.cancels[mirrorID] = cancel
 }
 
+// Cancel 取消指定下载。
 func (dm *DownloadManager) Cancel(mirrorID string) bool {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
@@ -88,6 +120,74 @@ func (dm *DownloadManager) Cancel(mirrorID string) bool {
 		return true
 	}
 	return false
+}
+
+// downloadHTTPClient 专用下载 client：克隆默认 Transport（沿用 main.go 的 Proxy=nil 口径），
+// 设响应头超时。不设 Client.Timeout（大镜像不能误杀），空闲由读看门狗兜底。
+var downloadHTTPClient = newDownloadHTTPClient()
+
+func newDownloadHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil              // 与 main.go 保持同一口径
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: tr}
+}
+
+// startIdleWatchdog 启动读看门狗：每 10s 检查一次，
+// 距上次读到数据超过 60s（覆盖卡 0%/完全停滞）、或最近 60s 窗口内累计传输
+// 低于 downloadWindowMinBytes（覆盖极慢滴），且 ctx 未结束 → cancel ctx 中断
+// 阻塞的 Read，并记日志。ctx.Done() 关闭（正常完成/出错/外部取消）后看门狗退出。
+func startIdleWatchdog(ctx context.Context, lastActive *int64, totalBytes *int64, cancel context.CancelFunc, logPrefix string) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[PANIC] watchdog goroutine recovered: %v", r)
+			}
+		}()
+		ticker := time.NewTicker(downloadIdleCheckInterval)
+		defer ticker.Stop()
+		windowStartBytes := atomic.LoadInt64(totalBytes)
+		windowStartTime := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				// 判据一：绝对读空闲（时间戳），距上次读到数据超过 60s
+				last := atomic.LoadInt64(lastActive)
+				idleFor := time.Since(time.UnixMilli(last))
+				// 判据二：窗口传输量，最近 60s（6 个检查周期）内累计字节增量
+				window := time.Since(windowStartTime)
+				currentBytes := atomic.LoadInt64(totalBytes)
+				windowBytes := currentBytes - windowStartBytes
+				if window < downloadIdleTimeout {
+					// 窗口未满 60s 只跑时间戳判据，字节判据等满窗再评
+					if idleFor > downloadIdleTimeout {
+						log.Printf("%s下载停滞超过 %s（0 字节传输），自动取消", logPrefix, downloadIdleTimeout)
+						cancel()
+						return
+					}
+					continue
+				}
+				windowStartBytes = currentBytes
+				windowStartTime = time.Now()
+				if idleFor > downloadIdleTimeout {
+					log.Printf("%s下载停滞超过 %s，自动取消", logPrefix, downloadIdleTimeout)
+					cancel()
+					return
+				}
+				if windowBytes < downloadWindowMinBytes {
+					log.Printf("%s下载停滞（%s 窗口内仅传输 %d 字节），自动取消",
+						logPrefix, downloadIdleTimeout, windowBytes)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 }
 
 // DownloadImage 下载镜像到本地，通过 onProgress 回调报告进度
@@ -115,6 +215,9 @@ func DownloadImage(imageURL, imagesDir string, meta *SavedImage, onProgress func
 func downloadHTTPImage(imageURL, downloadingPath string, onProgress func(string, float64), cancelCh <-chan struct{}) error {
 	onProgress("downloading", 0)
 
+	// 开始下载时刻初始化（而非 0）：即使卡在 0%，时间戳判据也能触发
+	lastActive := time.Now().UnixMilli() // 读活跃时间戳，watchdog 检测读停滞用
+	totalBytes := int64(0)               // 累计传输字节，watchdog 检测窗口传输量用
 	ctx, ctxCancel := context.WithCancel(context.Background())
 	cancelDone := make(chan struct{})
 	go func() {
@@ -134,13 +237,14 @@ func downloadHTTPImage(imageURL, downloadingPath string, onProgress func(string,
 		ctxCancel()
 		<-cancelDone
 	}()
+	startIdleWatchdog(ctx, &lastActive, &totalBytes, ctxCancel, "[imagemgr] ")
 
 	req, err := http.NewRequestWithContext(ctx, "GET", imageURL, nil)
 	if err != nil {
 		return fmt.Errorf("创建请求失败: %w", err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("下载失败: %w", err)
 	}
@@ -162,8 +266,10 @@ func downloadHTTPImage(imageURL, downloadingPath string, onProgress func(string,
 
 	fileSize := resp.ContentLength
 	pr := &ProgressReader{
-		Reader: resp.Body,
-		Size:   fileSize,
+		Reader:     resp.Body,
+		Size:       fileSize,
+		lastActive: &lastActive,
+		totalBytes: &totalBytes,
 		Callback: func(progress float64) {
 			if fileSize > 0 {
 				mapped := progress * 0.95
@@ -214,6 +320,9 @@ func downloadHTTPImage(imageURL, downloadingPath string, onProgress func(string,
 func downloadDockerImage(tag, outputTar string, onProgress func(string, float64), cancelCh <-chan struct{}) error {
 	imageTag := parseImageTag(tag)
 
+	// 开始下载时刻初始化（而非 0）：即使卡在 0%，时间戳判据也能触发
+	lastActive := time.Now().UnixMilli() // 读活跃时间戳，watchdog 检测读停滞用
+	totalBytes := int64(0)               // 累计传输字节，watchdog 检测窗口传输量用
 	ctx, ctxCancel := context.WithCancel(context.Background())
 	cancelDone := make(chan struct{})
 	go func() {
@@ -233,6 +342,8 @@ func downloadDockerImage(tag, outputTar string, onProgress func(string, float64)
 		ctxCancel()
 		<-cancelDone
 	}()
+	// 与 HTTP 直链路同款读看门狗：覆盖 layer/blob 下载中连接停滞/极慢滴场景
+	startIdleWatchdog(ctx, &lastActive, &totalBytes, ctxCancel, "[imagemgr][docker] ")
 
 	if !strings.Contains(imageTag.Host, "aliyuncs.com") {
 		if err := fetchHash(imageTag); err != nil {
@@ -264,7 +375,7 @@ func downloadDockerImage(tag, outputTar string, onProgress func(string, float64)
 	if err := downloadAndAddToTar(ctx, tw, imageTag, manifest.Config, configFileName, func(progress float64) {
 		total := 5 + (progress/100)*10 // 5% - 15%
 		onProgress("downloading", total)
-	}); err != nil {
+	}, &lastActive, &totalBytes); err != nil {
 		return fmt.Errorf("下载 config 失败: %w", err)
 	}
 
@@ -290,7 +401,7 @@ func downloadDockerImage(tag, outputTar string, onProgress func(string, float64)
 				total = 95
 			}
 			onProgress("downloading", total)
-		}); err != nil {
+		}, &lastActive, &totalBytes); err != nil {
 			return fmt.Errorf("下载 layer %d 失败: %w", i, err)
 		}
 	}
@@ -313,6 +424,7 @@ func downloadDockerImage(tag, outputTar string, onProgress func(string, float64)
 	return nil
 }
 
+// SanitizeFileName 清洗文件名（去路径分隔与非法字符）。
 func SanitizeFileName(url string) string {
 	name := url
 	name = strings.TrimPrefix(name, "http://")

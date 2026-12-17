@@ -202,6 +202,26 @@ func (r *D3D11Renderer) LumaProbeSlot(slot, frameW, frameH int32) int {
 	return int(int32(ret))
 }
 
+const (
+	probeFullWindowDuration = 3 * time.Second
+	probeSteadySampleStep   = 15 // 30fps 下稳态约 2 次/秒，较逐帧减少 93% GPU 同步回读
+)
+
+// ResetProbeWindow 开启或续期 3 秒逐帧探针窗口（冷启动/重连/切清晰度/门控恢复/发现异常帧时调用）。
+func (r *D3D11Renderer) ResetProbeWindow() {
+	r.probeFullUntil.Store(time.Now().Add(probeFullWindowDuration).UnixNano())
+	r.probeFrameSeq.Store(0)
+}
+
+// shouldRunProbe 判断当前帧是否需要执行同步 GPU 探针回读。
+// 窗口期内逐帧探测；稳态期每 probeSteadySampleStep 帧抽检 1 次（有连续坏帧时也保持逐帧）。
+func (r *D3D11Renderer) shouldRunProbe(now time.Time) bool {
+	if now.UnixNano() <= r.probeFullUntil.Load() || r.badStreakCb.Load() > 0 {
+		return true
+	}
+	return r.probeFrameSeq.Add(1)%probeSteadySampleStep == 1
+}
+
 // RenderSlot UI 线程调用：绘制 CopyTexture 写入的槽位（不接触解码器纹理）。
 func (r *D3D11Renderer) RenderSlot(slot, frameW, frameH int32) {
 	r.SetSourceSize(frameW, frameH)
@@ -267,25 +287,36 @@ func (r *D3D11Renderer) SendFrame(frame *VideoFrame) {
 			r.texBroken.Store(true)
 			return
 		}
-		// UV=0 坏帧检测（64x4 微区域探针，D3D11VA 半帧/损坏帧，limited-range
-		// NV12 非法值零误判）。分级处置（与 C 侧 BGRA 路径 badStreak 同策略）：
-		//   单帧坏帧：不上 pending（UI 无新帧 → 保持上一帧，用户无感）；
-		//   连续 ≥2 帧：放行渲染（shader 逐像素 UV<0.01→128 灰度修复，不闪绿）。
-		// 探针失败（-1）按正常帧放行，不误伤。
-		probe := -1
-		if r.uvProbeOn.Load() {
-			probe = r.UvProbeSlot(int32(slot), frame.Width, frame.Height)
+		// 合并单次联合探针（LumaProbeSlot 已同时采样 Y 上/中/下 3 条带 + UV 顶 2 行）：
+		//   bit0 = Y 暗点占比 ≥95%（黑帧）
+		//   bit1 = UV 全 0（D3D11VA 未初始化半帧，limited-range NV12 非法值）
+		// 自适应降频：冷启动/重连/切清晰度/异常后 3s 内逐帧探针；稳态后每 15 帧抽检 1 次，
+		// 显著降低采集端 30fps 强制推帧在多窗口场景下的 GPU-CPU 管线冲刷。
+		luma := -1
+		uvZero := false
+		now := time.Now()
+		runProbe := r.shouldRunProbe(now)
+		if runProbe {
+			if r.lumaProbeOn.Load() {
+				luma = r.LumaProbeSlot(int32(slot), frame.Width, frame.Height)
+				if luma >= 0 && luma&2 != 0 {
+					uvZero = true
+				}
+			} else if r.uvProbeOn.Load() {
+				uvZero = r.UvProbeSlot(int32(slot), frame.Width, frame.Height) == 1
+			}
 		}
-		if probe == 1 {
+
+		if uvZero {
+			r.ResetProbeWindow() // 检出坏帧立即回到 3s 逐帧探针
 			streak := r.badStreakCb.Add(1)
 			if streak < 2 {
 				// 单帧坏帧：不送渲染。源 hwframe 延迟一个 Present 周期释放
-				// （CopyTexture 已提交拷贝命令，立即 unref 会与 GPU 读竞争 → 池乱），
-				// 下一帧 SendFrame 时被 swap 释放，等价于正常帧的 lastRendered 时序。
+				// （CopyTexture 已提交拷贝命令，立即 unref 会与 GPU 读竞争 → 池乱）。
+				videoStats.UvZeroDropped.Add(1)
 				if frame.releaseRef != nil {
 					r.deferBadRelease(frame.releaseRef)
 				} else {
-					// 无延迟释放句柄（防御）：只能立即释放，风险同注释
 					logf("[render] UV=0 frame without releaseRef, released immediately\n")
 				}
 				if c := badFrameLogCount.Add(1); c <= 5 || c%100 == 0 {
@@ -293,28 +324,25 @@ func (r *D3D11Renderer) SendFrame(frame *VideoFrame) {
 				}
 				return
 			}
+			videoStats.UvZeroDegraded.Add(1)
 			if c := badFrameLogCount.Add(1); c <= 5 || c%100 == 0 {
 				logf("[render] UV=0 bad frame #%d streak=%d, render as gray (degraded)\n", c, streak)
 			}
-		} else {
+		} else if runProbe {
 			r.badStreakCb.Store(0)
 		}
-		// 黑帧检测（LumaProbe 亮度+色度联合探针，与 C 侧 BGRA 路径同款滑动窗口占比策略）：
-		//   bit0=Y 暗点占比 ≥95% 亮度黑，bit1=UV 全 0（未初始化帧），bit2=UV 全 128（标准黑）。
-		//   300ms 窗口内黑覆盖 ≥25%：丢弃保上一帧（成对交替每段 streak=1 也能拦住）；
-		//   <25%：放行渲染（可能是真黑屏内容，如设备熄屏）。
-		//   bit1 场景已被上面 UV=0 分支先行处理，这里只拦 bit0。
-		// 探针失败（-1）按正常帧放行，不误伤。
-		if r.lumaProbeOn.Load() && probe != 1 {
-			luma := r.LumaProbeSlot(int32(slot), frame.Width, frame.Height)
-			// 探针失败（-1）按正常帧放行（与注释/C 侧契约一致）：-1 为全 1 位掩码，
-			// 直接 luma&1 会误判「Y 全黑」→ 每帧被丢 → 永久冻结。
-			black := luma >= 0 && luma&1 != 0
-			drop, show := r.blackWin.Observe(time.Now(), black)
+
+		// 黑帧检测（复用上面 LumaProbeSlot 的单次回读结果，无额外 GPU stall）：
+		//   300ms 窗口内黑覆盖 ≥25%：丢弃保上一帧；<25%：放行渲染（可能是真黑屏内容）。
+		if runProbe && r.lumaProbeOn.Load() && !uvZero && luma >= 0 {
+			black := luma&1 != 0
+			if black {
+				r.ResetProbeWindow() // 检出黑帧立即回到 3s 逐帧探针，确保滑动窗口统计准确
+			}
+			drop, show := r.blackWin.Observe(now, black)
 			if black {
 				if drop {
-					// 黑占比超阈：不送渲染，源 hwframe 延迟一个 Present 周期释放
-					// （同 UV=0 坏帧的 lastBadRelease 时序）。
+					videoStats.BlackDropped.Add(1)
 					if frame.releaseRef != nil {
 						r.deferBadRelease(frame.releaseRef)
 					}
@@ -326,8 +354,6 @@ func (r *D3D11Renderer) SendFrame(frame *VideoFrame) {
 				}
 				if show {
 					if c := r.blackDropped.Load(); c > 0 {
-						// 漏检疑点：探针判黑但窗口占比低 → 上屏。若设备端正在闪，
-						// 这里是「检测不稳定」的漏网帧，日志密度与 dropped 对比可定位。
 						logf("[render] black frame shown (reason=window: black coverage < 25%%, possible real black, luma=%d, dropped so far=%d)\n", luma, c)
 					} else {
 						logf("[render] black frame shown (reason=lone: no recent black, possible real black, luma=%d)\n", luma)
@@ -365,11 +391,18 @@ func (r *D3D11Renderer) SendFrame(frame *VideoFrame) {
 		}
 	}
 
-	// Release the previous pending frame's texture if needed
+	// Release the previous pending frame's texture/buffer if overwritten before Present.
+	// Texture frames submitted an async CopyTexture on the GPU, so defer source hwframe unref
+	// to the next Present cycle (matching deferBadRelease) instead of racing GPU reads.
 	old := r.pending.Swap(pf)
 	if old != nil {
-		releasePendingFrame(old)
+		if old.isTex && old.releaseRef != nil {
+			r.deferBadRelease(old.releaseRef)
+		} else {
+			releasePendingFrame(old)
+		}
 	}
+	videoStats.FramesRendered.Add(1)
 
 	// 新帧就绪，通知 UI 线程立即 Present（不等 WM_TIMER 16ms tick）。
 	// 这是"帧到即渲染"的核心：消除 15-31ms 定时器抖动，直接治"卡"。
@@ -453,17 +486,20 @@ func (r *D3D11Renderer) renderPending() bool {
 
 func (r *D3D11Renderer) ScaleMouseCoords(mx, my int32) (sx, sy uint16, srcW, srcH int32, ok bool) {
 	srcW, srcH = r.srcW.Load(), r.srcH.Load()
-	rotated := r.rotated.Load()
+// tebox 元数据形态竖帧转正（rotPortrait）与横帧转正（rotated）共用同一坐标
+// 反变换；RTSP 路径 rotPortrait 恒 false，行为与旧版逐位一致。
+	rotated := r.rotated.Load() || (r.rotPortrait.Load() && srcW < srcH)
 	g := r.lbGeo.Load()
 	if g == nil {
 		return 0, 0, 0, 0, false
 	}
-	sx, sy, ok = scaleMouseCoords(mx, my, g, srcW, srcH, rotated)
+	sx, sy, ok = scaleMouseCoords(mx, my, g, srcW, srcH, rotated, r.rotPortrait.Load())
 	return
 }
 
 func (r *D3D11Renderer) LBGeo() *letterboxGeo { return r.lbGeo.Load() }
 func (r *D3D11Renderer) IsRotated() bool      { return r.rotated.Load() }
+func (r *D3D11Renderer) IsRotPortrait() bool { return r.rotPortrait.Load() }
 
 // RenderBGRA uploads BGRA CPU pixels to GPU and draws.
 func (r *D3D11Renderer) RenderBGRA(bgraData uintptr, frameW, frameH int32, stride int32) {
@@ -484,7 +520,8 @@ func (r *D3D11Renderer) RenderBGRA(bgraData uintptr, frameW, frameH int32, strid
 // 无新帧且已渲染过时跳过 D3D11R_Present 系统调用以减 CPU；
 // 首帧前必须 Present 黑缓冲区防绿屏。
 // Present 返回 1 表示设备丢失（DEVICE_REMOVED/RESET），通知 UI 层重建管线。
-func (r *D3D11Renderer) Present() {
+// 返回值表示本次是否有真实新帧上传并成功 Present。
+func (r *D3D11Renderer) Present() bool {
 	hasFrame := r.renderPending()
 
 	r.mu.Lock()
@@ -492,7 +529,7 @@ func (r *D3D11Renderer) Present() {
 	skip := !hasFrame && r.hasEverRendered.Load()
 	r.mu.Unlock()
 	if skip || handle == 0 || renderProcPresent == 0 {
-		return
+		return false
 	}
 	ret, _, _ := purego.SyscallN(renderProcPresent, handle)
 	if ret == 1 {
@@ -502,7 +539,9 @@ func (r *D3D11Renderer) Present() {
 		if fn := r.onDeviceLost.Load(); fn != nil && *fn != nil {
 			(*fn)()
 		}
+		return false
 	}
+	return hasFrame
 }
 
 // Represent 兜底重绘最近一帧并 Present（DWM surface 失效/遮挡恢复场景）。

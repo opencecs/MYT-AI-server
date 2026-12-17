@@ -1,3 +1,5 @@
+// 分段选择控件（VPC 页子视图切换）。
+
 interface SegmentedOption<T extends string> {
   key: T
   label: string

@@ -1,3 +1,5 @@
+// 支付域类型定义（套餐/订单/支付结果）。
+
 export interface PackageItem {
   id: string
   name: string

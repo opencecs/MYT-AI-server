@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import * as FileService from '../../../../bindings/github.com/moyunteng/myt/fileservice'
+import * as FileService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/file/fileservice'
 import { CloudFileEntry } from '../../../../bindings/github.com/moyunteng/myt/internal/mytos/models'
-import { LocalFileEntry } from '../../../../bindings/github.com/moyunteng/myt/models'
-import { showToast } from '../../../components/Toast'
-import { getErrorMessage } from '../../../utils/error'
-import { isMac } from '../../../utils/platform'
+import { LocalFileEntry } from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/file/models'
+import { showToast } from '../../../components/ui/Toast'
+import { getErrorMessage } from '../../../utils/ui/error'
+import { isMac } from '../../../utils/auth/platform'
 import { useTaskQueue, registerTaskAbort, unregisterTaskAbort } from '../../../hooks/taskQueue/useTaskQueue'
-import type { DeviceProgress } from '../../../hooks/taskQueue/types'
+import type { DeviceProgress, TargetProgress } from '../../../hooks/taskQueue/types'
 import type { ClipboardItem, Side } from './FileManagerTypes'
 
 /** 窗口文件拖拽事件载荷（Go 端 registerFileDropHandler emit，见 setup_filedrop.go） */
@@ -20,11 +20,13 @@ interface DroppedFilesPayload {
 /** 云机栏原生拖放落点 id（Go 端 WindowFilesDropped 按 ElementID 回传 targetId） */
 export const CLOUD_PANE_DROP_ID = 'file-manager-cloud-pane'
 
-/** FileList 行 HTML5 拖拽载荷（buildDragData 的 fallback 行条目形状） */
+/** FileList 行 HTML5 拖拽载荷（buildDragData 的 fallback 行条目形状，兼容 CloudFileEntry 与 LocalFileEntry） */
 export interface FileItemLike {
   name: string
   path?: string
+  file?: string
   isDir?: boolean
+  flag?: boolean
 }
 
 interface UseFileManagerTransferParams {
@@ -66,7 +68,7 @@ export function useFileManagerTransfer(p: UseFileManagerTransferParams) {
   const startUpload = useCallback(async (files: { name: string; path: string }[]) => {
     if (files.length === 0) return
     const total = files.length
-    const dpInit: Record<string, DeviceProgress> = { [deviceIP]: { total, completed: 0, failed: 0 } }
+    const dpInit: Record<string, DeviceProgress> = { [deviceIP]: { total, completed: 0, failed: 0, stage: 'pending' } }
     const taskId = await addTask({
       type: 'uploadFile',
       targets: files.map(f => ({ deviceIp: deviceIP, machines: [{ name: androidName }], filePath: f.path })),
@@ -84,35 +86,61 @@ export function useFileManagerTransfer(p: UseFileManagerTransferParams) {
     let completed = 0, failed = 0
     const failedTargets: Array<{ deviceIp: string; machineName?: string; error: string; filePath?: string }> = []
     const dp = { ...dpInit }
-    for (const f of files) {
-      if (ac.signal.aborted) break
-      try {
-        const ext = f.name.split('.').pop()?.toLowerCase() || ''
-        const isApk = ext === 'apk'
-        await FileService.UploadToCloud(deviceIP, androidName, f.path, autoGrant && isApk, cloudPath)
-        completed++
-      } catch (err) {
-        failed++
-        failedTargets.push({ deviceIp: deviceIP, machineName: androidName, error: getErrorMessage(err), filePath: f.path })
+    const tp: Record<string, TargetProgress> = {}
+    try {
+      for (const [idx, f] of files.entries()) {
+        if (ac.signal.aborted) break
+        tp[String(idx)] = { status: 'running', progress: 0, fileName: f.name, stage: 'uploading' }
+        updateTask(taskId, { targetProgress: { ...tp } })
+        try {
+          const ext = f.name.split('.').pop()?.toLowerCase() || ''
+          const isApk = ext === 'apk'
+          // taskID 透传 Go：CancelUpload(taskId) 可断在途 HTTP（取消双通道之二）
+          await FileService.UploadToCloud(deviceIP, androidName, f.path, autoGrant && isApk, cloudPath, taskId)
+          completed++
+          const doneEntry: TargetProgress = { status: 'done', progress: 100, fileName: f.name, stage: 'done' }
+          tp[String(idx)] = doneEntry
+          tp[`${deviceIP}|${androidName}|${f.name}`] = doneEntry
+        } catch (err) {
+          // 取消触发的传输中断（CancelUpload 断 HTTP）不计失败——任务整体已走
+          // canceled 终态；计 failed 会让「已取消」任务残留失败明细噪音。
+          if (ac.signal.aborted) break
+          failed++
+          const msg = getErrorMessage(err)
+          failedTargets.push({ deviceIp: deviceIP, machineName: androidName, error: msg, filePath: f.path })
+          const failEntry: TargetProgress = { status: 'failed', progress: 0, fileName: f.name, stage: 'failed', error: msg }
+          tp[String(idx)] = failEntry
+          tp[`${deviceIP}|${androidName}|${f.name}`] = failEntry
+        }
+        const pct = Math.min(99, Math.round((completed + failed) / total * 100))
+        dp[deviceIP] = { ...dp[deviceIP], total, completed, failed, currentProgress: pct, currentFile: f.name }
+        if (completed + failed < total) {
+          updateTask(taskId, { progress: pct, completed, failed, status: 'running', deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+        }
       }
-      dp[deviceIP] = { ...dp[deviceIP], total, completed, failed }
-      const pct = Math.round((completed + failed) / total * 100)
-      updateTask(taskId, { progress: pct, completed, failed, status: 'running', deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      } else {
+        dp[deviceIP] = { ...dp[deviceIP], total, completed, failed, currentProgress: 100, stage: failed === 0 ? 'done' : 'failed' }
+        updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      }
+    } catch (err) {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      } else {
+        updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      }
+    } finally {
+      unregisterTaskAbort(taskId)
+      p.loadCloudFiles(cloudPath)
     }
-    if (ac.signal.aborted) {
-      updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
-    } else {
-      updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now(), deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
-    }
-    unregisterTaskAbort(taskId)
-    p.loadCloudFiles(cloudPath)
   }, [deviceIP, androidName, autoGrant, cloudPath, addTask, updateTask, p.loadCloudFiles, t])
 
   // 下载编排：云机条目集 → 本地当前目录（无字节级进度，按文件计数）
   const startDownload = useCallback(async (items: ClipboardItem[]) => {
     if (items.length === 0) return
     const total = items.length
-    const dpInit: Record<string, DeviceProgress> = { [deviceIP]: { total, completed: 0, failed: 0 } }
+    const dpInit: Record<string, DeviceProgress> = { [deviceIP]: { total, completed: 0, failed: 0, stage: 'pending' } }
     const taskId = await addTask({
       type: 'downloadImage',
       targets: items.map(it => ({ deviceIp: deviceIP, filePath: it.path })),
@@ -129,30 +157,50 @@ export function useFileManagerTransfer(p: UseFileManagerTransferParams) {
     let completed = 0, failed = 0
     const failedTargets: Array<{ deviceIp: string; machineName?: string; error: string; filePath?: string }> = []
     const dp = { ...dpInit }
-    for (const it of items) {
-      if (ac.signal.aborted) break
-      try {
-        if (it.isDir) {
-          await FileService.DownloadCloudFolder(deviceIP, androidName, it.path, localPath)
-        } else {
-          await FileService.DownloadCloudFile(deviceIP, androidName, it.path, localPath)
+    const tp: Record<string, TargetProgress> = {}
+    try {
+      for (const [idx, it] of items.entries()) {
+        if (ac.signal.aborted) break
+        tp[String(idx)] = { status: 'running', progress: 10, fileName: it.name, stage: 'downloading' }
+        updateTask(taskId, { targetProgress: { ...tp } })
+        try {
+          if (it.isDir) {
+            await FileService.DownloadCloudFolder(deviceIP, androidName, it.path, localPath)
+          } else {
+            await FileService.DownloadCloudFile(deviceIP, androidName, it.path, localPath, taskId)
+          }
+          completed++
+          tp[String(idx)] = { status: 'done', progress: 100, fileName: it.name, stage: 'done' }
+        } catch (err) {
+          // 取消触发的下载中断不计失败（同上传循环注释）
+          if (ac.signal.aborted) break
+          failed++
+          const msg = getErrorMessage(err)
+          failedTargets.push({ deviceIp: deviceIP, machineName: androidName, error: msg, filePath: it.path })
+          tp[String(idx)] = { status: 'failed', progress: 0, fileName: it.name, stage: 'failed', error: msg }
         }
-        completed++
-      } catch (err) {
-        failed++
-        failedTargets.push({ deviceIp: deviceIP, machineName: androidName, error: getErrorMessage(err), filePath: it.path })
+        const pct = Math.min(99, Math.round((completed + failed) / total * 100))
+        dp[deviceIP] = { ...dp[deviceIP], total, completed, failed, currentProgress: pct, currentFile: it.name }
+        if (completed + failed < total) {
+          updateTask(taskId, { progress: pct, completed, failed, status: 'running', deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+        }
       }
-      dp[deviceIP] = { ...dp[deviceIP], total, completed, failed }
-      const pct = Math.round((completed + failed) / total * 100)
-      updateTask(taskId, { progress: pct, completed, failed, status: 'running', deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      } else {
+        dp[deviceIP] = { ...dp[deviceIP], total, completed, failed, currentProgress: 100, stage: failed === 0 ? 'done' : 'failed' }
+        updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      }
+    } catch (err) {
+      if (ac.signal.aborted) {
+        updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      } else {
+        updateTask(taskId, { status: 'failed', error: getErrorMessage(err), endTime: Date.now(), deviceProgress: { ...dp }, targetProgress: { ...tp }, failedTargets: [...failedTargets] })
+      }
+    } finally {
+      unregisterTaskAbort(taskId)
+      p.loadLocalFiles(localPath)
     }
-    if (ac.signal.aborted) {
-      updateTask(taskId, { status: 'canceled', endTime: Date.now(), deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
-    } else {
-      updateTask(taskId, { status: failed === 0 ? 'completed' : 'failed', progress: 100, completed, failed, endTime: Date.now(), deviceProgress: { ...dp }, failedTargets: [...failedTargets] })
-    }
-    unregisterTaskAbort(taskId)
-    p.loadLocalFiles(localPath)
   }, [deviceIP, androidName, localPath, addTask, updateTask, p.loadLocalFiles, t])
 
   // 本机条目 → 云机：文件夹不支持上传（UploadToCloud 只收文件路径），过滤并提示
@@ -285,7 +333,7 @@ export function useFileManagerTransfer(p: UseFileManagerTransferParams) {
   // fallback 传行条目时以该行为唯一载荷（拖未选中行也能传输）
   const buildDragData = useCallback((side: Side, fallback?: FileItemLike) => {
     const items = fallback
-      ? [{ name: fallback.name, path: fallback.path!, isDir: !!fallback.isDir }]
+      ? [{ name: fallback.name, path: (fallback.path ?? fallback.file)!, isDir: Boolean(fallback.isDir ?? fallback.flag) }]
       : collectItems(side)
     return JSON.stringify({ side, items })
   }, [collectItems])

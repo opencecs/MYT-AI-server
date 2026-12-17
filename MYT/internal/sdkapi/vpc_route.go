@@ -9,7 +9,7 @@ import (
 // DomainRouteEntry 域名中转路由条目
 type DomainRouteEntry struct {
 	Domains []string `json:"domains"`
-	VpcID   int       `json:"vpcID"`
+	VpcID   int      `json:"vpcID"`
 }
 
 // DomainRoute 域名中转路由查询结果

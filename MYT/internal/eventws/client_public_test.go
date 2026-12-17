@@ -167,17 +167,38 @@ func (c *capturingHandlers) OnTagsChangedEvent(deviceID string, ev *EventFrame, 
 	c.inner.OnTagsChangedEvent(deviceID, ev, tags)
 }
 
-// TestSetPublicDialerStripsScheme 网关地址带 scheme 防护：cloudapi.GatewayURL
-// 是 http:// 开头的完整地址，dialURL 会自行拼 ws://——双重 scheme 是非法 URL
-// 必然拨号失败（曾因此全部设备静默离线）。SetPublicDialer 必须剥掉前缀。
-func TestSetPublicDialerStripsScheme(t *testing.T) {
+// TestSetPublicDialerKeepsScheme 网关地址 scheme 保留契约：cloudapi.GatewayURL
+// 是带 scheme 的完整地址，dialURL 按 scheme 推导 ws/wss（https 基址拨 wss://，
+// 硬拼 ws:// 会被 nginx 301——2026-12-09 网关域名化 https 化后必现）。
+// SetPublicDialer 必须保留 scheme（尾部斜杠仍剥掉）。
+func TestSetPublicDialerKeepsScheme(t *testing.T) {
 	svc := NewService()
 	svc.SetPublicDialer(func() (string, error) { return "jwt", nil }, "http://gw.example.com:8081/")
 	svc.mu.Lock()
 	gw := svc.publicGateway
 	svc.mu.Unlock()
-	if gw != "gw.example.com:8081" {
-		t.Fatalf("网关地址应剥掉 scheme 与尾部斜杠，实际 %q", gw)
+	if gw != "http://gw.example.com:8081" {
+		t.Fatalf("网关地址应保留 scheme、剥掉尾部斜杠，实际 %q", gw)
+	}
+}
+
+// TestDialURLScheme 网关 scheme → WS scheme 推导：https→wss、http→ws、
+// 裸 host:port 回退 ws://（公网明文惯例）；local 直连路径不受影响。
+func TestDialURLScheme(t *testing.T) {
+	cases := []struct{ gatewayPath, want string }{
+		{"https://ivi.opencecs.com", "wss://ivi.opencecs.com/v1/devices/d1/passthrough/ws/events"},
+		{"http://gw.example.com:8081", "ws://gw.example.com:8081/v1/devices/d1/passthrough/ws/events"},
+		{"gw.example.com:8081", "ws://gw.example.com:8081/v1/devices/d1/passthrough/ws/events"},
+	}
+	for _, tc := range cases {
+		c := newPublicConn("d1", tc.gatewayPath, func() (string, error) { return "jwt", nil }, nil)
+		if got := c.dialURL(); got != tc.want {
+			t.Fatalf("gatewayPath=%q dialURL=%q want %q", tc.gatewayPath, got, tc.want)
+		}
+	}
+	local := newConn("d1", "192.0.2.1:8000", nil, nil)
+	if got := local.dialURL(); got != "ws://192.0.2.1:8000/ws/events" {
+		t.Fatalf("local dialURL=%q", got)
 	}
 }
 
@@ -214,6 +235,170 @@ func TestSyncStopsPublicConnsOnLocalList(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return svc.Connected("pub1") })
 
 	// 切到 local 列表（带 IP 的另一台设备）：pub1 不在列表 → 连接被停
-	svc.Sync([]config.DeviceCache{{DeviceID: "local1", IP: "10.10.0.1"}})
+	svc.Sync([]config.DeviceCache{{DeviceID: "local1", IP: "192.0.2.1"}})
 	waitFor(t, 5*time.Second, func() bool { return !svc.Connected("pub1") })
+}
+
+// TestPublicConnSendsDevicePasswordAndSeparates401 验证：
+// 1. 公网 WS 握手同时携带 Authorization: Bearer <jwt> 和 X-Device-Password: <pwd>；
+// 2. B 端 JWT 过期触发 401 时调用 refreshToken 刷新并立即重试，期间不误报 stateAuthFail(2)；
+// 3. B 端刷新失败上报 stateOffline(1) 而非 stateAuthFail(2)；
+// 4. B 端 JWT 正常但设备 8000 密码错误（刷新后仍 401）才上报 stateAuthFail(2)。
+func TestPublicConnSendsDevicePasswordAndSeparates401(t *testing.T) {
+	t.Run("expired B-end JWT refreshes and succeeds without State=2", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotAuths, gotPwds []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			pwd := r.Header.Get("X-Device-Password")
+			mu.Lock()
+			gotAuths = append(gotAuths, auth)
+			gotPwds = append(gotPwds, pwd)
+			mu.Unlock()
+
+			if auth != "Bearer fresh-jwt" || pwd != "dev8000-secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"code":61,"message":"Authentication Failed"}`))
+				return
+			}
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			ctx := r.Context()
+			_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","proto":1,"sdkVersion":"v208","deviceId":"pubdev1"}`))
+			for {
+				if _, _, err := c.Reader(ctx); err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		var statesMu sync.Mutex
+		var states []int
+		h := &recordingHandlers{}
+		c := newPublicConn("pubdev1", srv.URL, func() (string, error) { return "stale-jwt", nil }, h)
+		c.getPassword = func(id string) string {
+			if id == "pubdev1" {
+				return "dev8000-secret"
+			}
+			return ""
+		}
+		c.refreshToken = func(stale string) (string, error) {
+			if stale != "stale-jwt" {
+				t.Errorf("refreshToken 应收到旧 token，实际 %q", stale)
+			}
+			return "fresh-jwt", nil
+		}
+		c.onState = func(st int) {
+			statesMu.Lock()
+			states = append(states, st)
+			statesMu.Unlock()
+		}
+
+		go c.run()
+		defer c.Stop()
+
+		waitFor(t, 5*time.Second, func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.hellos >= 1
+		})
+
+		statesMu.Lock()
+		for _, st := range states {
+			if st == stateAuthFail {
+				t.Fatalf("B 端 JWT 过期后刷新成功不应上报 stateAuthFail(2)，实际状态序列=%v", states)
+			}
+		}
+		statesMu.Unlock()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(gotAuths) < 2 {
+			t.Fatalf("应经历至少 2 次握手（旧 token 401 → 刷新后新 token 200），实际 %d", len(gotAuths))
+		}
+		if gotPwds[0] != "dev8000-secret" || gotPwds[1] != "dev8000-secret" {
+			t.Fatalf("公网握手应携带 X-Device-Password，实际 %v", gotPwds)
+		}
+	})
+
+	t.Run("B-end refresh failure reports offline not State=2", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		var statesMu sync.Mutex
+		var states []int
+		c := newPublicConn("pubdev2", srv.URL, func() (string, error) { return "stale-jwt", nil }, &recordingHandlers{})
+		c.refreshToken = func(stale string) (string, error) {
+			return "", context.DeadlineExceeded
+		}
+		c.onState = func(st int) {
+			statesMu.Lock()
+			states = append(states, st)
+			statesMu.Unlock()
+		}
+
+		_, _, _ = c.connectOnce()
+		statesMu.Lock()
+		defer statesMu.Unlock()
+		if len(states) != 1 || states[0] != stateOffline {
+			t.Fatalf("B 端刷新失败应仅上报 stateOffline(1)，实际 %v", states)
+		}
+	})
+
+	t.Run("fresh B-end JWT with wrong 8000 password reports State=2", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		var statesMu sync.Mutex
+		var states []int
+		c := newPublicConn("pubdev3", srv.URL, func() (string, error) { return "valid-jwt", nil }, &recordingHandlers{})
+		c.getPassword = func(id string) string { return "wrong-pwd" }
+		c.refreshToken = func(stale string) (string, error) { return "valid-jwt-2", nil }
+		c.onState = func(st int) {
+			statesMu.Lock()
+			states = append(states, st)
+			statesMu.Unlock()
+		}
+
+		_, _, _ = c.connectOnce()
+		statesMu.Lock()
+		defer statesMu.Unlock()
+		if len(states) != 1 || states[0] != stateAuthFail {
+			t.Fatalf("刷新 B 端 JWT 后仍 401 应判定设备 8000 认证失败 stateAuthFail(2)，实际 %v", states)
+		}
+	})
+}
+
+// TestSyncSkipsGatewayOfflinePublicDevices 回归：网关明确 online=false（GatewayOffline=true）
+// 的公网历史设备不建 WS 连接；在线设备翻离线时自动断开旧 WS 连接。
+func TestSyncSkipsGatewayOfflinePublicDevices(t *testing.T) {
+	g := newMockGateway(t)
+	svc := NewService()
+	svc.SetHandlers(&recordingHandlers{})
+	svc.SetPublicDialer(func() (string, error) { return "jwt", nil }, g.host())
+	defer svc.Stop()
+
+	svc.Sync([]config.DeviceCache{
+		{DeviceID: "pub-on", IP: "", GatewayOffline: false},
+		{DeviceID: "pub-off", IP: "", GatewayOffline: true},
+	})
+	waitFor(t, 5*time.Second, func() bool { return svc.Connected("pub-on") })
+	if svc.Connected("pub-off") {
+		t.Fatalf("GatewayOffline=true 的公网设备不应建立 WS 连接")
+	}
+
+	// pub-on 翻为网关离线后应立即断开 WS
+	svc.Sync([]config.DeviceCache{
+		{DeviceID: "pub-on", IP: "", GatewayOffline: true},
+		{DeviceID: "pub-off", IP: "", GatewayOffline: true},
+	})
+	waitFor(t, 5*time.Second, func() bool { return !svc.Connected("pub-on") })
 }

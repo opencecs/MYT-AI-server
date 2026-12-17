@@ -1,6 +1,8 @@
+// 域名规则面板壳（table + 弹窗编排）。
+
 import { useTranslation } from 'react-i18next'
 import { VpcNodeRule } from '../../../types/index'
-import { DomainOverviewState } from './useDomainOverview'
+import { DomainOverviewState } from './hooks/useDomainOverview'
 import VpcDomainTable from './VpcDomainTable'
 
 interface Props {

@@ -126,8 +126,12 @@ func (a *AudioDecoder) DecodeAndPlay(data []byte) {
 		return
 	}
 
-	// Write to buffer for oto playback
-	a.buffer.Write(a.outBuf[:pcmSize])
+	// Write to buffer for oto playback（低延迟水位控制，积压超 ~220ms 裁切最老样本）
+	frameBytes := a.channels * 2
+	if frameBytes <= 0 {
+		frameBytes = 4
+	}
+	a.buffer.WriteLowLatency(a.outBuf[:pcmSize], audioLowLatencyCap(a.sampleRate, a.channels), frameBytes)
 	a.frameCount++
 	if a.frameCount == 1 {
 		logf("[audio] first PCM decoded: %d bytes, starting oto playback\n", pcmSize)
@@ -149,6 +153,16 @@ func (a *AudioDecoder) DecodeAndPlay(data []byte) {
 			a.player.Play()
 			a.playWg.Done()
 		}()
+	}
+}
+
+// Clear 清空环形缓冲中的积压 PCM（静音切换恢复开声时调用，避免吐出静音前残留旧声音）。
+func (a *AudioDecoder) Clear() {
+	a.mu.Lock()
+	buf := a.buffer
+	a.mu.Unlock()
+	if buf != nil {
+		buf.Clear()
 	}
 }
 

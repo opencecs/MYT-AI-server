@@ -1,21 +1,23 @@
-import { useEffect, useRef } from 'react'
+// 云机 tab 事件订阅 hook（设备/容器/授权多事件合并入 state）。
+
+import { useEffect, useRef, useCallback } from 'react'
 import { Events } from '@wailsio/runtime'
-import { onSlotStatus } from '../../utils/wailsEvent'
-import { useActiveTab } from '../../hooks/useNavigation'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import * as SlotService from '../../../bindings/github.com/moyunteng/myt/slotservicewrapper'
-import * as ScreenshotService from '../../../bindings/github.com/moyunteng/myt/screenshotservicewrapper'
-import * as AndroidListService from '../../../bindings/github.com/moyunteng/myt/androidlistservicewrapper'
-import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/mirrorservicewrapper'
+import { onSlotStatus } from '../../utils/net/wailsEvent'
+import { useActiveTab } from '../../hooks/ui/useNavigation'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import * as SlotService from '../../../bindings/github.com/moyunteng/myt/services/paymentauth/slotservicewrapper'
+import { ownerData, onOwnerAndroidList } from '../../utils/ui/ownerData'
+import * as MirrorService from '../../../bindings/github.com/moyunteng/myt/services/mirrorimg/mirrorservicewrapper'
 import { DeviceState, AndroidInfo, SlotExpiry, SlotInfo, MirrorItem } from '../../types/index'
-import { cast } from '../../utils/cast'
-import { resolveStatus } from '../../utils/statusIntent'
+import { cast } from '../../utils/screencast/cast'
+import { resolveStatus } from '../../utils/ui/statusIntent'
 import { jsonEqualMap, toSlotExpiryList } from './hostManagementUtils'
-import { mergeDeviceList } from '../../utils/deviceMerge'
-import { mergeAndroidList } from '../../utils/androidMerge'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { showToast } from '../../components/Toast'
-import { onEvent } from '../../utils/wailsEvent'
+import { mergeDeviceList, applyDeviceStatsPatches } from '../../utils/device/deviceMerge'
+import { mergeAndroidList } from '../../utils/device/androidMerge'
+import { setSharedSelectedDevice } from '../../hooks/device/useSharedDeviceSelection'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { showToast } from '../../components/ui/Toast'
+import { onEvent } from '../../utils/net/wailsEvent'
 import i18n from '../../i18n'
 
 interface HostEventsArgs {
@@ -44,106 +46,164 @@ export function useHostEvents(args: HostEventsArgs) {
   } = args
   const { mode } = useDeployMode()
 
-  // 设备列表：事件驱动，Go端 devicelist:updated 事件自带数据
-  useEffect(() => {
-    // 按字段合并：未变化的设备复用旧对象（引用稳定）→ DeviceListItem memo
-    // 生效，心跳/列表事件只重渲染真正变化的行。几百台设备时若直接 setDevices
-    // (新数组)，所有行引用全变 = 每次全量重渲染（2026-09-05 卡顿修复）。
-    //
-    // 本函数**只合数据，不碰勾选**：勾选是用户意图，把"按 order 回灌勾选"混在
-    // 数据合并里，会让 devicestats:updated（500ms 节流的指标心跳，高频频道）
-    // 每秒改写用户刚做的选择 —— 全选/勾选被"自动取消"的真正来源。
-    const mergeDeviceData = (list: DeviceState[]) => {
-      setDevices(prev => mergeDeviceList(prev, list))
-      setSelectedDevice(prev => {
-        if (!prev) return null
-        return list.some(d => d.device_id === prev.device_id) ? prev : null
-      })
-    }
+  // 切部署模式后的一次性 force 重查标记：切模式瞬间 Go notifyContainers 推的是新模式
+  // 数据桶的会话残留缓存且切模式路径无 force 重查 → UI 滞留旧桶。渲染期置标记（effect
+  // 晚于 commit 会错过先到的列表事件；范式同 selectedIdsRef），列表到达后消费一次。
+  const pendingModeRefreshRef = useRef(false)
+  const prevModeRef = useRef(mode)
+  if (prevModeRef.current !== mode) { prevModeRef.current = mode; pendingModeRefreshRef.current = true }
 
-    // 勾选集合以 Go 端 order 字段为唯一事实源（order>0=勾选）。
-    // 不按在线状态过滤（2026-09-05）：离线时保留勾选——WS 短暂闪断会把
-    // 勾选 silently 清掉，批量操作漏设备；手动勾选离线设备也是合法操作
-    // （批量执行时按台失败回报，UI 红点已标明离线）。「全选」的语义由
-    // Go 端 SelectAllDevices 负责，与此处一致（同样不看 State）。
-    const syncSelectionFromOrder = (list: DeviceState[]) => {
-      setSelectedDeviceIds(prev => {
-        const orderChecked = new Set(list.filter(d => d.order > 0).map(d => d.device_id))
-        if (prev.size === orderChecked.size && [...prev].every(id => orderChecked.has(id))) return prev
-        return orderChecked
-      })
-    }
+  // 按字段合并：未变化的设备复用旧对象（引用稳定）→ DeviceListItem memo
+  // 生效，心跳/列表事件只重渲染真正变化的行。几百台设备时若直接 setDevices
+  // (新数组)，所有行引用全变 = 每次全量重渲染（2026-09-05 卡顿修复）。
+  //
+  // 本函数**只合数据，不碰勾选**：勾选是用户意图，把"按 order 回灌勾选"混在
+  // 数据合并里，会让 devicestats:updated（500ms 节流的指标心跳，高频频道）
+  // 每秒改写用户刚做的选择 —— 全选/勾选被"自动取消"的真正来源。
+  const mergeDeviceData = useCallback((list: DeviceState[]) => {
+    setDevices(prev => mergeDeviceList(prev, list))
+    setSelectedDevice(prev => {
+      if (!prev) return null
+      if (list.some(d => d.device_id === prev.device_id)) return prev
+      // 选中设备已不在列表 → 清共享选中（ROM 页同步回到未选空态）
+      setSharedSelectedDevice(null)
+      return null
+    })
+  }, [setDevices, setSelectedDevice])
 
+  // 勾选集合以 Go 端 order 字段为唯一事实源（order>0=勾选）。
+  // 不按在线状态过滤（2026-09-05）：离线时保留勾选——WS 短暂闪断会把
+  // 勾选 silently 清掉，批量操作漏设备；手动勾选离线设备也是合法操作
+  // （批量执行时按台失败回报，UI 红点已标明离线）。「全选」的语义由
+  // Go 端 SelectAllDevices 负责，与此处一致（同样不看 State）。
+  const syncSelectionFromOrder = useCallback((list: DeviceState[]) => {
+    const orderChecked = new Set(list.filter(d => d.order > 0).map(d => d.device_id))
+    setSelectedDeviceIds(prev => {
+      if (prev.size === orderChecked.size && [...prev].every(id => orderChecked.has(id))) return prev
+      return orderChecked
+    })
+    // 新模式设备列表首次到达：消费标记 force 重查清残留缓存（order>0，只消费一次）
+    if (pendingModeRefreshRef.current) {
+      pendingModeRefreshRef.current = false
+      ownerData.RefreshSelected('host', Array.from(orderChecked)).catch(() => {})
+    }
+  }, [setSelectedDeviceIds])
+
+  // 全量拉取设备列表并收敛（挂载初拉 + 失活后切回补拉共用同一口径）
+  const loadDevices = useCallback(() => {
     DiscoverService.GetDeviceList().then(list => {
       const dl = cast<DeviceState[]>(list)
       if (!Array.isArray(dl)) return
       mergeDeviceData(dl)
       syncSelectionFromOrder(dl)
     }).catch(() => {})
-    // local 模式不触发 UDP 发现（用户决策 2026-09-03）：列表走缓存 + WS 事件驱动；
-    // public 模式需要主动拉一次网关列表（否则切模式后事件迟迟不来列表长期为空）
+  }, [mergeDeviceData, syncSelectionFromOrder])
+
+  // mode 变化 → 重拉设备列表（2026-11-21 回归修复，对齐 maintenance 页 useMaintenanceData
+  // 的做法）：事件订阅 effect 是空依赖（失活门控丢弃失活期事件），切入沿补拉只在
+  // 「host 激活翻转」时触发——停 maintenance/其他 tab 切模式后再回 host，或 host 激活时
+  // 切模式（public 模式 Go 侧不立即 emit 列表事件），列表都停留在旧模式数据。mode 驱动
+  // 的重拉兜底这三条路径。挂载时与订阅 effect 的初拉重复一次无妨（merge 幂等）。
+  // loadDevices 的 useCallback 依赖是稳定 setter，不含 mode——无循环。
+  useEffect(() => {
+    loadDevices()
+    // public 模式切入时主动拉一次网关列表，避免切模式后事件迟迟不来列表长期为空
     if (mode === 'public') DiscoverService.RefreshNow().catch(() => {})
+  }, [loadDevices, mode])
+
+  // 设备列表：事件驱动，Go端 devicelist:updated 事件自带数据（初始拉取已由上方 mode effect 承担）
+  useEffect(() => {
     const off = Events.On('devicelist:updated', (ev: any) => {
+      if (activeTabRef.current !== 'host') return
       const list = cast<DeviceState[]>(ev.data ?? ev)
       if (!Array.isArray(list)) return
       mergeDeviceData(list)
-      // 只有列表真变化（增删/上下线/他处改写勾选）才回灌勾选
       syncSelectionFromOrder(list)
     })
-    // 设备指标心跳（WS system/stats）：只刷磁盘/内存条，**不回灌勾选**。
-    // 授权页不订阅本事件——心跳不再触发授权重查。
+    // 设备指标心跳（WS system/stats）：增量补丁直写磁盘/内存四字段，**不回灌勾选**。
     const offStats = Events.On('devicestats:updated', (ev: any) => {
-      const list = cast<DeviceState[]>(ev.data ?? ev)
-      if (Array.isArray(list)) mergeDeviceData(list)
+      if (activeTabRef.current !== 'host') return
+      const payload = ev.data ?? ev
+      if (Array.isArray(payload)) {
+        setDevices(prev => applyDeviceStatsPatches(prev, payload))
+      }
     })
     return () => { off(); offStats() }
   }, [])
 
-  // 同步勾选的设备 ID 到截图服务（控制后台截图轮询范围）。
-  // 截图模式：只跟随勾选集合——单击查看（selectedDeviceId）不并入，否则取消
-  // 最后一个勾选时截图卡片永远残留一台（无途径清空 selectedDevice）。
-  // 坑位模式：单击查看的设备并入（「单击查看 + 点刷新」时截图同步重抓该设备）。
-  const screenshotIds = () => {
-    // V4 也走截图服务：tobox 8088 的 GET /android/:id/screenshot（setup 注入 V4 抓图通道），
-    // 设备 ID 即主机 IP，与 V3 同口径。
-    const ids = new Set(selectedDeviceIds)
-    if (viewMode !== 'screenshot' && selectedDeviceId) ids.add(selectedDeviceId)
-    return Array.from(ids)
-  }
-  useEffect(() => {
-    ScreenshotService.SetSelectedDevices(screenshotIds()).catch(() => {})
-  }, [selectedDeviceIds, selectedDeviceId, viewMode, mode])
-
-  // 回到云机 tab 时无条件重发一次截图勾选（自愈 keep-alive 污染）：
-  // 其他页面（如主机维护页）失活期间可能改写过全局截图集合，而上面的 effect
-  // 依赖不变不重跑，导致回到本页截图卡片全空，重新勾选才恢复。
-  // 用 ref 只在「其他 tab → host」的切换沿触发，首次挂载不重发（上面已发过）。
   const activeTab = useActiveTab()
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const prevActiveTabRef = useRef(activeTab)
-  useEffect(() => {
-    if (activeTab === prevActiveTabRef.current) return
-    prevActiveTabRef.current = activeTab
-    if (activeTab !== 'host') return
-    ScreenshotService.SetSelectedDevices(screenshotIds()).catch(() => {})
-  }, [activeTab])
 
-  // 同步设备 ID 到安卓列表服务（控制查询范围 + 新选中立即查一次）。
-  // 并入范围 = 勾选设备 ∪ 单击查看设备 ∪ 侧栏展开的设备——未勾选的设备展开后
-  // 也要能看到容器（androidList 默认只查勾选+单击的设备）。收起不移除（数据已在
-  // 缓存，避免反复拉取）；模式切换时 Go 端清空，现有清理逻辑照旧。
-  // 截图服务不在此列（上面那个 effect）：截图轮询范围不因展开而扩大。
+  // host 独立容器与截图选择：勾选、单击查看和侧栏展开使用同一完整范围。
+  // 首次进入/激活/窗口恢复时全量强刷；集合变化只强刷新增设备，既有设备仅更新
+  // 查询与截图选择范围。失活/隐藏后清空增量基线，确保恢复时不会漏掉全量刷新。
+  const selectedIdsRef = useRef<string[]>([])
+  selectedIdsRef.current = Array.from(new Set([
+    ...selectedDeviceIds,
+    ...(selectedDeviceId ? [selectedDeviceId] : []),
+    ...expandedDeviceIds,
+  ]))
+  const previousSelectedIdsRef = useRef<string[]>([])
+  const activeTabValueRef = useRef(activeTab)
+  activeTabValueRef.current = activeTab
+
   useEffect(() => {
-    const ids = new Set(selectedDeviceIds)
-    if (selectedDeviceId) ids.add(selectedDeviceId)
-    for (const id of expandedDeviceIds) ids.add(id)
-    AndroidListService.SetSelectedDevices(Array.from(ids)).catch(() => {})
-  }, [selectedDeviceIds, selectedDeviceId, expandedDeviceIds])
+    if (activeTab !== 'host') {
+      if (prevActiveTabRef.current === 'host') ownerData.SetSelectedDevices('host', []).catch(() => {})
+      prevActiveTabRef.current = activeTab
+      previousSelectedIdsRef.current = []
+      return
+    }
+    const activating = prevActiveTabRef.current !== 'host'
+    prevActiveTabRef.current = activeTab
+    if (document.hidden) {
+      previousSelectedIdsRef.current = []
+      return
+    }
+
+    const ids = selectedIdsRef.current
+    previousSelectedIdsRef.current = ids
+    if (activating) {
+      // 切回云机 Tab：走 SetSelectedDevices（Go 端按 WS 健康门控：WS 健康跳过冗余 HTTP GET /android，
+      // 非 WS 健康自动异步补拉，并补抓一轮最新截图）。
+      ownerData.SetSelectedDevices('host', ids).catch(() => {})
+      // 切入沿补拉：失活期间 devicelist:updated 被门控丢弃，设备列表已陈旧——
+      // 重新拉一次全量列表收敛（与挂载时初拉同一口径：merge + 勾选回灌）。
+      loadDevices()
+      return
+    }
+
+    // 勾选/展开变化直接同步完整集合：Go 端 SetSelectedDevices 仅对新增设备按 WS 健康门控补查并刷首图，
+    // 无需先临时收窄成 addedIds 再恢复全集。
+    ownerData.SetSelectedDevices('host', ids).catch(() => {})
+  }, [activeTab, selectedDeviceIds, selectedDeviceId, expandedDeviceIds])
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (activeTabValueRef.current !== 'host') return
+      if (document.hidden) {
+        previousSelectedIdsRef.current = []
+        ownerData.SetSelectedDevices('host', []).catch(() => {})
+      } else {
+        previousSelectedIdsRef.current = selectedIdsRef.current
+        // 窗口恢复：走 WS 健康门控，WS 健康设备免发冗余 HTTP 列表查，直接重抓截图
+        ownerData.SetSelectedDevices('host', selectedIdsRef.current).catch(() => {})
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
 
   useEffect(() => {
     // v4 没有 V3 镜像 URL 体系（镜像由 tobox /image 的 variant 管理，见 ROM tab）：
     // 拉 V3 镜像只会让「更新镜像/切换机型」下拉出现一堆对 V4 无效的选项，
     // 因此不拉取 —— mirrors 保持为空，相关下拉自然为空。
-    if (mode === 'v4') return
+    if (mode === 'v4') {
+      setMirrors([])
+      return
+    }
     MirrorService.FetchMirrors().then((m: any) => setMirrors(m)).catch(() => {})
   }, [mode])
 
@@ -163,17 +223,14 @@ export function useHostEvents(args: HostEventsArgs) {
     }).catch(() => {})
   }, [viewMode, selectedDeviceId, mode])
 
-  // 安卓列表：事件驱动（合并时经 resolveStatus 保护操作意图，防旧状态回灌）
+  // host 独立容器列表：事件携带完整列表，合并时保留状态意图与对象复用。
   useEffect(() => {
-    DiscoverService.GetAndroidList().then(al => {
-      const list = cast<AndroidInfo[]>(al ?? []).map(a => ({ ...a, status: resolveStatus(a) }))
+    const applyList = (value: unknown) => {
+      const list = cast<AndroidInfo[]>(value ?? []).map(a => ({ ...a, status: resolveStatus(a) }))
       setAndroidList(prev => mergeAndroidList(prev, list))
-    }).catch(() => {})
-    const off = Events.On('androidlist:updated', (ev: any) => {
-      const list = cast<AndroidInfo[]>(ev.data ?? ev ?? []).map(a => ({ ...a, status: resolveStatus(a) }))
-      setAndroidList(prev => mergeAndroidList(prev, list))
-    })
-    return () => { off() }
+    }
+    ownerData.GetAndroidList('host').then(applyList).catch(() => {})
+    return onOwnerAndroidList('host', applyList)
   }, [])
 
   // 云机操作后即时更新 androidList 中的 status（不等后端 3 秒轮询）
@@ -205,42 +262,41 @@ export function useHostEvents(args: HostEventsArgs) {
     return () => { off() }
   }, [])
 
-  // 坑位到期轮询
-  useEffect(() => {
-    // v4 没有坑位/订阅概念：不轮询坑位到期（Go 侧 GetSlotExpiry 在 v4 下恒为空，
-    // 3 秒一轮纯属空转）
-    if (mode === 'v4') return
-    const fetchSlotExpiry = async () => {
-      try {
-        const se = cast<Record<string, SlotExpiry[]>>(await DiscoverService.GetSlotExpiry())
-        setSlotExpiry(prev => {
-          const incoming = se ?? {}
-          const merged: Record<string, SlotExpiry[]> = {}
-          for (const deviceId of new Set([...Object.keys(prev), ...Object.keys(incoming)])) {
-            const oldList = prev[deviceId] ?? []
-            const newList = incoming[deviceId] ?? []
-            const oldMap = new Map(oldList.map(s => [s.index, s]))
-            const mergedList = newList.map(s => {
-              if (s.state === undefined) {
-                const old = oldMap.get(s.index)
-                if (old && old.state !== undefined) return old
-              }
-              return s
-            })
-            for (const s of oldList) {
-              if (!mergedList.some(m => m.index === s.index)) mergedList.push(s)
-            }
-            merged[deviceId] = mergedList
+  // 坑位到期：挂载/切模式初拉一次 + 订阅后端 slotexpiry:updated 增量事件（彻底移除 3s IPC 空转轮询）。
+  const mergeSlotExpiryIncoming = useCallback((se: Record<string, SlotExpiry[]> | null | undefined) => {
+    const incoming = se ?? {}
+    if (Object.keys(incoming).length === 0) return
+    setSlotExpiry(prev => {
+      const merged: Record<string, SlotExpiry[]> = { ...prev }
+      for (const deviceId of Object.keys(incoming)) {
+        const oldList = prev[deviceId] ?? []
+        const newList = incoming[deviceId] ?? []
+        const oldMap = new Map(oldList.map(s => [s.index, s]))
+        const mergedList = newList.map(s => {
+          if (s.state === undefined) {
+            const old = oldMap.get(s.index)
+            if (old && old.state !== undefined) return old
           }
-          return jsonEqualMap(prev, merged) ? prev : merged
+          return s
         })
-      } catch {}
-    }
-    fetchSlotExpiry()
-    const interval = setInterval(fetchSlotExpiry, 3000)
-    return () => clearInterval(interval)
-  }, [mode])
+        for (const s of oldList) {
+          if (!mergedList.some(m => m.index === s.index)) mergedList.push(s)
+        }
+        merged[deviceId] = mergedList
+      }
+      return jsonEqualMap(prev, merged) ? prev : merged
+    })
+  }, [setSlotExpiry])
 
-  // 「待添加设备」已收敛到 hooks/useDeviceDiscovery.ts（云机 tab / 主机 tab 共用），
-  // 本 hook 不再维护 pendinglist:updated 订阅
+  useEffect(() => {
+    if (mode === 'v4') return
+    DiscoverService.GetSlotExpiry().then(se => {
+      mergeSlotExpiryIncoming(cast<Record<string, SlotExpiry[]>>(se))
+    }).catch(() => {})
+    return onEvent('slotexpiry:updated', data => {
+      mergeSlotExpiryIncoming(cast<Record<string, SlotExpiry[]>>(data))
+    })
+  }, [mode, mergeSlotExpiryIncoming])
+
+  // 「待添加设备」已收敛到 hooks/useDeviceDiscovery.ts（本 hook 不再维护订阅）
 }

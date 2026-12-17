@@ -1,9 +1,11 @@
+// iSCSI 配置向导弹窗（分步引导）。
+
 import { useState, useRef, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { IscsiManager } from './useIscsiManager'
 import { Spinner } from './TargetPanel'
-import { useModalEnter } from '../../hooks/useModalAnimation'
-import { useDraggable } from '../../hooks/useDraggable'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
+import { useDraggable } from '../../hooks/ui/anim/useDraggable'
 
 const STEPS = [
   { key: 'nic', label: 'steps.nic' },
@@ -16,6 +18,7 @@ interface Props {
   onClose: () => void
 }
 
+/** iSCSI 配置向导弹窗：分步引导完成 target/LUN/存储路径配置。 */
 export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
   const { t } = useTranslation()
   const [step, setStep] = useState(0)
@@ -32,6 +35,18 @@ export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
     }
   }, [step])
 
+  // 后台 5s 轮询发现已选磁盘被占用时自动清掉选中，防止挂载按钮误提交
+  useEffect(() => {
+    if (!selectedIQN) return
+    const isSelfMounted = mgr.sessions.some(s => s.iqn === selectedIQN)
+    const isOccupiedKey = Object.prototype.hasOwnProperty.call(occupiedDisks, selectedIQN)
+    if (isSelfMounted || isOccupiedKey) {
+      setSelectedIQN('')
+      setSelectedPortal('')
+      setSelectedLUN(-1)
+    }
+  }, [occupiedDisks, mgr.sessions, selectedIQN])
+
   // 拖动逻辑抽到通用 useDraggable hook（与原实现行为一致：transform 偏移 + 手柄内交互元素守卫）
   const panelRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLDivElement>(null)
@@ -40,7 +55,7 @@ export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
   const canNext = () => {
     switch (step) {
       case 0: return !!mgr.selectedLocalIP
-      case 1: return !!selectedIQN && selectedLUN >= 0
+      case 1: return !!selectedIQN
       default: return true
     }
   }
@@ -49,8 +64,8 @@ export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
     if (step === 1) {
       setMounting(true)
       try {
-        // 提交挂载任务：成功后关闭向导（任务面板已打开，进度在那里看；页面状态由后台轮询自动更新）
-        const ok = await mgr.mountIscsi(selectedIQN, selectedPortal || `${mgr.targetIP}:3260`, autoInit)
+        const portal = selectedLUN >= 0 ? `${mgr.targetIP.trim()}:3260` : (selectedPortal || `${mgr.targetIP.trim()}:3260`)
+        const ok = await mgr.mountIscsi(selectedIQN, portal, autoInit)
         if (ok) onClose()
       } finally {
         setMounting(false)
@@ -115,7 +130,7 @@ export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
             {t('button.back')}
           </button>
           <div className="flex items-center gap-2">
-            <button onClick={onClose} className="px-4 py-2 text-xs rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 cursor-pointer">
+            <button onClick={onClose} disabled={mounting} className="px-4 py-2 text-xs rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-30 cursor-pointer">
               {t('button.close')}
             </button>
             <button onClick={handleNext} disabled={!canNext() || mounting} className="px-5 py-2 text-xs rounded-lg bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 cursor-pointer flex items-center gap-2">
@@ -129,6 +144,7 @@ export function IscsiWizardModal({ mgr, occupiedDisks, onClose }: Props) {
   )
 }
 
+/** 存储模式徽标（本地盘/文件回环等模式的配色标识）。 */
 function StorageModeBadge({ mode }: { mode: string }) {
   const { t } = useTranslation()
   const isIscsi = mode === 'iscsi'
@@ -191,6 +207,11 @@ function StepDiscoverSelect({ mgr, occupiedDisks, selectedIQN, selectedLUN, onSe
       <div className="flex items-center gap-3">
         <label className="text-xs text-gray-500 w-20 shrink-0">{t('diskless:wizard.stepDiscover.serviceAddr')}</label>
         <input value={mgr.targetIP} onChange={e => mgr.setTargetIP(e.target.value)} className="flex-1 text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-400" />
+        <button
+          onClick={() => mgr.discoverTargets()}
+          disabled={mgr.loading || !mgr.targetIP.trim()}
+          className="px-3 py-2 text-xs rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-50 cursor-pointer shrink-0"
+        >{t('diskless:wizard.stepDiscover.discover')}</button>
       </div>
 
       <label className="flex items-center gap-2 cursor-pointer">
@@ -205,14 +226,13 @@ function StepDiscoverSelect({ mgr, occupiedDisks, selectedIQN, selectedLUN, onSe
           <div className="space-y-2">
             {mgr.diskImages.filter(d => d.iqn).map(d => {
               const selected = selectedLUN === d.lun
-              const occupiedBy = occupiedDisks[d.iqn]
-              // 当前设备已挂载此磁盘
+              const hasSession = Object.prototype.hasOwnProperty.call(occupiedDisks, d.iqn)
+              const occupiedBy = occupiedDisks[d.iqn] || t('diskless:target.unknownDevice')
               const isSelfMounted = mgr.sessions.some(s => s.iqn === d.iqn)
-              // 其他设备占用
-              const isOtherOccupied = !isSelfMounted && !!occupiedBy
+              const isOtherOccupied = !isSelfMounted && hasSession
               const isOccupied = isSelfMounted || isOtherOccupied
               return (
-                <div key={`${d.name}-${d.lun}`} onClick={() => !isOccupied && onSelect(d.iqn, `${mgr.targetIP}:3260`, d.lun)} className={`rounded-lg border-2 p-3 transition-all flex items-center justify-between ${isOccupied ? 'border-gray-100 bg-gray-50 cursor-not-allowed opacity-50' : selected ? 'border-blue-500 bg-blue-50/50 cursor-pointer' : 'border-gray-200 hover:border-gray-300 cursor-pointer'}`}>
+                <div key={`${d.name}-${d.lun}`} onClick={() => !isOccupied && onSelect(d.iqn, `${mgr.targetIP.trim()}:3260`, d.lun)} className={`rounded-lg border-2 p-3 transition-all flex items-center justify-between ${isOccupied ? 'border-gray-100 bg-gray-50 cursor-not-allowed opacity-50' : selected ? 'border-blue-500 bg-blue-50/50 cursor-pointer' : 'border-gray-200 hover:border-gray-300 cursor-pointer'}`}>
                   <div className="flex items-center gap-3">
                     <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-xs font-bold ${isOccupied ? 'bg-gray-100 text-gray-300' : selected ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-500'}`}>{d.lun}</div>
                     <div>
@@ -230,16 +250,17 @@ function StepDiscoverSelect({ mgr, occupiedDisks, selectedIQN, selectedLUN, onSe
         </div>
       )}
 
-      {/* Target 列表（无磁盘时） */}
+      {/* Target 列表（无本地磁盘或外部 Target IP） */}
       {mgr.targets.length > 0 && mgr.diskImages.filter(d => d.iqn).length === 0 && (
         <div className="space-y-2">
           <div className="text-xs font-medium text-gray-500">{t('diskless:wizard.stepDiscover.discoveredTargets')}</div>
           <div className="space-y-2">
             {mgr.targets.map(tgt => {
               const selected = selectedIQN === tgt.iqn
-              const occupiedBy = occupiedDisks[tgt.iqn]
+              const hasSession = Object.prototype.hasOwnProperty.call(occupiedDisks, tgt.iqn)
+              const occupiedBy = occupiedDisks[tgt.iqn] || t('diskless:target.unknownDevice')
               const isSelfMounted = mgr.sessions.some(s => s.iqn === tgt.iqn)
-              const isOtherOccupied = !isSelfMounted && !!occupiedBy
+              const isOtherOccupied = !isSelfMounted && hasSession
               const isOccupied = isSelfMounted || isOtherOccupied
               return (
                 <div key={tgt.iqn} onClick={() => !isOccupied && onSelect(tgt.iqn, tgt.portal, -1)} className={`rounded-lg border-2 p-3 cursor-pointer transition-all flex items-center justify-between ${isOccupied ? 'border-gray-100 opacity-50 cursor-not-allowed' : selected ? 'border-blue-500 bg-blue-50/50' : 'border-gray-200 hover:border-gray-300'}`}>

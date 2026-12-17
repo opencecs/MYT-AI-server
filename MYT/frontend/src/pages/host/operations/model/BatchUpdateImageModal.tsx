@@ -1,11 +1,15 @@
+// 批量更新镜像弹窗（同设备多实例）。
+
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { DeviceState, AndroidInfo } from '../../../../types/index'
 import { DNS_OPTIONS, SANDBOX_OPTIONS, RESOLUTION_OPTIONS, labelCls } from '../../create/lib/CreateInstanceConstants'
 import { MirrorDropdown } from '../../create/lib/MirrorDropdown'
+import { CustomResolutionFields } from '../../create/parts/ContainerFormFields'
 import { useBatchUpdateImageState } from './useBatchUpdateImageState'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
-import Select from '../../../../components/Select'
+import { useModalEnter } from '../../../../hooks/ui/anim/useModalAnimation'
+import { bridgeRangePlaceholderEx, bridgeRangeTitle } from '../../create/lib/bridgeIp'
+import Select from '../../../../components/ui/Select'
 
 interface Props {
   device: DeviceState
@@ -17,6 +21,7 @@ interface Props {
 const toggleCls = 'relative w-8 h-4 rounded-full transition-colors cursor-pointer'
 const toggleDotCls = 'absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform shadow-sm'
 
+/** 批量更新镜像弹窗：同设备多实例统一换镜像（版本混合校验在 ActionBar）。 */
 function BatchUpdateImageModal({ device, selectedAndroids, onClose, onUpdated }: Props) {
   const { t } = useTranslation()
   const {
@@ -27,6 +32,7 @@ function BatchUpdateImageModal({ device, selectedAndroids, onClose, onUpdated }:
     selectedLocalModel, setSelectedLocalModel,
     dnsType, setDnsType, customDns, setCustomDns,
     sandboxSize, setSandboxSize, resolution, setResolution,
+    customResolution, setCustomResolution,
     androidVersion,
     enforce, setEnforce,
     enableMagisk, setEnableMagisk,
@@ -109,6 +115,11 @@ function BatchUpdateImageModal({ device, selectedAndroids, onClose, onUpdated }:
               <label className={labelCls}>{t('host:create.resolution')}</label>
               <Select value={resolution} onChange={setResolution} options={RESOLUTION_OPTIONS.map(o => ({ value: o.value, label: t(`host:create.${o.labelKey}`) }))} />
             </div>
+          </div>
+          {resolution === 'custom' && (
+            <CustomResolutionFields form={{ customResolution, setCustomResolution }} />
+          )}
+          <div className="flex gap-3">
             <div className="flex-1">
               <label className={labelCls}>{t('host:create.networkType')}</label>
               {/* 网卡类型下拉 + 子控件同一行（高度恒定，切换不跳动）：公有=桥接开关+IP；私有=网卡选择 */}
@@ -128,7 +139,7 @@ function BatchUpdateImageModal({ device, selectedAndroids, onClose, onUpdated }:
                     <div className={toggleCls + (enableBridge ? ' bg-blue-500' : ' bg-gray-200') + ' shrink-0'} onClick={() => setEnableBridge(!enableBridge)}>
                       <div className={toggleDotCls + (enableBridge ? ' translate-x-4' : '')} />
                     </div>
-                    <input type="text" value={enableBridge ? macVlanIp : ''} onChange={e => setMacVlanIp(e.target.value)} title={macVlanGw ? `${t('host:create.gateway')} ${macVlanGw}` : undefined} placeholder={enableBridge && bridgeRange ? `${bridgeRange.start} ~ ${bridgeRange.end}` : t('host:create.bridgeDisabled')} disabled={!enableBridge} className={`flex-1 min-w-0 bg-gray-50 text-sm px-3 py-1.5 rounded-lg border border-gray-200 focus:border-blue-400 focus:outline-none ${!enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
+                    <input type="text" value={enableBridge ? macVlanIp : ''} onChange={e => setMacVlanIp(e.target.value)} title={bridgeRangeTitle(bridgeRange, macVlanGw)} placeholder={bridgeRangePlaceholderEx(enableBridge, bridgeRange, t('host:create.bridgeDisabled'), t('host:create.bridgeRangeUnavailable'))} disabled={!enableBridge} className={`flex-1 min-w-0 bg-gray-50 text-sm px-3 py-1.5 rounded-lg border border-gray-200 focus:border-blue-400 focus:outline-none ${!enableBridge ? 'opacity-40 cursor-not-allowed' : ''}`} />
                   </>
                 ) : (
                   <Select

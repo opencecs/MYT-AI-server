@@ -78,19 +78,35 @@ function kmRenderProfile(){
   if(b) b.textContent = meta;
 }
 
+// kmPresetDD #km-preset-select 的自绘下拉实例（替代 <select>：darwin 原生菜单崩溃）
+var kmPresetDD = null;
+
 function kmRenderPresets(){
-  var sel = document.getElementById('km-preset-select');
-  if(!sel) return;
-  sel.innerHTML = '';
+  var wrap = document.getElementById('km-preset-select');
+  if(!wrap) return;
+  if(!window.createDropdown) return;
+  if(!kmPresetDD){
+    kmPresetDD = createDropdown({
+      container: wrap,
+      options: [],
+      value: '',
+      onChange: function(v){
+        // 编辑中禁用（见 setDisabled），此处兜底拦截（双保险）
+        if(km.editing){ kmStatus('请先完成或取消编辑', true); return; }
+        kmSend({cmd:'km_preset_select', arg:v});
+      }
+    });
+  }
+  var opts = [];
   if(!km.presets.length){
-    sel.appendChild(new Option('暂无方案 — 点「新建」创建一套', ''));
+    opts.push({value:'', label:'暂无方案 — 点「新建」创建一套', disabled:true});
   }
   km.presets.forEach(function(p){
-    var opt = new Option(p.name || '(未命名)', p.id);
-    if(p.id === km.active) opt.selected = true;
-    sel.appendChild(opt);
+    opts.push({value:p.id, label:p.name || '(未命名)'});
   });
-  sel.disabled = !!km.editing; // 编辑中锁定方案切换(工作副本仍指向当前预设)
+  kmPresetDD.setOptions(opts);
+  kmPresetDD.setValue(km.active);
+  kmPresetDD.setDisabled(!!km.editing); // 编辑中锁定方案切换(工作副本仍指向当前预设)
   var none = !km.active;
   var del = document.getElementById('km-preset-del');
   if(del) del.disabled = none;
@@ -198,12 +214,7 @@ function kmRenderProps(){
   } else {
     h += '<div class="flabel" style="margin-bottom:5px">绑定按键</div>' + cap;
     h += '<div class="row" style="border-bottom:none;min-height:34px"><span class="rl">系统动作</span>'
-      + '<span class="rc" style="width:122px"><select class="text-input" id="km-android">';
-    var acts = [['back','返回'],['home','主页'],['recent','多任务'],['volup','音量+'],['voldown','音量-']];
-    acts.forEach(function(a){
-      h += '<option value="' + a[0] + '"' + (en.android === a[0] ? ' selected' : '') + '>' + a[1] + '</option>';
-    });
-    h += '</select></span></div>';
+      + '<span class="rc" style="width:122px"><div id="km-android"></div></span></div>';
     h += kmSizeRowHtml(en);
   }
   h += '</div>';
@@ -215,16 +226,47 @@ function kmRenderProps(){
       kmCapturing = true; capEl.value = '按任意键…'; capEl.focus();
     });
   }
+  // 系统动作下拉(自绘,替代 <select>):每次 kmRenderProps 重建 DOM,先销毁旧实例
+  if(kmAndroidDD){ kmAndroidDD.destroy(); kmAndroidDD = null; }
+  var androidWrap = document.getElementById('km-android');
+  if(androidWrap && window.createDropdown){
+    kmAndroidDD = createDropdown({
+      container: androidWrap,
+      options: [['back','返回'],['home','主页'],['recent','多任务'],
+        ['volup','音量+'],['voldown','音量-']].map(function(a){
+        return {value:a[0], label:a[1]};
+      }),
+      value: en.android || 'back',
+      onChange: function(v){ kmSend({cmd:'km_prop', arg:en.id, prop:'android', val:v}); }
+    });
+  }
 }
+
+// kmAndroidDD 系统动作下拉实例（kmRenderProps 重建时销毁重建）
+var kmAndroidDD = null;
 
 // ─── 交互事件(方案管理按钮在 side_keymap_presets.js) ─────────────────────────
 
+// kmDarwinBlocked 键位编辑整条链路(km_edit/km_cancel/km_add/km_del/km_bind/km_sel/km_prop)
+// 依赖 Windows 专用键位覆盖层(WindowsUI 的 KeymapSetEditing/EvalKeymapUI 等方法),
+// macOS 无此实现,点了只会在 Go 侧静默 no-op —— 统一在前端拦截并给出状态提示。
+function kmDarwinBlocked(){
+  if(state.sidePlatform!=='darwin') return false;
+  kmStatus('键位编辑暂不支持 macOS', true);
+  return true;
+}
+
 document.addEventListener('click', function(e){
   var sw = e.target.closest('#km-switch');
-  if(sw){ kmSend({cmd:'km_enable', arg: km.enabled ? '0' : '1'}); return; }
+  if(sw){
+    if(state.sidePlatform==='darwin'){ kmStatus('键位映射暂不支持 macOS', true); return; }
+    kmSend({cmd:'km_enable', arg: km.enabled ? '0' : '1'});
+    return;
+  }
   var ht = e.target.closest('#km-hints');
   if(ht){ kmSend({cmd:'km_hints', arg: km.hints ? '0' : '1'}); return; }
   if(e.target.id === 'km-edit-btn'){
+    if(kmDarwinBlocked()) return;
     kmSend({cmd:'km_edit', arg: km.editing ? '0' : '1'});
     return;
   }
@@ -239,9 +281,9 @@ document.addEventListener('click', function(e){
     return;
   }
   var addBtn = e.target.closest('[data-kmadd]');
-  if(addBtn){ kmSend({cmd:'km_add', arg:addBtn.getAttribute('data-kmadd')}); return; }
+  if(addBtn){ if(kmDarwinBlocked()) return; kmSend({cmd:'km_add', arg:addBtn.getAttribute('data-kmadd')}); return; }
   var delBtn = e.target.closest('[data-kmdel]');
-  if(delBtn){ kmSend({cmd:'km_del', arg:delBtn.getAttribute('data-kmdel')}); return; }
+  if(delBtn){ if(kmDarwinBlocked()) return; kmSend({cmd:'km_del', arg:delBtn.getAttribute('data-kmdel')}); return; }
   var item = e.target.closest('[data-kmid]');
   if(item){ kmSend({cmd:'km_sel', arg:item.getAttribute('data-kmid')}); return; }
   var tapSeg = e.target.closest('[data-kmtap]');
@@ -252,12 +294,7 @@ document.addEventListener('click', function(e){
   }
 });
 
-document.addEventListener('change', function(e){
-  if(e.target.id === 'km-android'){
-    var en = kmSelectedEntry();
-    if(en) kmSend({cmd:'km_prop', arg:en.id, prop:'android', val:e.target.value});
-  }
-});
+// km-android 系统动作下拉改为自绘组件(kmRenderProps 内 onChange 直发 km_prop)
 
 // 滑杆(摇杆半径/按键大小):input 拖动中实时提交(画面即时跟随),
 // 数字标签同步更新;Go 侧侧栏推送走防抖,不会重建滑杆打断拖动。

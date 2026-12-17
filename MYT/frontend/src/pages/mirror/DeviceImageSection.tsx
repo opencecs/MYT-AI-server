@@ -1,23 +1,29 @@
+// 设备镜像分区（本地已推镜像列表）。
+
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import { ImageInfo } from '../../../bindings/github.com/moyunteng/myt/internal/sdkapi/models'
-import { useOnlineDevices } from '../../hooks/useOnlineDevices'
-import ConfirmDialog from '../../components/ConfirmDialog'
+import { useOnlineDevices } from '../../hooks/device/list/useOnlineDevices'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../hooks/ui/useConfirm'
 
 interface Props {
   devices: ReturnType<typeof useOnlineDevices>['devices']
 }
 
+/** 设备镜像分区：展示某设备的本地已推镜像列表（推送入口）。 */
 function DeviceImageSection({ devices }: Props) {
   const { t } = useTranslation()
   const [selectedIP, setSelectedIP] = useState('')
   const [images, setImages] = useState<ImageInfo[]>([])
   const [expanded, setExpanded] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  // 删除二次确认（useConfirm 收编；本分区为常驻面板自渲染 ConfirmDialog，可自持）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const selectedDevice = devices.find(d => d.ip === selectedIP)
+  const askDelete = (id: string) => ask(t('confirm.deleteTitle'), t('mirror:deviceImage.confirmDelete', { ip: selectedDevice?.ip ?? '', image: id }), () => handleDelete(id))
 
   const loadImages = async (ip: string) => {
     if (!ip) return
@@ -46,15 +52,13 @@ function DeviceImageSection({ devices }: Props) {
     if (expanded) loadImages(ip)
   }
 
-  const handleDelete = async () => {
-    if (!selectedIP || !deleteTarget) return
+  const handleDelete = async (id: string) => {
+    if (!selectedIP || !id) return
     try {
-      await SdkApiService.DeleteImage(selectedIP, deleteTarget)
-      setDeleteTarget(null)
+      await SdkApiService.DeleteImage(selectedIP, id)
       await loadImages(selectedIP)
     } catch (err) {
       console.error('Failed to delete image:', err)
-      setDeleteTarget(null)
     }
   }
 
@@ -102,7 +106,7 @@ function DeviceImageSection({ devices }: Props) {
                 {img.size && <span className="text-xs text-gray-500 ml-2">{img.size}</span>}
               </div>
               <button
-                onClick={() => setDeleteTarget(img.id)}
+                onClick={() => askDelete(img.id)}
                 className="px-2 py-0.5 text-xs bg-red-500 rounded hover:bg-red-600"
               >
                 {t('button.delete')}
@@ -112,13 +116,13 @@ function DeviceImageSection({ devices }: Props) {
         </div>
       )}
 
-      {deleteTarget && selectedDevice && (
+      {confirmAction && selectedDevice && (
         <ConfirmDialog
-          title={t('confirm.deleteTitle')}
-          message={t('mirror:deviceImage.confirmDelete', { ip: selectedDevice.ip, image: deleteTarget })}
+          title={confirmAction.title}
+          message={confirmAction.message}
           confirmLabel={t('button.delete')}
-          onConfirm={handleDelete}
-          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)}
         />
       )}
     </div>

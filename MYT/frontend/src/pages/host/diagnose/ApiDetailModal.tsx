@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+// 设备 API 详情弹窗（端点探测诊断）。
+
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AndroidInfo } from '../../../types/index'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
-import { formatSize } from '../../../utils/format'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import type { AndroidInfo as V4AndroidInfo } from '../../../../bindings/github.com/moyunteng/myt/internal/config/models'
+import Modal from '../../../components/ui/Modal'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
+import { useDeployMode } from '../../../hooks/ui/useDeployMode'
+import { formatSize } from '../../../utils/ui/format'
+import V4DetailSection from './V4DetailSection'
 
 interface Props {
   android: AndroidInfo
@@ -24,10 +29,11 @@ const PORTS = [
   { containerPort: 10008, nameKey: 'host:diagnose.apiDetail.ports.webrtc', descKey: 'host:diagnose.apiDetail.ports.webrtcDesc', proto: 'TCP/UDP' },
 ]
 
-/** 判断桥接模式：SDK 端已对 myt 网络容器统一做端口映射，只看网络名 */
+/** 判断桥接模式（macvlan 独立 IP：myt / macvlan*，排除私有桥接 myt_bridge_*） */
 function isBridged(android: AndroidInfo): boolean {
-  const name = android.networkName?.toLowerCase() || ''
-  return name.includes('myt')
+  const name = (android.networkName || '').trim().toLowerCase()
+  if (!name || name.startsWith('myt_bridge')) return false
+  return name === 'myt' || name.startsWith('macvlan')
 }
 
 /** 从 portBindings 查映射端口 */
@@ -44,12 +50,27 @@ function getMappedPort(android: AndroidInfo, containerPort: number): number | nu
   return null
 }
 
+/** 设备 API 详情弹窗：并行探测设备各端点并展示原始响应（诊断用）。 */
 function ApiDetailModal({ android, deviceIP, onClose }: Props) {
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
+  const { mode } = useDeployMode()
   const bridged = isBridged(android)
+
+  // V4（tebox）：数据源换成 8088 REST 真实实例数据（GetAndroidDetail）。
+  // V3 保持既有逻辑（ListAndroids 刷新用量 + 静态端口表）。
+  const isV4 = mode === 'v4'
+  const [v4Detail, setV4Detail] = useState<V4AndroidInfo | null>(null)
+  const [v4Error, setV4Error] = useState('')
+  useEffect(() => {
+    if (!isV4) return
+    let cancelled = false
+    setV4Error('')
+    SdkApiService.GetAndroidDetail(deviceIP, android.name)
+      .then(d => { if (!cancelled) setV4Detail(d) })
+      .catch(e => { if (!cancelled) setV4Error(String(e)) })
+    return () => { cancelled = true }
+  }, [isV4, deviceIP, android.name])
 
   // 打开时主动拉取设备容器列表，按 id 匹配覆盖 CPU/内存/磁盘展示值。
   // 局部 state：不落缓存、不推事件——避免与 WS snapshot/stats 的权威覆盖打架
@@ -77,26 +98,50 @@ function ApiDetailModal({ android, deviceIP, onClose }: Props) {
   const diskUsage = usage?.diskUsage ?? android.diskUsage
 
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[680px] max-h-[80vh] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-5 py-3 border-b border-gray-100 flex justify-between">
-          <div>
-            <h3 className="text-sm font-medium text-gray-700">{t('host:diagnose.apiDetail.title', { name: android.containerIP || android.name })}</h3>
-            <div className="flex items-center gap-2 mt-0.5">
-              <span className={`text-[10px] px-1.5 py-0.5 rounded ${bridged ? 'bg-blue-50 text-blue-500' : 'bg-gray-50 text-gray-400'}`}>
-                {bridged ? t('host:diagnose.apiDetail.bridgeMode') : t('host:diagnose.apiDetail.natMode')}
-              </span>
-              <span className="text-xs text-gray-400">{t('host:diagnose.apiDetail.slot', { index: android.indexNum })}</span>
-              <span className="text-xs text-gray-400">·</span>
-              <span className="text-xs text-gray-500">{notes[android.id] || android.name}</span>
-            </div>
-          </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
+    <Modal
+      onClose={onClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[680px] max-h-[80vh]"
+      bodyClass="p-4 scrollbar-thin"
+      title={t('host:diagnose.apiDetail.title', { name: android.containerIP || android.name })}
+      titleClass="text-sm font-medium text-gray-700"
+      subtitle={
+        <div className="flex items-center gap-2">
+          {!isV4 && (
+            <span className={`text-[10px] px-1.5 py-0.5 rounded ${bridged ? 'bg-blue-50 text-blue-500' : 'bg-gray-50 text-gray-400'}`}>
+              {bridged ? t('host:diagnose.apiDetail.bridgeMode') : t('host:diagnose.apiDetail.natMode')}
+            </span>
+          )}
+          <span className="text-xs text-gray-400">{t('host:diagnose.apiDetail.slot', { index: android.indexNum })}</span>
+          <span className="text-xs text-gray-400">·</span>
+          <span className="text-xs text-gray-500">{notes[android.id] || android.name}</span>
         </div>
-
-        <div className="flex-1 overflow-y-auto scrollbar-thin p-4">
-          {/* 资源占用（running 容器才有数据）*/}
-          <div className="mb-3 p-3 bg-gray-50 rounded-md">
+      }
+      footer={
+        <div className={`flex items-center w-full ${isV4 ? 'justify-end' : 'justify-between'}`}>
+          {!isV4 && (
+            <div className="text-[10px] text-gray-400 space-y-0.5">
+              <p>{t('host:diagnose.apiDetail.bridgeDesc')}</p>
+              <p>{t('host:diagnose.apiDetail.natDesc')}</p>
+            </div>
+          )}
+          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 shrink-0">{t('host:diagnose.apiDetail.close')}</button>
+        </div>
+      }
+    >
+        {/* V4（tebox）：GET /android 真实数据（资源配额/宿主映射端口/三件套）。
+            失败时展示错误（不再退化到 V3 的静态端口表——那些端口在 V4 容器里不存在） */}
+        {isV4 ? (
+          <>
+            {v4Error ? (
+              <div className="text-xs text-red-500 bg-red-50 border border-red-100 rounded-md px-3 py-2 mb-3">{v4Error}</div>
+            ) : (
+              <V4DetailSection detail={v4Detail} hostIP={android.ip || deviceIP} />
+            )}
+          </>
+        ) : (
+        <>
+        {/* 资源占用（running 容器才有数据）*/}
+        <div className="mb-3 p-3 bg-gray-50 rounded-md">
             <div className="text-[11px] font-medium text-gray-500 mb-2">{t('host:diagnose.apiDetail.resourceUsage')}</div>
             {android.status === 'running' ? (
               <div className="grid grid-cols-3 gap-3">
@@ -127,7 +172,9 @@ function ApiDetailModal({ android, deviceIP, onClose }: Props) {
                 let port: number | null
                 let badge: 'mapped' | 'direct' | 'notMapped'
                 if (mapped != null) {
-                  host = deviceIP
+                  // host 优先 android.ip（= 主机 IP，各模式 Go 侧统一填充）；
+                  // v2 设备 device_id 是序列号非 IP，兜底 deviceIP 仅防旧缓存缺 ip 字段
+                  host = android.ip || deviceIP
                   port = mapped
                   badge = 'mapped'
                 } else if (bridged) {
@@ -162,22 +209,15 @@ function ApiDetailModal({ android, deviceIP, onClose }: Props) {
               })}
             </tbody>
           </table>
-        </div>
-
-        <div className="px-5 py-3 border-t border-gray-100 flex justify-between items-center">
-          <div className="text-[10px] text-gray-400 space-y-0.5">
-            <p>{t('host:diagnose.apiDetail.bridgeDesc')}</p>
-            <p>{t('host:diagnose.apiDetail.natDesc')}</p>
-          </div>
-          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 shrink-0">{t('host:diagnose.apiDetail.close')}</button>
-        </div>
-      </div>
-    </div>
+        </>
+        )}
+    </Modal>
   )
 }
 
 export default ApiDetailModal
 
+/** 单个资源探测结果行（方法+路径+状态徽标+响应预览）。 */
 function ResourceItem({ label, value }: { label: string; value: string }) {
   return (
     <div>

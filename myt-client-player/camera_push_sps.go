@@ -1,10 +1,8 @@
-//go:build windows
-
 package main
 
 // ─── H.264 SPS 位读取 + VUI 剥离 ───
-// 用途：legacy 模式（WP 复刻）下剥掉 x264 写入的 full-range 色彩 VUI，
-// 使 SPS 与 WindowsPusher 的输出一致（WP 的 x264 不写任何色彩 VUI）。
+// 用途：windows legacy 模式（WP 复刻）下剥掉 x264 写入的 full-range 色彩 VUI；
+// darwin VTCompressionSession 输出本身不带色彩 VUI，此逻辑不会被触发但保持共享。
 
 // spsReader 按 MSB-first 读 H.264 位流
 type spsReader struct {

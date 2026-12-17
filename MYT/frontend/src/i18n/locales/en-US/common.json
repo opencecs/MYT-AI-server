@@ -3,6 +3,7 @@
     "host": "Hosts",
     "rom": "ROM",
     "backup": "Backup",
+    "firmware": "Firmware",
     "agent": "Agent",
     "groupcontrol": "Group Control",
     "stream": "Streaming",
@@ -10,7 +11,7 @@
     "payment": "License",
     "vpc": "VPC",
     "model": "Models",
-    "maintenance": "Host",
+    "maintenance": "Maintenance",
     "diskless": "Diskless",
     "settings": "Settings",
     "notLoggedIn": "Not signed in",
@@ -19,7 +20,7 @@
   "instances": {
     "emptyTitle": "No instances yet",
     "emptyNoHost": "No tebox host added yet. Use \"Add device\" in the left sidebar, then come back here.",
-    "emptyHint": "The host is added but no instance was returned. Make sure the device's 8088 service is reachable (/health OK), or click Refresh.",
+    "emptyHint": "The host is added but no instance was returned. Make sure the device's 9000 (admin entry) service is reachable (/health OK), or click Refresh.",
     "searchPlaceholder": "Search name / backend / image",
     "refresh": "Refresh",
     "noMatch": "No matching instances",
@@ -51,6 +52,8 @@
       "disk": "Disk (MB)",
       "backend": "Backend",
       "backendDefault": "(default)",
+      "kernel": "Kernel",
+      "kernelServerDefault": "Use server default kernel",
       "image": "Image",
       "imageServerDefault": "Use server default system image",
       "imageNotReady": "(not ready)",
@@ -58,13 +61,47 @@
       "imagesLoadFailed": "Failed to load images; the server default system image will be used",
       "noImages": "No ready image variant on this host; the server default system image will be used",
       "startNow": "Start after creation",
+      "kernelParams": "Kernel params (replaces cmdline)",
+      "kernelParamsEdit": "View / edit params",
+      "kernelParamsPlaceholder": "One param per line or space separated; sent as the full kernel cmdline on submit (replaces, not appended)",
       "submit": "Create",
       "submitting": "Creating…",
       "invalidNumber": "{{field}} must be a positive integer",
       "created": "Instance created: {{name}}",
       "createdStartFailed": "Instance {{name}} created but failed to start: {{message}} (you can start it later)",
       "failed": "Create failed: {{message}}",
-      "noResult": "Device returned no instance info"
+      "noResult": "Device returned no instance info",
+      "advanced": "Advanced",
+      "advancedHint": "Overrides are optional (fall back to the selected image variant defaults). Explicit image paths take priority over the variant, which may then be left empty.",
+      "gpu": "GPU backend",
+      "gpuDefault": "Default (per image variant)",
+      "kernelPlaceholder": "Absolute path on host, blank uses built-in kernel",
+      "cmdline": "Kernel cmdline",
+      "cmdlinePlaceholder": "Space or newline separated, e.g. androidboot.x=1 quiet; blank uses variant default",
+      "append": "Append cmdline",
+      "appendPlaceholder": "Space or newline separated, appended after cmdline; blank appends nothing",
+      "systemImage": "system.img path",
+      "vendorImage": "vendor.img path",
+      "initramfsImage": "initramfs.img path",
+      "imagePathPlaceholder": "Absolute path on host, optional",
+      "tokenizeFailed": "Failed to parse command line, check quotes",
+      "namePlaceholderCloud": "Optional, auto-generated if empty; letters/digits/dash/underscore, max 64 chars",
+      "sectionBasic": "Basic",
+      "cloudAdvancedHint": "Kernel / cmdline / GPU / port mappings are optional overrides: leave blank to use image & server defaults. Image triplet paths are resolved from the selected variant automatically; missing files are reported explicitly.",
+      "cloudMachineCreated": "Cloud machine created (auto-started): adb connect <host IP>:{{adb}}",
+      "adbPort": "adb host port",
+      "adbPortHint": "Leave blank = auto; conflicts shift +1",
+      "portsStart": "Port block start",
+      "portsStartHint": "5-aligned (e.g. 30000), whole block must be free; blank = auto",
+      "autoPlaceholder": "Auto",
+      "portMappings": "Custom port mappings",
+      "containerPortPlaceholder": "Container port*",
+      "hostPortPlaceholder": "Host port (blank=random)",
+      "addMapping": "Add port mapping",
+      "removeMapping": "Remove this mapping",
+      "portsRange": "Port block start must be within 30000-59995",
+      "invalidPort": "Port must be an integer 1-65535",
+      "containerPortRequired": "Container port is required (1-65535)"
     },
     "restart": "Restart",
     "reset": "Reset",
@@ -89,11 +126,11 @@
   },
   "deployMode": {
     "local": "Local (V3)",
-    "public": "Public (V3)",
+    "public": "Remote Control (V3)",
     "v2": "Local (V2)",
     "v4": "tebox",
     "localTooltip": "Local: Direct LAN connection to devices",
-    "publicTooltip": "Public: Routed through online service",
+    "publicTooltip": "Remote Control: Routed through online service",
     "v2Tooltip": "V2: Direct connection to cloud-machine hosts (Docker)",
     "v4Tooltip": "tebox: Direct LAN connection to tebox devices (discovery/pairing not wired up yet)",
     "switchFailed": "Failed to switch deploy mode",
@@ -106,6 +143,12 @@
     "sent": "License sync sent to {{count}} device(s)",
     "noDevice": "No online devices, nothing sent",
     "hint": "Sync this account's license to all online devices"
+  },
+  "userMenu": {
+    "remoteSite": "Remote Control Site",
+    "remoteApp": "Remote Control App",
+    "scanToDownload": "Scan to download the Remote Control App",
+    "qrHint": "Scan with your phone's browser or camera to download and install"
   },
   "cancelAccount": {
     "menuItem": "Delete Account",
@@ -161,7 +204,8 @@
     "retryFailed": "Retry Failed",
     "clearAll": "Clear all",
     "logout": "Sign out",
-    "switch": "Switch"
+    "switch": "Switch",
+    "update": "Update"
   },
   "status": {
     "loading": "Loading...",
@@ -219,8 +263,16 @@
   "taskQueue": {
     "title": "Task Queue",
     "empty": "Task queue is empty",
-    "clearFinished": "Clear finished tasks",
+    "emptyFiltered": "No tasks in this filter",
+    "clearFinished": "Clear Finished",
     "counts": "Running {{running}} · Done {{ok}} · Failed {{failed}}",
+    "tabs": {
+      "all": "All",
+      "running": "Running",
+      "abnormal": "Issues",
+      "completed": "Done",
+      "failed": "Failed"
+    },
     "row": {
       "success": "{{count}} succeeded",
       "failed": "{{count}} failed",
@@ -265,7 +317,14 @@
       "iscsiMount": "iSCSI Mount",
       "iscsiUmount": "iSCSI Unmount",
       "teboxInstall": "tebox SDK Install",
-      "superSdkInstall": "Install Super SDK"
+      "teboxUninstall": "tebox SDK Uninstall",
+      "teboxClean": "Delete tebox (incl. all cloud machine data)",
+      "teboxSdkUpgrade": "tebox SDK Update",
+      "superSdkInstall": "Install Super SDK",
+      "romZipPull": "ROM Zip Pull",
+      "romFilePull": "ROM Image Download",
+      "romUpload": "ROM Upload",
+      "firmwareFlash": "Firmware flash"
     },
     "status": {
       "pending": "Pending",
@@ -285,7 +344,16 @@
       "fileCount": "Files: {{count}}, Machines: {{machines}}",
       "targetDevice": "Target: {{ip}}",
       "steps": "Steps:",
-      "slot": "Slot {{slot}}"
+      "slot": "Slot {{slot}}",
+      "currentInstance": "Slot {{slot}} · {{name}}"
+    },
+    "createParams": {
+      "title": "Create Params",
+      "image": "Image",
+      "type": "Type",
+      "model": "Model",
+      "perSlot": "Instances per Slot",
+      "androidVersion": "Android Version"
     },
     "failure": {
       "reason": "Failure reason:",
@@ -299,26 +367,79 @@
     },
     "truncation": {
       "andMore": "...{{count}} more",
-      "andMoreDevices": "...{{count}} more devices"
+      "andMoreDevices": "...{{count}} more devices",
+      "andMoreParen": " (…+{{count}} more)"
     },
     "processing": "Processing",
+    "copyReport": {
+      "task": "Task",
+      "status": "Status",
+      "totals": "Total: {{total}}  Success: {{completed}}  Failed: {{failed}}",
+      "start": "Start",
+      "end": "End",
+      "copyLogs": "Copy Logs",
+      "perTargetSummary": "Per-target: {{total}} total, {{pending}} queued, {{running}} running, {{done}} done, {{failed}} failed"
+    },
     "detail": {
       "total": "Total",
       "success": "Success",
       "failed": "Failed",
+      "pending": "Pending",
       "duration": "Duration",
+      "elapsedRunning": "Elapsed",
+      "elapsedTotal": "Total Time",
+      "scope": "Scope",
+      "scopeHostsObjects": "{{hosts}} hosts · {{objects}} items",
+      "scopeHostsOnly": "{{hosts}} hosts",
+      "scopeObjectsOnly": "{{objects}} items",
+      "stats": "Stats",
+      "startTimeLabel": "Start Time",
+      "collapseAllHosts": "Collapse all hosts",
+      "expandAllHosts": "Expand all hosts",
+      "searchPlaceholder": "Search host IP, instance or status",
+      "colNode": "Target Node / Instance",
+      "colHost": "Host",
+      "colProgressFile": "Transfer Progress & File",
+      "colProgressDetail": "Progress & Details",
+      "colStatus": "Status",
+      "hostInstanceCount": "{{count}} instances",
+      "hostItemCount": "{{count}} items",
+      "distributedVerified": "Distributed & verified",
+      "execDone": "Completed",
+      "waitingProcess": "Pending",
+      "noMatchNodes": "No matching targets",
+      "doneBtn": "Done",
       "error": "Error",
       "failedTargets": "Failed Targets",
       "logs": "Logs",
       "agentSteps": "Agent Steps",
       "steps": "Steps",
       "savedPath": "Saved Path",
-      "copyResult": "Copy Result",
+      "copyResult": "Copy Report",
       "copied": "Copied",
       "start": "Start {{time}}",
       "end": "End {{time}}",
-      "cancelTask": "Cancel Task"
+      "cancelTask": "Cancel Task",
+      "detailTargets": "Per-target"
+    },
+    "serial": {
+      "serialPos": "Device {{n}} / {{m}}",
+      "intervalWaiting": "Waiting for interval…",
+      "pendingCount": "{{n}} queued"
+    },
+    "targetState": {
+      "pending": "Queued",
+      "running": "Running",
+      "interval": "Waiting interval",
+      "intervalRemaining": "Waiting interval · {{n}}s left",
+      "done": "Done",
+      "failed": "Failed"
     }
+  },
+  "select": {
+    "placeholder": "Select",
+    "searchPlaceholder": "Search...",
+    "noMatch": "No matches"
   },
   "beta": "Beta"
 }

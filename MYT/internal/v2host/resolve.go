@@ -33,7 +33,7 @@ func ResolveIPBySerial(ctx context.Context, serial string, arpTable func(serial 
 		return ip, nil
 	}
 	// 81 /systeminfo：串行探测候选网段，devCode 与序列号一致即命中。
-	// 两段常见内网网段（V2 部署现场以 10.10.2.x / 192.168.1.x 居多，命中率低时
+	// 两段常见内网网段（V2 部署现场以 192.0.2.x / 192.168.1.x 居多，命中率低时
 	// 也只是慢——有 2.5s 短超时兜底，不会挂死）。
 	if ip, err := ipBySystemInfo(ctx, serial); err == nil && ip != "" {
 		log.Printf("[v2host] 序列号 %s 经 systeminfo 解析为 %s", serial, ip)

@@ -9,7 +9,9 @@
 //     [u32 length][u8 codec][u8 flags][u64 pts_us][payload]
 //     length 从 codec 起算（不含自身 4 字节）；flags 第 0 位=关键帧；
 //     codec=0 为 H.264 Annex-B（关键帧带 SPS/PPS，连上即发关键帧、静止补帧）；
-//     codec=16 为 AAC-LC ADTS 帧（每记录 1 帧，48kHz stereo，flags 恒 0）。
+//     codec=16 为 AAC-LC ADTS 帧（每记录 1 帧，48kHz stereo，flags 恒 0）；
+//     codec=48 为旋转元数据（payload 1 字节 = 四分之一圈数 0..3，API 连接时
+//     注入 + guest 旋转时推送），经 OnRotation 吐出，旧 viewer 安全跳过。
 //  3. 断线（API 重启等）后每 1s 重连，重连必须重发握手行。
 package teboxcast
 
@@ -33,6 +35,10 @@ const (
 	CodecH264 = 0
 	// CodecAAC AAC-LC ADTS 帧记录（音频），协议同 protocol.h CAST_CODEC_AAC
 	CodecAAC = 16
+	// CodecRotation 旋转元数据记录，payload 1 字节 = 四分之一圈数（0..3 =
+	// 0/90/180/270°）。API 在连接时注入 + guest 旋转时推送；不认识该 codec 的
+	// 旧 viewer 静默跳过。协议同 protocol.h CAST_CODEC_ROTATION。
+	CodecRotation = 48
 	// reconnectDelay 断线重连间隔（文档建议 1–2s）
 	reconnectDelay = time.Second
 	dialTimeout    = 5 * time.Second
@@ -52,6 +58,10 @@ type CastClient struct {
 	// OnAudio AAC 音频记录回调（读循环 goroutine 内串行调用；未设=零开销跳过）。
 	// 与视频同一条 TCP，仅 codec=16 的记录走此回调。
 	OnAudio func(payload []byte)
+	// OnRotation 旋转元数据回调（读循环 goroutine 内串行调用；未设=零开销跳过）。
+	// quadrant 为四分之一圈数（0..3 = 0/90/180/270°）。payload 字节按参考实现
+	// &3 掩码后传入（cast_view.c:505 同款）。仅 codec=48 的记录走此回调。
+	OnRotation func(quadrant int)
 	// OnState 连接状态回调：true=已连接（握手完成），false=连接断开。
 	OnState func(connected bool)
 	// Logf 日志回调（可选，空=静默）。
@@ -193,6 +203,14 @@ func (c *CastClient) readLoop(conn net.Conn) error {
 		if body[0] == CodecAAC {
 			if c.OnAudio != nil {
 				c.OnAudio(body[frameHdrSize:])
+			}
+			continue
+		}
+		if body[0] == CodecRotation {
+			// 参考实现语义（cast_view.c:502-508）：length > frameHdrSize 才取
+			// payload；payload & 3 掩码成 0..3 四分之一圈。未设回调时静默跳过。
+			if len(body) > frameHdrSize && c.OnRotation != nil {
+				c.OnRotation(int(body[frameHdrSize] & 3))
 			}
 			continue
 		}

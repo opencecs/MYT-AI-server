@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { DeviceState, SlotExpiry } from '../../../../../types/index'
-import { formatSize } from '../../../../../utils/format'
+import { formatSize } from '../../../../../utils/ui/format'
 import { formatElapsed } from '../crossDeviceMove'
 
 /** 实时计时器 hook */
@@ -31,6 +31,7 @@ function diskPercent(d: DeviceState) {
   return Math.round((d.disk_used ?? 0) / d.disk_total * 100)
 }
 
+/** 目标设备磁盘占用条配色（占用率分档绿/黄/红）。 */
 function diskBarColor(pct: number) {
   if (pct > 90) return 'bg-red-500'
   if (pct > 70) return 'bg-yellow-400'

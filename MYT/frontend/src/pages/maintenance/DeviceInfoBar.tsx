@@ -1,16 +1,20 @@
+// 维护页设备信息条（工具条第一行左侧信息簇）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { KeyRound, ArrowUpCircle, PackagePlus } from 'lucide-react'
-import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as V2Service from '../../../bindings/github.com/moyunteng/myt/v2servicewrapper'
+import * as SdkApiService from '../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as V2Service from '../../../bindings/github.com/moyunteng/myt/services/v2hostsvc/v2servicewrapper'
 import { DeviceState } from '../../types/index'
-import { showToast } from '../../components/Toast'
-import { useDeployMode } from '../../hooks/useDeployMode'
-import { getDeviceId } from '../../utils/deviceId'
-import { useSdkUpgradeConfirm } from '../../hooks/useSdkUpgradeConfirm'
-import { useSuperSdkInstall } from '../../hooks/useSuperSdkInstall'
-import { useModalEnter } from '../../hooks/useModalAnimation'
-import { MIN_SDK_VERSION } from '../../hooks/useSdkVersions'
+import { showToast } from '../../components/ui/Toast'
+import { getErrorMessage } from '../../utils/ui/error'
+import { useDeployMode } from '../../hooks/ui/useDeployMode'
+import { getDeviceId } from '../../utils/device/deviceId'
+import { useSdkUpgradeConfirm, compareVersion } from '../../hooks/sdk/useSdkUpgradeConfirm'
+import { useSuperSdkInstall } from '../../hooks/sdk/useSuperSdkInstall'
+import { useModalEnter } from '../../hooks/ui/anim/useModalAnimation'
+import { MIN_SDK_VERSION, BAD_SDK_VERSIONS } from '../../hooks/sdk/useSdkVersions'
+import { parseFirmwareVersionGen } from '../../utils/ui/firmwareGen'
 
 interface Props {
   device: DeviceState
@@ -26,6 +30,7 @@ export function DeviceInfoBar({ device }: Props) {
   const { mode } = useDeployMode()
   const { requestUpgrade, upgradeDialog } = useSdkUpgradeConfirm()
   const [apiVersion, setApiVersion] = useState('-')
+  const [superSdkVersion, setSuperSdkVersion] = useState('')
   const [firmwareVersion, setFirmwareVersion] = useState('-')
   const [hasPassword, setHasPassword] = useState(false)
   // SDK 升级状态三态：unknown=云端版本不可知（查询失败，不冒充"已最新"）
@@ -42,98 +47,149 @@ export function DeviceInfoBar({ device }: Props) {
   const online = device.state === 0
   const tp = (k: string) => t(`maintenance:devicePwd.${k}`)
 
-  // v2 准入放宽：81 缺失（super_sdk_ready 缺省/false）时提示需安装超级 SDK
+  // v2 准入放宽：81 缺失（super_sdk_ready === false）时提示需安装超级 SDK（81）
   const needSuperSdk = mode === 'v2' && online && device.super_sdk_ready === false
+  const superSdkReady = mode === 'v2' && online && device.super_sdk_ready === true
   const { install: installSuperSdk } = useSuperSdkInstall()
   const editRef = useRef<HTMLDivElement>(null)
   useModalEnter(editRef)
 
   useEffect(() => {
+    let cancelled = false
     setApiVersion('-'); setFirmwareVersion('-'); setHasPassword(false); setSdkStatus('unknown')
     if (!did) return
     // 版本/升级查询不再以列表在线态为前置：旧 SDK 设备可能被 WS 断连标成离线，
     // 但 HTTP API 仍可达——SDK 页面要能看到这些设备的版本才知道要升级。
-    SdkApiService.GetAllDevicePasswords().then(pw => { if (pw?.[device.device_id]) setHasPassword(true) }).catch(() => {})
-    SdkApiService.GetAPIVersionInfo(device.ip).then(info => {
+    SdkApiService.GetAllDevicePasswords().then(pw => { if (!cancelled && pw?.[device.device_id]) setHasPassword(true) }).catch(() => {})
+    SdkApiService.GetDeviceInfo(did).then(info => {
+      if (!cancelled && info?.version) setFirmwareVersion(info.version)
+    }).catch(() => {})
+
+    // v2 与 v4 模式：GetAPIVersionInfo 已包含当前版本与云端最新版（v2 还会触发自动安装状态机），
+    // 只发一次 IPC 即可同时填 apiVersion 与 sdkStatus，避免重复打设备和公网 newapi。
+    if (mode === 'v2' || mode === 'v4') {
+      SdkApiService.GetAPIVersionInfo(device.ip).then(info => {
+        if (cancelled) return
+        const i = info as {
+          currentVersion?: number; latestVersion?: number
+          stringCurrentVersion?: string; stringLatestVersion?: string
+        } | null
+        if (!i) return
+        const curStr = (i.stringCurrentVersion ?? '').trim()
+        const latestStr = (i.stringLatestVersion ?? '').trim()
+        if (mode === 'v2') {
+          if (curStr !== '') setApiVersion(curStr.startsWith('v') ? curStr : `v${curStr}`)
+          else if (i.currentVersion) setApiVersion(`v${i.currentVersion}`)
+          if (!latestStr) return
+          if (!curStr) { setSdkStatus('upgrade'); return }
+          setSdkStatus(compareVersion(latestStr, curStr) > 0 ? 'upgrade' : 'latest')
+          return
+        }
+        // v4 模式
+        if (curStr !== '') {
+          setApiVersion(curStr.startsWith('v') || curStr.startsWith('V') ? `基座 ${curStr}` : `基座 v${curStr}`)
+        } else {
+          setApiVersion('基座 未标记')
+        }
+        if (!latestStr) return
+        if (!curStr) { setSdkStatus('upgrade'); return }
+        setSdkStatus(compareVersion(latestStr, curStr) > 0 ? 'upgrade' : 'latest')
+      }).catch(async () => {
+        if (cancelled || mode !== 'v2' || !online) return
+        // v2 在线但 8000 未安装/不可达：标记未安装并开放「安装 (8000)」入口
+        setApiVersion('未安装')
+        try {
+          const latestV2 = (await SdkApiService.GetLatestV2SdkVersion() || '').trim()
+          if (!cancelled && latestV2) setSdkStatus('upgrade')
+        } catch { /* ignore */ }
+      })
+      return () => { cancelled = true }
+    }
+
+    SdkApiService.GetAPIVersionInfo(did).then(info => {
+      if (cancelled) return
       const i = info as { currentVersion?: number; stringCurrentVersion?: string } | null
       if (!i) return
-      // v2 版本号是 string（stringCurrentVersion 非空，实为 8000 myt-sdk-go-v2
-      // 包版本）：显示「SDK v{cur}」——裸 v 前缀的 v3 会与主机代际撞名；
-      // V3/public/local 走原 int 版本（string 字段为空，行为不变）
-      if (mode === 'v2') {
-        const curStr = i.stringCurrentVersion ?? ''
-        if (curStr !== '') { setApiVersion(curStr.startsWith('v') ? `SDK ${curStr}` : `SDK v${curStr}`); return }
-        if (i.currentVersion) { setApiVersion(`SDK v${i.currentVersion}`); return }
-        return
-      }
       const curStr = i.stringCurrentVersion ?? ''
       if (curStr !== '') { setApiVersion(curStr.startsWith('v') ? curStr : `v${curStr}`); return }
       if (i.currentVersion) setApiVersion(String(i.currentVersion))
     }).catch(() => {})
-    SdkApiService.GetDeviceInfo(did).then(info => {
-      if (info?.version) { const m = info.version.match(/v\d+\.\d+\.\d+/); setFirmwareVersion(m ? m[0] : info.version) }
-    }).catch(() => {})
-    // 升级态查询（含 v2：SdkCheckUpgrade 后端按部署模式分流，v2 走
-    // sdkCheckUpgradeV2 返回 stringCurrentVersion/stringLatestVersion）
-    SdkApiService.SdkCheckUpgrade(device.ip).then(info => {
+    SdkApiService.SdkCheckUpgrade(did).then(info => {
+      if (cancelled) return
       const i = info as {
         currentVersion?: number; latestVersion?: number
         stringCurrentVersion?: string; stringLatestVersion?: string
       } | null
-      if (!i) return // 查询失败：保持 unknown
-      // v2 分支版本号是 string（int 字段为空）：转数字比较，转不动保持 unknown
-      // （V3 分支 string 字段为空，走原 int 逻辑，行为不变）
-      if (i.stringCurrentVersion || i.stringLatestVersion) {
-        const cur = parseFloat(i.stringCurrentVersion ?? '')
-        const latest = parseFloat(i.stringLatestVersion ?? '')
-        if (!Number.isNaN(cur) && !Number.isNaN(latest)) {
-          setSdkStatus(latest > cur ? 'upgrade' : 'latest')
-        }
-        return
-      }
+      if (!i) return
       const cur = i.currentVersion ?? 0
       const latest = i.latestVersion
-      // 判定优先级：最低可用版本 > 云端最新版。低于 208（WS 功能受限，用户
-      // 定义的阈值）必提示升级——不依赖公网版本查询（客户端可能不出网，
-      // 设备自升级由设备自己从云端拉，192.0.2.202 曾因此显示"版本未知"）。
-      if (cur > 0 && cur < MIN_SDK_VERSION) { setSdkStatus('upgrade'); return }
-      if (typeof latest !== 'number' || latest < 0) return // 云端不可知且不低于 208：unknown
+      if (cur > 0 && (BAD_SDK_VERSIONS.has(cur) || cur < MIN_SDK_VERSION)) { setSdkStatus('upgrade'); return }
+      if (typeof latest !== 'number' || latest < 0) return
       setSdkStatus(latest > cur ? 'upgrade' : 'latest')
     }).catch(() => {})
-  }, [device.device_id, did, device.ip, device.state, mode]) // state 变化重查：离线设备经探活翻在线后版本行不再停留 '-'
+    return () => { cancelled = true }
+  }, [device.device_id, did, device.ip, device.state, online, mode])
 
-  // 老设备回填：入库早于「超级 SDK 就绪」功能的设备该字段为 undefined（心跳不
-  // 探测 81，无人写 false/true）——v2 在线设备探测一次 CheckSuperSdkReady 回填
-  // 落库并广播（devicelist:updated 回流，提示按实测值出现/消失）。sdkProbeRef
-  // 防 in-flight 重入：同设备在途不重复发（81 探测常态 3s+，列表事件会频繁触发本组件重渲染）。
+  // 老设备回填 + 未就绪设备跟随刷新：v2 在线设备探测一次 CheckSuperSdkReady 回填
+  // 落库并广播（devicelist:updated 回流，提示按实测值出现/消失）。
+  // guard 只挡「已确认就绪」（super_sdk_ready === true）：undefined（老设备无人写）
+  // 与 false（未装/安装失败——任务终态会广播刷新，回补探测跟进确认）都要探，
+  // 原先 `!== undefined` 把 false 设备永久冻结（装机成功后提示永不消失，P1-2）。
+  // sdkProbeRef 防 in-flight 重入：同设备在途不重复发（81 探测常态 3s+，列表事件
+  // 会频繁触发本组件重渲染）。
   const sdkProbeRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (mode !== 'v2' || !did || !online) return
-    if (device.super_sdk_ready !== undefined) return // 已有实测值（true/false），无需回填
+    if (device.super_sdk_ready === true) return // 已确认就绪，无需回填
     if (sdkProbeRef.current.has(did)) return
     sdkProbeRef.current.add(did)
     V2Service.CheckSuperSdkReady(did).catch(() => {}).finally(() => { sdkProbeRef.current.delete(did) })
+  }, [mode, did, online, device.super_sdk_ready])
+
+  // v2 模式超级 SDK（81）版本号：就绪后按设备拉取（2375 读 label 或镜像 tag）
+  useEffect(() => {
+    let cancelled = false
+    setSuperSdkVersion('')
+    if (mode !== 'v2' || !did || !online || device.super_sdk_ready !== true) return
+    V2Service.GetSuperSdkVersion(did).then(v => {
+      if (!cancelled && v) setSuperSdkVersion(v)
+    }).catch(() => {})
+    return () => { cancelled = true }
   }, [mode, did, online, device.super_sdk_ready])
 
   const closeEdit = () => { setEditTarget(null); setNewPwd(''); setConfirmPwd(''); setCurrentPwd(''); setSubmitting(false) }
 
   const submitPassword = async () => {
     if (!editTarget || submitting) return
-    if (editTarget.mode !== 'clear' && (!newPwd || !confirmPwd)) return
-    if (editTarget.mode !== 'clear' && newPwd !== confirmPwd) { showToast(tp('passwordMismatch'), 'error'); return }
     if ((editTarget.mode === 'change' || editTarget.mode === 'clear') && !currentPwd) { showToast(tp('enterCurrentPassword'), 'error'); return }
+    if (editTarget.mode !== 'clear') {
+      if (!newPwd || !confirmPwd) return
+      // 设备 SDK（GoFrame password 规则）要求 6-18 位非空白字符，前端先拦并给出明确提示
+      if (!/^\S{6,18}$/.test(newPwd)) { showToast(tp('passwordFormatHint'), 'error'); return }
+      if (newPwd !== confirmPwd) { showToast(tp('passwordMismatch'), 'error'); return }
+    }
     setSubmitting(true)
     try {
       if (editTarget.mode === 'set' || editTarget.mode === 'change') {
-        await SdkApiService.SetDevicePassword(device.device_id, device.ip, currentPwd, newPwd)
+        await SdkApiService.SetDevicePassword(device.device_id, did, currentPwd, newPwd)
         showToast(tp('setSuccess'))
       } else {
-        await SdkApiService.CloseDevicePassword(device.device_id, device.ip, currentPwd)
+        await SdkApiService.CloseDevicePassword(device.device_id, did, currentPwd)
         showToast(tp('cleared'))
       }
       setHasPassword(editTarget.mode === 'set' || editTarget.mode === 'change')
       closeEdit()
-    } catch (err) { console.error('Password operation failed:', err); showToast(tp('operationFailed'), 'error') }
+    } catch (err) {
+      console.error('Password operation failed:', err)
+      const detail = getErrorMessage(err)
+      if (/HTTP 401|code=61|Authentication Failed/i.test(detail)) {
+        showToast(tp('wrongCurrentPassword'), 'error')
+      } else if (/code=51|not a valid password format/i.test(detail)) {
+        showToast(tp('passwordFormatHint'), 'error')
+      } else {
+        showToast(detail ? `${tp('operationFailed')}：${detail}` : tp('operationFailed'), 'error')
+      }
+    }
     finally { setSubmitting(false) }
   }
 
@@ -142,49 +198,94 @@ export function DeviceInfoBar({ device }: Props) {
     // 公共 hook 统一处理：SdkCheckUpgrade → 确认弹窗（当前→最新版本 + 版本说明）
     // → 提交（v2 走 sdkInstall 指定版本任务；local/public 走设备自升级任务）。
     // 弹窗确认前的等待不再占「升级中」态——requestUpgrade 自己管理异步与错误提示
-    void requestUpgrade(device.ip)
+    void requestUpgrade(did)
   }
 
   return (
     // 内联紧凑信息簇：渲染在宿主 ActionBar 第一行左侧（原独立横条已并入工具栏）
     // 「SDK 升级」簇全模式显示：v2 走 sdkInstall 安装任务（文案「更新」），
     // local/public 走设备自升级（文案「升级」）；API 版本/固件版本/密码操作各模式都显示
-    <div className="flex items-center gap-x-4 min-w-0">
-      {/* v2 准入放宽：主机未装超级 SDK 时提示 + 一键安装（提交任务队列，
-          阶段进度在任务面板展示，完成后 devicelist:updated 回流翻转提示） */}
-      {needSuperSdk && (
-        <div className="flex items-center gap-1.5 text-xs shrink-0">
-          <span className="text-[11px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded">
-            {t('host:superSdk.needInstall')}
-          </span>
-          <button onClick={() => void installSuperSdk(device)}
-            className="flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-50 cursor-pointer transition-colors">
-            <PackagePlus className="w-3.5 h-3.5" />
-            {t('host:superSdk.install')}
-          </button>
-        </div>
+    <div className="flex items-center gap-x-3.5 min-w-0">
+      {mode === 'v2' ? (
+        <>
+          {/* 1. 超级 SDK：版本号 + 安装 */}
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <span className="text-[11px] text-gray-400">超级 SDK</span>
+            {superSdkReady ? (
+              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                {superSdkVersion || '已安装'}
+              </span>
+            ) : needSuperSdk ? (
+              <>
+                <span className="text-[11px] text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded">未安装</span>
+                <button onClick={() => void installSuperSdk(device)}
+                  className="flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-50 cursor-pointer transition-colors">
+                  <PackagePlus className="w-3 h-3" />
+                  安装
+                </button>
+              </>
+            ) : (
+              <span className="font-mono text-gray-400">-</span>
+            )}
+          </div>
+          <div className="w-px h-3.5 bg-gray-200 shrink-0" />
+          {/* 2. V2 SDK：版本号 + 安装/更新 */}
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <span className="text-[11px] text-gray-400">V2 SDK</span>
+            {apiVersion === '未安装' ? (
+              <span className="text-[11px] text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded">未安装</span>
+            ) : (
+              <span className="font-mono text-gray-700">{apiVersion}</span>
+            )}
+            {online && sdkStatus === 'upgrade' ? (
+              <button onClick={handleUpgrade} disabled={upgrading}
+                className="flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-50 cursor-pointer transition-colors">
+                <ArrowUpCircle className="w-3 h-3" />
+                {upgrading ? tp('upgrading') : apiVersion === '未安装' ? '安装' : '更新'}
+              </button>
+            ) : sdkStatus === 'latest' ? (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-green-50 text-green-600 font-medium">{tp('latest')}</span>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <span className="text-[11px] text-gray-400">{tp('apiVersion')}</span>
+            <span className="font-mono text-gray-600">{apiVersion}</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs min-w-0">
+            <span className="text-[11px] text-gray-400 shrink-0">{tp('firmwareVersion')}</span>
+            {/* 显示文本用截断值（原截断逻辑）；代际徽标基于原始完整串解析（截断会吞掉尾缀 "-vN"） */}
+            <span className="font-mono text-gray-600 max-w-[160px] truncate" title={firmwareVersion}>
+              {firmwareVersion.match(/v\d+\.\d+\.\d+/)?.[0] ?? firmwareVersion}
+            </span>
+            {(() => {
+              // 固件版本尾缀代际徽标（v2/v3）：无尾缀（旧版本串/未上报）不显示
+              const gen = parseFirmwareVersionGen(firmwareVersion)
+              if (!gen) return null
+              return (
+                <span className="text-[10px] px-1.5 py-px rounded-full bg-gray-100 text-gray-500 font-medium shrink-0">
+                  {gen.toUpperCase()}
+                </span>
+              )
+            })()}
+          </div>
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <span className="text-[11px] text-gray-400">{tp('sdkUpgrade')}</span>
+            {online && sdkStatus === 'upgrade' ? (
+              <button onClick={handleUpgrade} disabled={upgrading}
+                className="flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-50 cursor-pointer transition-colors">
+                <ArrowUpCircle className="w-3.5 h-3.5" />{upgrading ? tp('upgrading') : tp('upgrade')}
+              </button>
+            ) : sdkStatus === 'latest' ? (
+              <span className="text-[10px] px-2 py-0.5 rounded bg-green-50 text-green-600 font-medium">{tp('latest')}</span>
+            ) : (
+              <span className="text-[10px] px-2 py-0.5 rounded bg-gray-50 text-gray-400">{t('maintenance:devicePwd.unknown')}</span>
+            )}
+          </div>
+        </>
       )}
-      <div className="flex items-center gap-1.5 text-xs shrink-0">
-        <span className="text-[11px] text-gray-400">{tp('apiVersion')}</span>
-        <span className="font-mono text-gray-600">{apiVersion}</span>
-      </div>
-      <div className="flex items-center gap-1.5 text-xs min-w-0">
-        <span className="text-[11px] text-gray-400 shrink-0">{tp('firmwareVersion')}</span>
-        <span className="font-mono text-gray-600 max-w-[160px] truncate" title={firmwareVersion}>{firmwareVersion}</span>
-      </div>
-      <div className="flex items-center gap-1.5 text-xs shrink-0">
-        <span className="text-[11px] text-gray-400">{tp('sdkUpgrade')}</span>
-        {online && sdkStatus === 'upgrade' ? (
-          <button onClick={handleUpgrade} disabled={upgrading}
-            className="flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md bg-blue-50 text-blue-600 hover:bg-blue-100 disabled:opacity-50 cursor-pointer transition-colors">
-            <ArrowUpCircle className="w-3.5 h-3.5" />{upgrading ? tp('upgrading') : mode === 'v2' ? tp('update') : tp('upgrade')}
-          </button>
-        ) : sdkStatus === 'latest' ? (
-          <span className="text-[10px] px-2 py-0.5 rounded bg-green-50 text-green-600 font-medium">{tp('latest')}</span>
-        ) : (
-          <span className="text-[10px] px-2 py-0.5 rounded bg-gray-50 text-gray-400">{t('maintenance:devicePwd.unknown')}</span>
-        )}
-      </div>
       <div className="w-px h-4 bg-gray-200 shrink-0" />
       <div className="flex items-center gap-1.5 shrink-0">
         <span className="flex items-center gap-1 text-[11px] text-gray-400">
@@ -222,14 +323,18 @@ export function DeviceInfoBar({ device }: Props) {
             </div>
             {(editTarget.mode === 'change' || editTarget.mode === 'clear') && (
               <input type="password" placeholder={tp('currentPassword')} value={currentPwd} onChange={e => setCurrentPwd(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter' && editTarget.mode === 'clear') void submitPassword() }} autoFocus
                 className="w-full text-sm px-3 py-2 border border-gray-200 rounded-lg mb-2.5 outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100" />
             )}
             {editTarget.mode !== 'clear' && (
               <>
                 <input type="password" placeholder={tp('newPassword')} value={newPwd} onChange={e => setNewPwd(e.target.value)}
+                  autoFocus={editTarget.mode === 'set'}
                   className="w-full text-sm px-3 py-2 border border-gray-200 rounded-lg mb-2.5 outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100" />
                 <input type="password" placeholder={tp('confirmPassword')} value={confirmPwd} onChange={e => setConfirmPwd(e.target.value)}
-                  className="w-full text-sm px-3 py-2 border border-gray-200 rounded-lg mb-2.5 outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100" />
+                  onKeyDown={e => { if (e.key === 'Enter') void submitPassword() }}
+                  className="w-full text-sm px-3 py-2 border border-gray-200 rounded-lg mb-1.5 outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100" />
+                <p className="text-[11px] text-gray-400 mb-1">{tp('passwordFormatHint')}</p>
               </>
             )}
             <div className="flex justify-end gap-2 mt-4">

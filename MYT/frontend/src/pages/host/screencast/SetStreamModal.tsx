@@ -1,12 +1,15 @@
+// 设流弹窗（推流地址配置）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Browser } from '@wailsio/runtime'
 import QRCode from 'qrcode'
-import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import * as FileService from '../../../../bindings/github.com/moyunteng/myt/fileservice'
+import * as SdkApiService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import * as FileService from '../../../../bindings/github.com/moyunteng/myt/services/sdkapi/file/fileservice'
 import { AndroidInfo } from '../../../types/index'
-import { useModalEnter } from '../../../hooks/useModalAnimation'
-import Select from '../../../components/Select'
+import { useModalEnter } from '../../../hooks/ui/anim/useModalAnimation'
+import Select from '../../../components/ui/Select'
+import { APP_DOWNLOAD_URL } from '../../../api/constants'
 
 type StreamType = '' | 'image' | 'video' | 'app'
 
@@ -16,9 +19,8 @@ interface Props {
   onClose: () => void
 }
 
-/** APP 下载链接 */
-const APP_DOWNLOAD_URL = 'http://d.moyunteng.com/download/mytcloudphone_v1.3_20260302.apk'
 
+/** 设流弹窗：为容器配置推流地址（RTMP 参数下发）。 */
 export default function SetStreamModal({ deviceIP, android, onClose }: Props) {
   const { t } = useTranslation()
   const [streamType, setStreamType] = useState<StreamType>('')
@@ -198,7 +200,7 @@ export default function SetStreamModal({ deviceIP, android, onClose }: Props) {
           {streamType !== 'app' && (
             <button
               onClick={handleConfirm}
-              disabled={!streamType || (streamType !== 'app' && !filePath) || loading}
+              disabled={!streamType || !filePath || loading}
               className="px-4 py-1.5 text-xs text-white bg-blue-500 rounded-lg hover:bg-blue-600 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {loading ? t('host:screencast.setStream.processing') : t('host:screencast.setStream.confirm')}

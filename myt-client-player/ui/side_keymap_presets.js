@@ -46,6 +46,13 @@ function kmOnUIUpdated(prevActive){
 // 编辑会话与方案切换类操作互斥:工作副本(km.work)指向进入编辑时的预设,
 // 中途换/删/建方案会让「完成」保存到错误目标,一律拦截并提示。
 document.addEventListener('click', function(e){
+  // macOS 无键位覆盖层实现:方案管理类操作会静默 no-op 或造成本地态错乱,统一拦截
+  if(state.sidePlatform==='darwin' &&
+     (e.target.id==='km-preset-new'||e.target.id==='km-preset-del'||e.target.id==='km-rename'||
+      e.target.id==='km-export-btn'||e.target.id==='km-import-btn')){
+    kmStatus('键位编辑暂不支持 macOS', true);
+    return;
+  }
   if(e.target.id === 'km-preset-new'){
     if(km.editing){ kmStatus('请先完成或取消编辑', true); return; }
     kmPendingRename = true; // 名称由 Go 自动编号,建好即弹重命名可直接改名
@@ -92,15 +99,8 @@ document.addEventListener('click', function(e){
   }
 });
 
-// 切换方案:编辑中下拉框已由 kmRenderPresets 禁用,此处兜底拦截(双保险)
-document.addEventListener('change', function(e){
-  if(e.target.id !== 'km-preset-select') return;
-  if(km.editing){
-    kmStatus('请先完成或取消编辑', true);
-    return;
-  }
-  kmSend({cmd:'km_preset_select', arg:e.target.value});
-});
+// 切换方案:自绘下拉的 onChange 在 side_keymap.js kmRenderPresets 里直发,
+// 编辑中由组件 setDisabled + onChange 兜底拦截(双保险)
 
 // ─── 重命名:方案卡名称原地变输入框,Enter 提交 / Esc 取消 / 失焦提交 ─────────
 function kmStartRename(){

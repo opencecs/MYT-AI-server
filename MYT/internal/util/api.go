@@ -1,3 +1,5 @@
+// Package util 通用工具：日志（级别可控）、HTTP 客户端与限流、并行 worker、
+// 控制台附加、滚动日志写入等无业务依赖的基础设施。
 package util
 
 import (

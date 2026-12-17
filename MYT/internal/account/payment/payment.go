@@ -10,10 +10,12 @@ import (
 
 	"github.com/moyunteng/myt/internal/account/slot"
 	"github.com/moyunteng/myt/internal/auth"
+	"github.com/moyunteng/myt/internal/consts"
 	"github.com/moyunteng/myt/internal/util"
 )
 
-var ErrTokenExpired = fmt.Errorf("token已过期")
+// ErrTokenExpired 授权 token 过期（登录态错误，带 [NOT_LOGGED_IN] 码前缀）。
+var ErrTokenExpired = fmt.Errorf("%s token已过期", consts.ErrCodeNotLoggedIn)
 var ErrAPIFailed = fmt.Errorf("API请求失败")
 
 // truncateBody 截断 body 日志，避免输出过长
@@ -72,6 +74,7 @@ type Service struct {
 	slotSvc *slot.Service
 }
 
+// NewService 创建授权服务（moyunteng.com API 客户端）。
 func NewService() *Service {
 	return &Service{
 		apiURL: "https://www.moyunteng.com/api/api.php",
@@ -79,6 +82,7 @@ func NewService() *Service {
 	}
 }
 
+// SetSlotService 注入坑位服务（套餐与坑位联动）。
 func (s *Service) SetSlotService(svc *slot.Service) {
 	s.slotSvc = svc
 }
@@ -180,7 +184,7 @@ func (s *Service) postAPI(apiType string, data map[string]string) ([]byte, error
 	return util.MoyuntengPost(s.client, s.apiURL, params)
 }
 
-// Package 套餐
+// Package 套餐商品信息（名称/价格/时长）。
 type Package struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -197,13 +201,13 @@ type DeviceBindInfo struct {
 // SlotExpireInfo 坑位到期信息
 type SlotExpireInfo struct {
 	SlotIndex int    `json:"slot_index"`
-	ExpireTs  string `json:"expire_ts"`  // Unix秒级时间戳字符串，"0"表示无/已过期
-	State     int    `json:"state"`      // 0=正常, 1=即将到期(3天内), 2=已过期
+	ExpireTs  string `json:"expire_ts"` // Unix秒级时间戳字符串，"0"表示无/已过期
+	State     int    `json:"state"`     // 0=正常, 1=即将到期(3天内), 2=已过期
 }
 
 // DeviceSlotInfo 设备坑位到期信息
 type DeviceSlotInfo struct {
-	DeviceID string          `json:"device_id"`
+	DeviceID string           `json:"device_id"`
 	Slots    []SlotExpireInfo `json:"slots"`
 }
 

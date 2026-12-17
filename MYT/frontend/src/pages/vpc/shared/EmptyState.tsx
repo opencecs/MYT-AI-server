@@ -1,3 +1,5 @@
+
+// EmptyState（shared）：组件文件。
 import type { LucideIcon } from 'lucide-react'
 
 interface EmptyStateProps {

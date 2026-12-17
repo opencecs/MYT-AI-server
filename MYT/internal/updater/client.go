@@ -1,3 +1,5 @@
+// Package updater 客户端自更新：更新检查、ZIP 下载校验、提权安装与断电恢复。
+// 平台相关实现按 install_*.go 拆分。
 package updater
 
 import (

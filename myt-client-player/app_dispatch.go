@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"runtime"
+	"strconv"
 	"sync/atomic"
 	"unicode"
 )
+
+// goosName runtime.GOOS 透传（stateJSON 的 sidePlatform 字段；UI 平台分支用）。
+func goosName() string { return runtime.GOOS }
 
 // ─── WebView message dispatch ─────────────────────────────────────────────────
 
@@ -26,7 +31,7 @@ type MessageHost interface {
 	BroadcastPrimary(addr string)
 	ListCameras() []string
 	ListMics() []string
-	StartCameraPush(camName, micName, src string) bool
+	StartCameraPush(camName, micName, src, transport string) bool
 	StopCameraPush()
 	SetSpeakerOff(off bool)
 	IsSpeakerOff() bool
@@ -152,21 +157,40 @@ func (a *App) dispatchMessage(raw string, host MessageHost) {
 		tel, _ := msg["tel"].(string)
 		go host.AddContact(name, tel)
 	case "upload_file":
-		// 侧边栏勾选「自动授予运行时权限」随消息传入（对话框是模态的，读取时序安全）
+		// 侧边栏勾选「自动授予运行时权限」随消息传入（对话框是模态的，读取时序安全）；
+		// targetdir 目标目录（空 = 默认 /sdcard/upload），App 级状态 + 持久化（app_upload_target.go）
 		autogrant, _ := msg["autogrant"].(bool)
 		apkAutoGrant.Store(autogrant)
+		targetDir, _ := msg["targetdir"].(string)
+		setUploadTargetDir(a, targetDir)
 		go host.UploadFile()
 	case "upload_file_base64":
 		name, _ := msg["name"].(string)
 		b64, _ := msg["data"].(string)
 		autogrant, _ := msg["autogrant"].(bool)
 		apkAutoGrant.Store(autogrant)
+		targetDir, _ := msg["targetdir"].(string)
+		setUploadTargetDir(a, targetDir)
 		if name != "" && b64 != "" {
 			go host.UploadFileBase64(name, b64)
 		}
+	case "upload_targetdir":
+		// 侧边栏目标目录输入变化时持久化（面板重载后经 SyncState 的 uploadDir 回填）
+		targetDir, _ := msg["arg"].(string)
+		setUploadTargetDir(a, targetDir)
+	case "upload_pick_dirs":
+		// 目标目录选择器：拉设备 /sdcard 一级目录（app_upload_dirs.go）推回面板渲染。
+		// 拉取失败返回空列表——面板据此回落静态候选集。
+		go func() {
+			dirs := a.listDeviceDirs()
+			if h, ok := host.(interface{ EvalUploadDirs([]string) }); ok {
+				h.EvalUploadDirs(dirs)
+			}
+		}()
 	case "cam_start", "cam_switch":
 		micName, _ := msg["mic"].(string)
 		src, _ := msg["src"].(string)
+		transport, _ := msg["transport"].(string) // 传输层选择："whip"=WHIP，其他（含缺省）=TLV
 		if !isPseudoSrc(src) {
 			src = camSrcCam // 非法值回落真实摄像头
 		}
@@ -174,7 +198,7 @@ func (a *App) dispatchMessage(raw string, host MessageHost) {
 			argStr = "" // 伪源不携带摄像头名
 		}
 		go func() {
-			host.StartCameraPush(argStr, micName, src)
+			host.StartCameraPush(argStr, micName, src, transport)
 			host.SyncState()
 		}()
 	case "cam_stop":
@@ -210,6 +234,19 @@ func (a *App) dispatchMessage(raw string, host MessageHost) {
 		// 运行态按键提醒开关(雷电「在游戏中显示按键提醒」同款)
 		if h, ok := host.(interface{ KeymapHintsToggle(bool) }); ok {
 			h.KeymapHintsToggle(argStr == "1")
+		}
+	case "km_opacity":
+		if v, err := strconv.Atoi(argStr); err == nil {
+			if h, ok := host.(interface{ KeymapSetOpacity(int) }); ok {
+				h.KeymapSetOpacity(v)
+			}
+		}
+	case "km_template":
+		if a.Keymap != nil {
+			a.Keymap.applyBuiltinTemplate(argStr)
+		}
+		if h, ok := host.(interface{ EvalKeymapUI() }); ok {
+			h.EvalKeymapUI()
 		}
 	case "km_preset_new":
 		if a.Keymap != nil {
@@ -395,27 +432,30 @@ func (a *App) dispatchKeyboard(msg map[string]any, host MessageHost) {
 // ─── State sync ───────────────────────────────────────────────────────────────
 
 type appState struct {
-	Clarity     int        `json:"clarity"`
-	Topmost     bool       `json:"topmost"`
-	Rotated     bool       `json:"rotated"`
-	CtrlList    []ctrlItem `json:"ctrlList"`
-	AllCtrlList []ctrlItem `json:"allCtrlList"`
-	DeviceAddr  string     `json:"deviceAddr"`
-	ConnState   string     `json:"connState"`
-	SmsEnabled  bool       `json:"smsEnabled"`
-	Controlled  bool       `json:"controlled"`
-	PrimaryAddr string     `json:"primaryAddr"`
+	Clarity      int        `json:"clarity"`
+	Topmost      bool       `json:"topmost"`
+	Rotated      bool       `json:"rotated"`
+	CtrlList     []ctrlItem `json:"ctrlList"`
+	AllCtrlList  []ctrlItem `json:"allCtrlList"`
+	DeviceAddr   string     `json:"deviceAddr"`
+	ConnState    string     `json:"connState"`
+	SmsEnabled   bool       `json:"smsEnabled"`
+	Controlled   bool       `json:"controlled"`
+	PrimaryAddr  string     `json:"primaryAddr"`
 	SelfAddr     string     `json:"selfAddr"`
 	CamAvailable bool       `json:"camAvailable"`
 	CamRunning   bool       `json:"camRunning"`
-	CamSource    string     `json:"camSource"` // 当前推流源："cam"/"screenDevice"/"screenDesktop"
+	CamSource    string     `json:"camSource"`   // 当前推流源："cam"/"screenDevice"/"screenDesktop"
 	CamOtherInfo string     `json:"camOtherInfo"`
-	SpeakerOff  bool       `json:"speakerOff"`
-	KmEnabled   bool       `json:"kmEnabled"`
-	KmEntries   int        `json:"kmEntries"`
+	WhipAvailable bool      `json:"camWhipAvailable"` // 侧边栏 WHIP 传输选项可用性（whip 构建 + 启动参数启用；否则置灰）
+	SpeakerOff   bool       `json:"speakerOff"`
+	KmEnabled    bool       `json:"kmEnabled"`
+	KmEntries    int        `json:"kmEntries"`
+	SidePlatform string     `json:"sidePlatform"` // "darwin"/"windows"/"linux"（UI 平台分支，如 darwin 专属扫码源）
+	UploadDir    string     `json:"uploadDir"`    // 侧边栏上传目标目录（""=默认 /sdcard/upload）
 }
 
-func (a *App) stateJSON() string {
+func (a *App) snapshotState() appState {
 	clarity := atomic.LoadInt32(&a.Clarity)
 	connState := atomic.LoadInt32(&a.ConnState)
 	connRetry := atomic.LoadInt32(&a.ConnRetry)
@@ -439,6 +479,7 @@ func (a *App) stateJSON() string {
 	selfAddr := a.SelfAddr
 	a.ctrlMu.Unlock()
 	camAvail := a.CamPusher != nil && a.CamPusher.Available()
+	camWhipAvail := a.CamPusher != nil && a.CamPusher.WhipAvailable()
 	camRun := false
 	camOther := ""
 	camSrc := ""
@@ -456,7 +497,7 @@ func (a *App) stateJSON() string {
 	if a.Keymap != nil {
 		a.Keymap.SnapshotBinding(&kmEnabled, &kmEntries)
 	}
-	b, _ := json.Marshal(appState{
+	return appState{
 		Clarity:      int(clarity),
 		Topmost:      a.Topmost.Load(),
 		Rotated:      a.Rotated.Load(),
@@ -472,9 +513,16 @@ func (a *App) stateJSON() string {
 		CamRunning:   camRun,
 		CamSource:    srcLabel(camSrc),
 		CamOtherInfo: camOther,
-		SpeakerOff:  a.SpeakerOff.Load(),
-		KmEnabled:   kmEnabled,
-		KmEntries:   kmEntries,
-	})
+		WhipAvailable: camWhipAvail,
+		SpeakerOff:   a.SpeakerOff.Load(),
+		KmEnabled:    kmEnabled,
+		KmEntries:    kmEntries,
+		SidePlatform: goosName(),
+		UploadDir:    uploadTargetDir(a),
+	}
+}
+
+func (a *App) stateJSON() string {
+	b, _ := json.Marshal(a.snapshotState())
 	return string(b)
 }

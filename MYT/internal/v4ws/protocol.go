@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/moyunteng/myt/internal/config"
+	"github.com/moyunteng/myt/internal/v4host"
 )
 
 // 帧类型（服务端 → 客户端四种，协议文档 §4）
@@ -96,6 +97,10 @@ type InstanceItem struct {
 	ADBPort     int32 `json:"adb_port"`
 	CastPort    int32 `json:"cast_port"`
 	ControlPort int32 `json:"control_port"`
+
+	// HostPorts host 侧映射端口（host_ports，云机实例才有；nil=非云机/旧 SDK）。
+	// 外部播放器直连端口来源；非云机回落固定端口（v4host.CastPortsByInstance）。
+	HostPorts *v4host.HostPorts `json:"host_ports,omitempty"`
 
 	CPUCores   int32 `json:"cpu_cores"`
 	MemoryMB   int32 `json:"memory_mb"`

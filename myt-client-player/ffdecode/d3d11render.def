@@ -14,6 +14,7 @@ EXPORTS
     D3D11R_Resize
     D3D11R_SetRotation
     D3D11R_SetFill
+    D3D11R_SetColorMatrix
     D3D11R_Present
     D3D11R_LumaProbeSlot
     D3D11R_WgcInit

@@ -1,5 +1,7 @@
-import { createContext, useContext, useState, useEffect, useCallback } from 'react'
-import * as PaymentService from '../../bindings/github.com/moyunteng/myt/paymentservicewrapper'
+// 认证 Context：登录态/用户名/登录弹窗 + 会话过期处理。
+
+import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react'
+import * as PaymentService from '../../bindings/github.com/moyunteng/myt/services/paymentauth/paymentservicewrapper'
 import { Events } from '@wailsio/runtime'
 
 interface AuthState {
@@ -24,19 +26,22 @@ const AuthContext = createContext<AuthState>({
 
 export const AuthProvider = AuthContext.Provider
 
+/** 读取认证上下文（登录态/用户名/登录弹窗控制；必须在 AuthProvider 内使用）。 */
 export function useAuth() {
   return useContext(AuthContext)
 }
 
 /**
- * 判断错误是否表示"需要登录"（后端未登录时返回"请先登录魔云腾账号"）。
- * 调用方捕获错误后可用此函数决定是否弹登录弹窗。
+ * 判断错误是否表示"需要登录"。稳定匹配约定：后端登录态相关错误消息以
+ * `[NOT_LOGGED_IN]` 码前缀开头（码 token 任何语言下不变，中文描述跟在后面）。
+ * 兼容期保留中文子串 fallback（后端旧版未发码前缀期间）——后端全量发版后移除。
  */
 export function isLoginRequiredError(err: unknown): boolean {
   const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err ?? '')
-  return msg.includes('请先登录') || msg.includes('未登录') || msg.includes('登录已过期') || msg.includes('请先登录魔云腾账号')
+  return msg.includes('[NOT_LOGGED_IN]') || msg.includes('请先登录') || msg.includes('未登录') || msg.includes('登录已过期')
 }
 
+/** 认证状态根 hook：登录/登出 + 未登录自动弹窗 + 会话过期事件订阅。 */
 export function useAuthState(): AuthState {
   const [loggedIn, setLoggedIn] = useState(false)
   const [username, setUsername] = useState('')
@@ -84,5 +89,8 @@ export function useAuthState(): AuthState {
   const openLoginPrompt = useCallback(() => setLoginPromptOpen(true), [])
   const closeLoginPrompt = useCallback(() => setLoginPromptOpen(false), [])
 
-  return { loggedIn, username, login, logout, loginPromptOpen, openLoginPrompt, closeLoginPrompt }
+  return useMemo(
+    () => ({ loggedIn, username, login, logout, loginPromptOpen, openLoginPrompt, closeLoginPrompt }),
+    [loggedIn, username, login, logout, loginPromptOpen, openLoginPrompt, closeLoginPrompt],
+  )
 }

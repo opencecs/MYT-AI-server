@@ -2,7 +2,7 @@
 // （utils/containerName.ts 的 containerDisplayName：≥3 段拆短名 + 坑位号防御）。
 // 规范：视图显示用 androidDisplayName，hover title 与持久化数据保留原始全名。
 import type { AndroidInfo } from '../../types/index'
-import { containerDisplayName } from '../../utils/containerName'
+import { containerDisplayName } from '../../utils/device/containerName'
 
 /** 流媒体页云机显示名 = 备注 || 短名（与 SlotView/CardHeader/SwitchAndroidModal 同规则） */
 export function androidDisplayName(a: AndroidInfo, notes: Record<string, string>): string {

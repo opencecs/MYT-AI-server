@@ -3,9 +3,10 @@
 // 行为对齐 pc-android-client StreamManagement.vue 右侧面板。
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../../components/Toast'
-import ConfirmDialog from '../../../components/ConfirmDialog'
-import { useAndroidNotes } from '../../../hooks/useNoteSync'
+import { showToast } from '../../../components/ui/Toast'
+import ConfirmDialog from '../../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../../hooks/ui/useConfirm'
+import { useAndroidNotes } from '../../../hooks/device/useNoteSync'
 import { distributionDisplayName } from '../androidName'
 import type { DeviceState } from '../../../types/index'
 import type { useStreamManager } from '../useStreamManager'
@@ -24,12 +25,15 @@ interface Props {
   onEdit: (record: Distribution) => void
 }
 
+/** 流分发面板：分发任务列表 + 新建/停止操作。 */
 export default function DistributionPanel({ mgr, devices, onDistribute, onEdit }: Props) {
   const { t } = useTranslation()
   const { notes } = useAndroidNotes()
   const [refreshing, setRefreshing] = useState(false)
   const [busyId, setBusyId] = useState('')
-  const [pendingDelete, setPendingDelete] = useState<Distribution | null>(null)
+  // 删除二次确认（useConfirm 收编；原 pendingDelete 携带分发对象 → ask 闭包捕获）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
+  const askDelete = (d: Distribution) => ask(t('stream:dist.deleteTitle'), t('stream:dist.deleteConfirm'), () => handleDelete(d))
   const refreshingRef = useRef(false)
   const autoSyncDoneRef = useRef(false)
   const checkStatusRef = useRef<() => void>(() => {})
@@ -172,10 +176,8 @@ export default function DistributionPanel({ mgr, devices, onDistribute, onEdit }
     }
   }
 
-  const handleDelete = async () => {
-    if (!pendingDelete) return
-    mgr.setDistributions(prev => prev.filter(d => d.id !== pendingDelete.id))
-    setPendingDelete(null)
+  const handleDelete = async (target: Distribution) => {
+    mgr.setDistributions(prev => prev.filter(d => d.id !== target.id))
     showToast(t('stream:dist.deleted'), 'success')
   }
 
@@ -218,7 +220,7 @@ export default function DistributionPanel({ mgr, devices, onDistribute, onEdit }
             className="px-2 py-1 text-[10px] bg-emerald-500 text-white rounded hover:bg-emerald-600">
             {t('stream:dist.projection')}
           </button>
-          <button onClick={() => setPendingDelete(item)}
+          <button onClick={() => askDelete(item)}
             className="px-2 py-1 text-[10px] bg-red-500 text-white rounded hover:bg-red-600">
             {t('button.delete')}
           </button>
@@ -306,13 +308,11 @@ export default function DistributionPanel({ mgr, devices, onDistribute, onEdit }
           </table>
         </div>
       </div>
-      {pendingDelete && (
-        <ConfirmDialog
-          title={t('stream:dist.deleteTitle')}
-          message={t('stream:dist.deleteConfirm')}
+      {confirmAction && (
+        <ConfirmDialog title={confirmAction.title} message={confirmAction.message}
           confirmLabel={t('button.confirm')}
-          onConfirm={handleDelete}
-          onCancel={() => setPendingDelete(null)} />
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)} />
       )}
     </div>
   )

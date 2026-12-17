@@ -3,7 +3,7 @@
 package main
 
 import (
-	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -32,42 +32,73 @@ func (d *H264Decoder) SetD3D11Device(device uintptr) {
 	d.extDev = device
 }
 
+// sendControlCmd 向解码 OS 线程投递控制指令并等待完成（带 2s 超时），
+// 确保 Flush / ReopenSoftware / SetTextureOutput 与帧解码严格串行执行，无跨线程竞态。
+func (d *H264Decoder) sendControlCmd(kind decodeCmdKind, flag bool) bool {
+	if d.handle == 0 {
+		return false
+	}
+	req := &decodeReq{
+		kind:  kind,
+		flag:  flag,
+		reply: make(chan decodeReply, 1),
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-d.doneCh:
+		return false
+	case d.cmdCh <- req:
+	case <-timer.C:
+		logf("[decode] control cmd=%d enqueue timeout\n", kind)
+		return false
+	}
+
+	select {
+	case r := <-req.reply:
+		return r.ok
+	case <-d.doneCh:
+		req.abandoned.Store(true)
+		return false
+	case <-timer.C:
+		req.abandoned.Store(true)
+		logf("[decode] control cmd=%d wait timeout\n", kind)
+		return false
+	}
+}
+
+// Flush 清空解码器内部参考帧缓冲（DPB）与错帧计数（重连/清晰度切换时调用）。
+// 通过解码 OS 线程串行执行，避免与 decodeOnThread 并发竞争。
+func (d *H264Decoder) Flush() bool {
+	return d.sendControlCmd(cmdFlush, false)
+}
+
 // SetTextureOutput 开关纹理输出路径（默认开）。渲染器无 NV12 SRV 能力（无 D3D11.3）
 // 或纹理拷贝失败时关闭：硬解帧也走 FF_ReceiveBGRA（transfer_data+sws_scale）输出 BGRA。
+// 通过解码 OS 线程串行执行。
 func (d *H264Decoder) SetTextureOutput(enable bool) {
 	if ffProcSetTextureOutput == 0 || d.handle == 0 {
 		return
 	}
-	mode := uintptr(0)
-	if enable {
-		mode = 1
-	}
-	logf("[decode] SetTextureOutput(%v)\n", enable)
-	purego.SyscallN(ffProcSetTextureOutput, d.handle, mode)
+	d.sendControlCmd(cmdSetTextureOutput, enable)
 }
 
 // ReopenSoftware 硬解卡死回退软解（mpv force_fallback 等价物）。
-// 在解码线程调（FF_ReopenSoftware 同线程销毁 D3D11VA 资源）。返回 true=成功切软解。
+// 投递到解码 OS 线程串行执行（同线程销毁 D3D11VA 资源，不与 decodeOnThread 竞态）。
 func (d *H264Decoder) ReopenSoftware() bool {
 	if ffProcReopenSoftware == 0 || d.handle == 0 {
 		return false
 	}
-	ret, _, _ := purego.SyscallN(ffProcReopenSoftware, d.handle)
-	if ret != 0 {
-		logf("[fallback] FF_ReopenSoftware failed: ret=%d\n", ret)
-		return false
-	}
-	logf("[fallback] reopened as software decoder (GPU decode stalled)\n")
-	return true
+	return d.sendControlCmd(cmdReopenSoftware, false)
 }
 
-// IsSoftware 返回当前是否已切软解（codec 无 hwDevCtx 或已关）。
+// IsSoftware 返回当前是否已切软解（无锁读取解码线程维护的原子状态，不跨线程调 C 函数）。
 func (d *H264Decoder) IsSoftware() bool {
-	if ffProcIsSoftware == 0 || d.handle == 0 {
+	if d.handle == 0 {
 		return true
 	}
-	ret, _, _ := purego.SyscallN(ffProcIsSoftware, d.handle)
-	return ret != 0
+	return d.isSoftware.Load()
 }
 
 // ReceiveBGRA 对 FF_DecodeTexture 返回 4（软解帧已 receive）的帧转 BGRA，避免重复 send_packet。
@@ -97,8 +128,6 @@ func (d *H264Decoder) UnrefFrame(frame uintptr) {
 // frameErrorFlags 返回解码器最近 receive 帧的 decode_error_flags
 // （FF_DECODE_ERROR_*：1=INVALID_BITSTREAM 2=MISSING_REFERENCE 4=CONCEALMENT）。
 // dll 无该导出（旧版）时返回 0 = 不做过滤，保持兼容。
-// 智能丢帧丢 P/B 后解码器参考链断裂，FFmpeg 错误掩盖输出错帧（旧画面+撕裂混合），
-// 内容随机 → UV/亮度探针难判，解码器自己的错误标志是最可靠信号：非 0 即丢弃保上一帧。
 func (d *H264Decoder) frameErrorFlags() int {
 	if ffProcFrameErrFlags == 0 || d.handle == 0 {
 		return 0
@@ -107,49 +136,12 @@ func (d *H264Decoder) frameErrorFlags() int {
 	return int(int32(ret))
 }
 
-var frameErrDropCount atomic.Int32
-
-// 错帧过滤连续计数兜底：丢包/PLI 重建后解码器参考链断裂，连续错帧若被全丢，
-// 等不到 IDR 会永久冻结（GOP 内大部分帧 flags!=0）。同一解码会话连续 ≥N 帧
-// 错帧被丢后停止过滤（放行显示错帧），直到下一个 flags==0 好帧重置计数。
-// 最坏情况从「永久冻结」降级为「显示错帧（花屏/旧画面）」，由下一个 IDR 自愈。
-const errFrameFilterMaxConsecutive = 6
-
-var (
-	frameErrConsec    atomic.Int32 // 连续被丢的错帧计数（flags==0 好帧重置）
-	frameErrFilterOff atomic.Bool  // 兜底触发后本轮过滤已停（好帧到达重置）
-)
-
-// shouldDropErrorFrame 错帧过滤决策：返回 true=丢弃本帧。
-// 连续 ≥errFrameFilterMaxConsecutive 帧被丢后兜底放行（日志记录降级事件）。
-func shouldDropErrorFrame(flags int) bool {
-	if flags == 0 {
-		// 好帧：重置计数，恢复过滤
-		if frameErrFilterOff.Swap(false) {
-			logf("[decode] good frame received, error-frame filter re-enabled\n")
-		}
-		frameErrConsec.Store(0)
-		return false
+// frameColorspace 返回解码器最近 receive 帧的 AVColorSpace 枚举值（1=BT.709，2=UNSPECIFIED）。
+// 旧版 dll 无该导出时返回 2（未指定，渲染侧回退 BT.601）。
+func (d *H264Decoder) frameColorspace() int {
+	if ffProcFrameColorspace == 0 || d.handle == 0 {
+		return 2
 	}
-	if frameErrFilterOff.Load() {
-		return false // 兜底已触发：放行显示
-	}
-	n := frameErrConsec.Add(1)
-	if n >= errFrameFilterMaxConsecutive {
-		frameErrFilterOff.Store(true)
-		c := frameErrDropCount.Load()
-		logf("[decode] error-frame filter disabled after %d consecutive dropped (total dropped=%d), showing error frames\n",
-			n, c)
-		return false
-	}
-	return true
-}
-
-// errFrameFiltered 错帧丢弃诊断日志（首 5 条 + 每 100 条一条）。
-func errFrameFiltered(flags int) {
-	c := frameErrDropCount.Add(1)
-	if c <= 5 || c%100 == 0 {
-		logf("[decode] decode_error frame #%d dropped (hold last frame, flags=%d missing_ref=%v conceal=%v)\n",
-			c, flags, flags&2 != 0, flags&4 != 0)
-	}
+	ret, _, _ := purego.SyscallN(ffProcFrameColorspace, d.handle)
+	return int(int32(ret))
 }

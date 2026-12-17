@@ -1,20 +1,37 @@
 import { useState, useEffect, memo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as PaymentService from '../../../bindings/github.com/moyunteng/myt/paymentservicewrapper'
-import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
+import * as PaymentService from '../../../bindings/github.com/moyunteng/myt/services/paymentauth/paymentservicewrapper'
+import * as DiscoverService from '../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
 import { DeviceState } from '../../types/index'
 import { BindInfo, SlotExpireInfo, DeviceSlotInfo } from './types'
-import { PackageModal } from './PackageModal'
-import { QrCodeModal } from './QrCodeModal'
-import { HostLicenseCard } from './HostLicenseCard'
-import { getErrorMessage } from '../../utils/error'
+import { PackageModal } from './order/PackageModal'
+import { HostLicenseCard } from './license/HostLicenseCard'
+import { getErrorMessage } from '../../utils/ui/error'
 import { useAuth } from '../../hooks/useAuth'
-import { usePaymentOrder } from './usePaymentOrder'
-import { RefreshCw, Search, Lock } from 'lucide-react'
+import { usePaymentOrder } from './order/usePaymentOrder'
+import { PaymentHeader } from './order/PaymentHeader'
+import { RenewBar } from './order/RenewBar'
+import { OrdersModal } from './order/OrdersModal'
+import { Lock } from 'lucide-react'
 
 // 切回 tab 时静默补拉的节流窗口：短时间内反复进出视口不重复打点授权 API
 const SILENT_REFRESH_MIN_MS = 30_000
 
+// 共用纯函数：设置某设备的选中坑位集合（indices=null/空 表示清空该设备），
+// 返回新 Map、不改原 Map。toggleSlot / 套餐弹窗移除 / 设备级与页面级全选共用。
+function setDeviceSlots(
+  map: Map<string, Set<number>>, deviceID: string, indices: number[] | null,
+): Map<string, Set<number>> {
+  const next = new Map(map)
+  if (!indices || indices.length === 0) {
+    next.delete(deviceID)
+  } else {
+    next.set(deviceID, new Set(indices))
+  }
+  return next
+}
+
+/** 授权（支付）页：登录态 + 主机授权卡 + 套餐/订单入口。 */
 function PaymentPage() {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(false)
@@ -33,6 +50,10 @@ function PaymentPage() {
   const [slotExpireData, setSlotExpireData] = useState<Map<string, SlotExpireInfo[]>>(new Map())
   const [selectedSlots, setSelectedSlots] = useState<Map<string, Set<number>>>(new Map())
   const [search, setSearch] = useState('')
+  // 订单记录弹窗开关（订单管理入口在 PaymentHeader 右上）
+  const [showOrders, setShowOrders] = useState(false)
+  // 续费天数选择（底栏 RenewBar 下拉与套餐弹窗共用；空=未选，渲染时回落 packages[0]）
+  const [selectedPkgId, setSelectedPkgId] = useState('')
   const pageRef = useRef<HTMLDivElement>(null)
 
   const filteredDevices = search.trim()
@@ -42,17 +63,29 @@ function PaymentPage() {
   const totalSelectedCount = Array.from(selectedSlots.values()).reduce((sum, s) => sum + s.size, 0)
 
   const {
-    packages, showPackageModal, setShowPackageModal,
-    payMethod, setPayMethod, orderInfo, polling,
+    packages, loadPackages, showPackageModal, setShowPackageModal,
+    payMethod, setPayMethod, orderInfo, polling, payState, modalError, resetPayState,
     handleRenew, handleBuy, resetOrder,
   } = usePaymentOrder({
     selectedSlots, totalSelectedCount, setLoading, setError,
     onPaymentSuccess: () => { setSelectedSlots(new Map()); loadDeviceData() },
   })
 
+  // 底栏合计实算：所选套餐单价 × 选中台数（天数在底栏选，弹窗内不再重复选）。
+  // selectedPkgId 未选时回落第一个套餐（RenewBar 下拉初值同口径）。
+  const selectedPkg = packages.find(p => p.id === selectedPkgId) ?? packages[0] ?? null
+  const total = selectedPkg && Number.isFinite(parseFloat(selectedPkg.price))
+    ? (parseFloat(selectedPkg.price) * totalSelectedCount).toFixed(2)
+    : '0.00'
+
   useEffect(() => {
     if (loggedIn) {
       loadDeviceData()
+      // 底栏 RenewBar 天数下拉常驻，套餐需进页预拉（此前只在点「确认续费」时拉，
+      // 进页后下拉空白）。失败静默但重试一次（1.5s）：进页时 Go 侧 token 可能尚未
+      // 就绪（ensureToken 自动登录有网络延迟，ErrNotLoggedIn 竞态），只拉一次失败
+      // 就会一直空到手动点续费；仍失败再静默（点续费时会再拉并报错）。
+      loadPackages().catch(() => { setTimeout(() => { loadPackages().catch(() => {}) }, 1500) })
     } else {
       resetOrder()
       setDevices([]); setBindStatuses(new Map()); setSlotExpireData(new Map()); setSelectedSlots(new Map()); setError('')
@@ -158,12 +191,40 @@ function PaymentPage() {
   const toggleSlot = (deviceID: string, slotIndex: number) => {
     const bindStatus = bindStatuses.get(deviceID)
     if (bindStatus !== 1) return
-    const newMap = new Map(selectedSlots)
-    const current = newMap.get(deviceID) || new Set<number>()
-    const newSet = new Set(current)
-    if (newSet.has(slotIndex)) { newSet.delete(slotIndex) } else { newSet.add(slotIndex) }
-    if (newSet.size > 0) { newMap.set(deviceID, newSet) } else { newMap.delete(deviceID) }
-    setSelectedSlots(newMap)
+    const current = selectedSlots.get(deviceID) || new Set<number>()
+    setSelectedSlots(setDeviceSlots(selectedSlots, deviceID,
+      current.has(slotIndex) ? Array.from(current).filter(i => i !== slotIndex) : [...current, slotIndex]))
+  }
+
+  // 设备级全选/清空：已全选（size>=slotCount）→ 清空；否则全选 1..slotCount。
+  // 仅对绑定到当前账号的设备生效（与 toggleSlot 同一门禁）。
+  const toggleAllSlots = (deviceID: string, slotCount: number) => {
+    if (bindStatuses.get(deviceID) !== 1) return
+    const current = selectedSlots.get(deviceID)
+    const all = Array.from({ length: slotCount }, (_, i) => i + 1)
+    const indices = current && current.size >= slotCount ? null : all
+    setSelectedSlots(setDeviceSlots(selectedSlots, deviceID, indices))
+  }
+
+  // 页面级全选/清空：对当前过滤结果中的已绑定设备生效。
+  const togglePageAll = () => {
+    const boundDevices = filteredDevices.filter(d => bindStatuses.get(d.device_id) === 1)
+    if (boundDevices.length === 0) return
+    const allSelected = boundDevices.every(d => {
+      const s = selectedSlots.get(d.device_id)
+      return s && s.size >= getSlotCount(d.device_id)
+    })
+    const next = new Map(selectedSlots)
+    for (const d of boundDevices) {
+      const deviceID = d.device_id
+      const slotCount = getSlotCount(deviceID)
+      if (allSelected) {
+        next.delete(deviceID)
+      } else {
+        next.set(deviceID, new Set(Array.from({ length: slotCount }, (_, i) => i + 1)))
+      }
+    }
+    setSelectedSlots(next)
   }
 
   // 绑定状态语义见 bindStatus.ts：undefined = 尚未拿到（查询中），不能当作未绑定渲染。
@@ -184,27 +245,17 @@ function PaymentPage() {
 
   return (
     <div ref={pageRef} className="h-full flex flex-col bg-gray-50/30">
-      {/* 顶部标题栏 */}
-      <div className="shrink-0 px-5 py-4 flex items-center justify-between bg-white/60 backdrop-blur-sm border-b border-gray-100">
-        <h1 className="text-base font-semibold text-gray-800">{t('payment:title')}</h1>
-        <div className="flex items-center gap-2">
-          <button onClick={() => { loadDeviceData() }} disabled={loading}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-gray-500 bg-white border border-gray-200 rounded-lg hover:text-blue-500 hover:border-blue-300 disabled:opacity-40 transition-colors">
-            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} /> {t('button.refresh')}
-          </button>
-        </div>
-      </div>
+      {/* 顶部说明区 + 已选统计条（订单管理入口在右上「订单记录」） */}
+      <PaymentHeader search={search} onSearchChange={setSearch}
+        selectedCount={totalSelectedCount} totalCount={filteredDevices.length}
+        boundCount={filteredDevices.filter(d => bindStatuses.get(d.device_id) === 1).length}
+        loading={loading} onSelectAll={togglePageAll} onClearAll={() => setSelectedSlots(new Map())}
+        onRefresh={() => { loadDeviceData() }} onShowOrders={() => setShowOrders(true)} />
 
-      {/* 搜索 + 设备列表 */}
-      <div className="flex-1 overflow-y-auto px-5 py-4">
+      {/* 设备分组卡片列表 */}
+      <div className="flex-1 overflow-y-auto px-5 py-2">
         {loading && <div className="text-xs text-gray-400 mb-2">{t('status.loading')}</div>}
         {error && <div className="text-xs text-red-500 mb-3 bg-red-50 rounded-lg px-3 py-2">{error}</div>}
-
-        <div className="relative mb-4">
-          <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder={t('payment:searchPlaceholder')}
-            className="w-full pl-10 pr-3 py-2.5 text-xs border border-gray-200 rounded-xl bg-white focus:outline-none focus:border-blue-300 placeholder:text-gray-300 transition-colors" />
-        </div>
 
         <div className="space-y-2.5">
           {filteredDevices.map(device => (
@@ -214,7 +265,9 @@ function PaymentPage() {
               slots={slotExpireData.get(device.device_id)}
               bindStatus={bindStatuses.get(device.device_id)}
               selectedSlots={selectedSlots.get(device.device_id) || new Set<number>()}
-              onToggleSlot={toggleSlot} />
+              selectedCount={(selectedSlots.get(device.device_id)?.size) || 0}
+              onToggleSlot={toggleSlot}
+              onToggleAllSlots={toggleAllSlots} />
           ))}
         </div>
 
@@ -223,16 +276,10 @@ function PaymentPage() {
         )}
       </div>
 
-      {/* 底部续期操作栏 */}
-      {totalSelectedCount > 0 && (
-        <div className="shrink-0 bg-white/80 backdrop-blur-sm border-t border-gray-100 px-6 py-3.5 flex items-center justify-between">
-          <span className="text-sm text-gray-600">{t('payment:selectedSlotsCount', { count: totalSelectedCount })}</span>
-          <button onClick={handleRenew} disabled={loading}
-            className="px-6 py-2.5 text-sm font-medium text-white bg-gradient-to-r from-blue-500 to-blue-600 rounded-xl hover:from-blue-600 hover:to-blue-700 shadow-md shadow-blue-200/50 disabled:opacity-50 transition-all">
-            {t('payment:renew')}
-          </button>
-        </div>
-      )}
+      {/* 底部固定操作区：所选坑位数 + 天数下拉 + 合计实算 + 确认续费 */}
+      <RenewBar count={totalSelectedCount} packages={packages}
+        selectedPkgId={selectedPkgId || packages[0]?.id || ''} onPkgChange={setSelectedPkgId}
+        total={total} loading={loading} onRenew={handleRenew} />
 
       {showPackageModal && (() => {
         const slotList: { deviceID: string; slotIndex: number }[] = []
@@ -243,22 +290,27 @@ function PaymentPage() {
         })
         return (
           <PackageModal packages={packages} selectedSlots={slotList} payMethod={payMethod} loading={loading}
-            onPayMethodChange={setPayMethod} onBuy={handleBuy}
+            onPayMethodChange={setPayMethod}
+            // 底栏 RenewBar 已选天数 → 弹窗默认选中（外面选了什么进去就是什么，可改选）；
+            // 合计实算（selectedPkg）与下单同一套餐，口径一致。
+            initialPkgId={selectedPkgId || packages[0]?.id || ''}
+            payState={payState} modalError={modalError}
+            qrCode={orderInfo?.qrcode ?? ''} polling={polling}
+            onResetPayState={resetPayState}
+            // 弹窗关闭/成功落定统一走 resetOrder（清轮询+状态，清理纪律）
+            onSettle={resetOrder}
+            onBuy={handleBuy}
             onRemoveSlot={(idx: number) => {
               const item = slotList[idx]
               if (!item) return
-              const newMap = new Map(selectedSlots)
-              const current = newMap.get(item.deviceID) || new Set<number>()
-              const newSet = new Set(current)
-              newSet.delete(item.slotIndex)
-              if (newSet.size > 0) newMap.set(item.deviceID, newSet)
-              else newMap.delete(item.deviceID)
-              setSelectedSlots(newMap)
+              const current = selectedSlots.get(item.deviceID) || new Set<number>()
+              setSelectedSlots(setDeviceSlots(selectedSlots, item.deviceID,
+                Array.from(current).filter(i => i !== item.slotIndex)))
             }}
             onClose={() => setShowPackageModal(false)} />
         )
       })()}
-      {orderInfo && (<QrCodeModal orderInfo={orderInfo} polling={polling} onClose={resetOrder} />)}
+          {showOrders && (<OrdersModal onClose={() => setShowOrders(false)} />)}
     </div>
   )
 }

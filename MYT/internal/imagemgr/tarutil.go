@@ -22,6 +22,7 @@ func newTarWriterWithCancel(w io.Writer, cancelCh <-chan struct{}, filePath stri
 	}
 }
 
+// WriteHeader 写入 tar 头。
 func (c *cancelableTarWriter) WriteHeader(name string, size int64) error {
 	header := &tar.Header{
 		Name: name,
@@ -31,6 +32,7 @@ func (c *cancelableTarWriter) WriteHeader(name string, size int64) error {
 	return c.tw.WriteHeader(header)
 }
 
+// Write 写入文件内容。
 func (c *cancelableTarWriter) Write(p []byte) (n int, err error) {
 	select {
 	case <-c.cancelCh:
@@ -41,6 +43,7 @@ func (c *cancelableTarWriter) Write(p []byte) (n int, err error) {
 	return c.tw.Write(p)
 }
 
+// Close 收尾并 flush。
 func (c *cancelableTarWriter) Close() error {
 	return c.tw.Close()
 }

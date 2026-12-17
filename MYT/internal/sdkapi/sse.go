@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +21,52 @@ type SSEResult struct {
 	Speed      string `json:"speed"`
 	ExportName string `json:"exportName"` // 导出 complete 事件
 	Name       string `json:"name"`       // 导入 complete 事件
+}
+
+// UnmarshalJSON 兼容设备端 SSE 载荷中的浮点数/字符串进度值（如 progress: 12.5 或 "45"），
+// 避免标准 int 反序列化报错导致所有中间进度事件被静默丢弃、直到 complete(100) 才突然完成。
+func (r *SSEResult) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Stage      string          `json:"stage"`
+		Progress   json.RawMessage `json:"progress"`
+		Msg        string          `json:"msg"`
+		Current    json.RawMessage `json:"current"`
+		Total      json.RawMessage `json:"total"`
+		Speed      string          `json:"speed"`
+		ExportName string          `json:"exportName"`
+		Name       string          `json:"name"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Stage = raw.Stage
+	r.Msg = raw.Msg
+	r.Speed = raw.Speed
+	r.ExportName = raw.ExportName
+	r.Name = raw.Name
+	r.Progress = parseFlexibleInt(raw.Progress)
+	r.Current = parseFlexibleInt64(raw.Current)
+	r.Total = parseFlexibleInt64(raw.Total)
+	return nil
+}
+
+func parseFlexibleInt(raw json.RawMessage) int {
+	return int(parseFlexibleInt64(raw))
+}
+
+func parseFlexibleInt64(raw json.RawMessage) int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	s = strings.Trim(s, `"`)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return int64(math.Round(f))
+	}
+	return 0
 }
 
 // SSEEventFn SSE 事件回调（每个 data 事件触发一次）

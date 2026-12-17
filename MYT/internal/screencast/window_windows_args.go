@@ -2,7 +2,10 @@
 
 package screencast
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // buildArgs 构造 go_legacy.exe 命令行参数（WebURL 公网模式 + RTSP 本地模式 + tebox 模式）
 func (w *ProjectionWindow) buildArgs() []string {
@@ -117,8 +120,9 @@ func (w *ProjectionWindow) buildArgs() []string {
 	}
 
 	// RTSP 模式（原有逻辑）
-	// 不传 -playarg 和 -heartbeat：go_legacy 内部默认拼接 imagelevel#1#platform#1#heartbeat#5，
-	// 与老客户端 player.exe 行为一致。设备端需要收到 playarg（含 heartbeat）才主动推帧。
+	// 不传 -playarg 和 -heartbeat：go_legacy 内部默认使用 imagelevel#1#platform#1
+	// 并通过标准 RTSP GET_PARAMETER 保活（避免注入 heartbeat#5 在其他客户端发过
+	// LINKTEST 后触发服务端 10s 超时强踢）。
 	// 传 -rtsp_tcp：TCP 传输稳定，避免 UDP 3s 初始超时触发协议切换。
 	args := []string{
 		"-ip", w.config.DeviceIP,
@@ -201,10 +205,22 @@ func (w *ProjectionWindow) buildArgs() []string {
 	if w.config.NotifyPort > 0 {
 		args = append(args, "-notifyport", fmt.Sprintf("%d", w.config.NotifyPort))
 	}
-	// 摄像头推流：传入 ffmpeg.exe 路径和 camera TCP 端口
-	if w.config.CamPushExe != "" && w.config.CamTCPPort > 0 {
+	// 摄像头推流：传入 ffmpeg.exe 路径，至少具备 camera TCP 或 WHIP 信令端点时启用
+	if w.config.CamPushExe != "" && (w.config.CamTCPPort > 0 || w.config.CamWhipSignal != "" || w.config.CamWhipPort > 0) {
 		args = append(args, "-cam-ffmpeg", w.config.CamPushExe)
-		args = append(args, "-cam-tcp-port", fmt.Sprintf("%d", w.config.CamTCPPort))
+		if w.config.CamTCPPort > 0 {
+			args = append(args, "-cam-tcp-port", fmt.Sprintf("%d", w.config.CamTCPPort))
+		}
+	}
+	// 摄像头 WHIP 推流（Windows 播放器默认内置 WHIP 链路，握手失败自动回退 TLV）
+	if w.config.CamWhipSignal != "" {
+		args = append(args, "-cam-whip-signal", w.config.CamWhipSignal)
+	}
+	if w.config.CamWhipMedia != "" {
+		args = append(args, "-cam-whip-media", w.config.CamWhipMedia)
+	}
+	if w.config.CamWhipPort > 0 {
+		args = append(args, "-cam-whip-port", strconv.Itoa(w.config.CamWhipPort))
 	}
 	// 本地控制接口（screenshot_window / close_screencast 工具用；0=不追加）
 	if w.controlPort > 0 {

@@ -23,6 +23,7 @@ type WindowsUI struct {
 	hOverlay    windows.HWND
 	chromium    *edge.Chromium
 	webChromium *edge.Chromium // WebView2 模式：加载 player URL
+	nativeSide  *NativeSidebar // 原生 Win32/GDI+ 侧边栏（默认启用，0 WebView2；gdiplus 缺失时回退 chromium）
 
 	hFontOverlay  uintptr
 	hFontUpload14 uintptr
@@ -51,6 +52,7 @@ type WindowsUI struct {
 
 	mu              sync.Mutex
 	panelExpanded   bool
+	panelDelta      int32 // 展开面板时实际增加的窗口宽度，收起时精确扣回（杜绝 1px 漂移）
 	baseWinW        int32
 	baseWinH        int32
 	sideCollapsedW  int32
@@ -66,11 +68,33 @@ type WindowsUI struct {
 	smsResultJS     string
 	contactResultJS string
 	uploadJS        string // 侧边栏上传状态/进度 JS（WM_APP_UPLOAD_SIDEBAR 消费，高频覆盖合并）
+	sideAsyncQ      []func()
+	ipLocResPending bool
+	ipLocResOK      bool
+	ipLocResErr     string
+	smsResPending   bool
+	smsResOK        bool
+	smsResErr       string
+	contactResPend  bool
+	contactResOK    bool
+	contactResErr   string
+	uploadResPend   bool
+	uploadResText   string
+	uploadResDetail string
+	uploadResPct    int
+	uploadResDone   bool
+	uploadResErr    error
 	hToast          windows.HWND
 	toastLine1      string
 	toastLine2      string
 	toastBtnText    string
 	toastBtnClick   func()
+	toastBtnRect    sideRect // 动作按钮命中区（客户端像素，含阴影边距）
+	toastBtnHover   bool
+	toastTracking   bool
+	toastSurf       layeredSurface
+	ovlSurf         layeredSurface
+	gdipHeld        bool
 	wheelCount      int
 	wheelDir        int32
 	wheelLastTick   time.Time
@@ -79,6 +103,11 @@ type WindowsUI struct {
 	overlayLastX     int32
 	overlayLastY     int32
 	sdlMouseTracking bool
+	sdlDragging      bool      // 左键拖拽中：仅按下时才向采集端发 MouseMotion（避免悬停无效刷包）
+	lastMoveAt       time.Time // 上次发送 MouseMotion 时间（~8ms / 120Hz 节流）
+	lastMoveX        uint16
+	lastMoveY        uint16
+	hasLastMove      bool
 	lastRepresentAt  time.Time // 上次兜底重绘时间（500ms 节流）
 	rotating         bool
 	fullscreen       bool
@@ -93,16 +122,27 @@ type WindowsUI struct {
 	webVideoW atomic.Int32
 	webVideoH atomic.Int32
 
-	// 键位映射编辑覆盖层(keymap_overlay_windows.go)
-	hKMOverlay    windows.HWND
-	kmEditing     bool
-	kmWork        *KeymapProfile // 编辑中的工作副本
-	kmSelID       string         // 编辑器选中条目
-	kmDragIdx     int            // 拖动中的条目下标(-1=无)
-	kmDragB       bool           // 拖动的是滑动终点手柄
-	kmDragResize  bool           // 拖动的是 dpad 环缩放手柄
-	kmCaptureID   string         // 改键捕获中的条目 id(空=无;下一按键直接绑定)
-	kmCaptureSlot int            // dpad 捕获槽位(-1=自动/单键)
+	// 键位映射编辑覆盖层(keymap_overlay_windows.go / keymap_overlay_paint.go)
+	hKMOverlay     windows.HWND
+	kmEditing      bool
+	kmWork         *KeymapProfile // 编辑中的工作副本
+	kmSelID        string         // 编辑器选中条目
+	kmDragIdx      int            // 拖动中的条目下标(-1=无)
+	kmDragB        bool           // 拖动的是滑动终点手柄
+	kmDragResize   bool           // 拖动的是摇杆/技能环缩放手柄
+	kmHoverIdx     int            // 编辑态悬停条目下标(-1=无)
+	kmHoverKind    kmHitKind      // 编辑态悬停命中类型
+	kmCaptureID    string         // 改键捕获中的条目 id(空=无;下一按键直接绑定)
+	kmCaptureSlot  int            // dpad 捕获槽位(-1=自动/单键)
+	kmAimLocked    bool           // FPS 准星锁鼠态（UI 线程权威状态）
+	kmCursorHidden bool           // ShowCursor(false) 配对保护，防止计数器漂移
+	// GDI+ UpdateLayeredWindow 32-bit ARGB 离屏缓冲
+	kmMemDC  uintptr
+	kmMemBmp uintptr
+	kmOldBmp uintptr
+	kmBits   unsafe.Pointer
+	kmBufW   int32
+	kmBufH   int32
 	// 覆盖窗上次几何(变化检测:pump 高频调用,几何没变零开销)
 	kmOvlLastX, kmOvlLastY, kmOvlLastW, kmOvlLastH int32
 	// lastFitSrc 记录最近一次已据此完成 fit 测量的源分辨率，供泵轮询检测变化重触发
@@ -110,10 +150,10 @@ type WindowsUI struct {
 		w, h    int32
 		rotated bool
 	}
-	// teboxInitialFitDone tebox 一次性初始 fit 标记：首帧/泵在源尺寸就绪时按流比例
-	// 设定一次初始窗口尺寸（消除默认窗口比例黑边），之后永不再 fit（用户自管尺寸，
-	// 拖动不回弹）。仅 tebox 模式读写（fitWindowToVideo / tryRefitOnSourceChange）。
-	teboxInitialFitDone bool
+	// initialFitDone 一次性初始 fit 标记（tebox 与单台定尺寸窗口共用）：
+	// 首帧/泵在源尺寸就绪时按真实流比例校验一次初始窗口尺寸（已匹配则 <2px 防抖
+	// 零动作不闪屏；异形分辨率时微调一次消黑边），之后永不再被动 fit（避免拖动回弹）。
+	initialFitDone bool
 	camPollOnce sync.Once
 }
 
@@ -125,6 +165,9 @@ func NewWindowsUI(app *App) *WindowsUI {
 		navBarHeight:  navBarHeightDefault,
 		navHoverBtn:   -1,
 		navPressedBtn: -1,
+		kmDragIdx:     -1,
+		kmHoverIdx:    -1,
+		kmCaptureSlot: -1,
 	}
 	if app.NoSidebar {
 		ui.sideCollapsedW = sideWidthNoSide
@@ -269,6 +312,7 @@ func (ui *WindowsUI) Run() {
 	ui.showOverlay("▶ 连接中...")
 
 	app.SetPlayerHwnd(uintptr(ui.hParent))
+	app.SetVideoHwnd(uintptr(ui.hSdlArea))
 	app.OnSignalShutdown = func() {
 		procPostMessageW.Call(uintptr(ui.hParent), WM_DESTROY, 0, 0)
 	}
@@ -364,38 +408,12 @@ func (ui *WindowsUI) setupCallbacks(app *App) {
 		if state == ConnKicked {
 			procKillTimer.Call(uintptr(ui.hParent), TIMER_CONN_TIMEOUT)
 		}
-		if state == ConnConnected && !app.overlayQuiet.Load() {
-			logf("[overlay] state=Connected, showing 'waiting for frame'\n")
-			ui.mu.Lock()
-			ui.overlayText = "▶ 已连接，等待画面..."
-			ui.mu.Unlock()
-			procPostMessageW.Call(uintptr(ui.hParent), WM_APP_OVERLAY, 0, 0)
-		} else if state == ConnConnected && app.overlayQuiet.Load() {
-			// 清晰度切换重连：清掉"⟳ 切换清晰度..."提示，画面由旧帧定格过渡到新流
-			logf("[overlay] state=Connected (quiet), clearing overlay\n")
-			ui.mu.Lock()
-			ui.overlayText = ""
-			ui.mu.Unlock()
-			procPostMessageW.Call(uintptr(ui.hParent), WM_APP_OVERLAY, 0, 0)
-		} else {
-			text := connStateText(state, retry)
-			if text != "" {
-				ui.mu.Lock()
-				ui.overlayText = text
-				ui.mu.Unlock()
-				procPostMessageW.Call(uintptr(ui.hParent), WM_APP_OVERLAY, 0, 0)
-			}
-		}
+		logf("[overlay] state=%d retry=%d text=%q\n", state, retry, app.overlay.CurrentText())
+		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_OVERLAY, 0, 0)
 	}
 	app.OnFirstFrame = func() {
 		logf("[overlay] OnFirstFrame fired, posting hide\n")
 		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_FIRST_FRAME, 0, 0)
-	}
-	// tebox 方向自适应翻转（竖↔横）：经 PostMessage 转 UI 线程重置一次性初始
-	// fit 标记（teboxInitialFitDone 是普通 bool，须在 UI 线程读写），泵下一拍
-	// tryRefitOnSourceChange 按新源尺寸/方向 refit 窗口（tebox_orientation.go）。
-	app.OnTeboxRefit = func() {
-		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_TEBOX_REFIT, 0, 0)
 	}
 	app.OnClaritySwitched = func(level int) {
 		// UI 线程转发（showToast 须在 UI 线程；reconnectRTSP 是 goroutine）
@@ -403,6 +421,21 @@ func (ui *WindowsUI) setupCallbacks(app *App) {
 	}
 	app.OnScreenshot = func() {
 		procPostMessageW.Call(uintptr(ui.hParent), WM_APP_SCREENSHOT, 0, 0)
+	}
+	app.OnAutoRotate = func() {
+		ui.postSideAsync(func() {
+			if ui.fillScreen() {
+				ui.layoutChildren()
+			} else if ui.app.Controlled && *flagWinW > 0 {
+				// 批量网格定尺寸小窗：保持格子大小不压邻居，仅在窗内重算 letterbox 几何
+				ui.layoutChildren()
+			} else {
+				// 单台投屏（含主程序传 -winw 的单台窗口）：与手动旋转共用零黑边互换逻辑
+				ui.applyRotateWindowResize()
+			}
+			ui.repaintKeymapOverlay()
+			ui.syncStateToPanel()
+		})
 	}
 }
 

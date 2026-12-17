@@ -36,12 +36,30 @@ func (ui *WindowsUI) updateMatrixUIScale() {
 	if w <= 0 || h <= 0 {
 		return
 	}
-	// 按窗口与基准的比例缩放
-	scaleW := float64(w) / float64(baseClientW)
-	scaleH := float64(h) / float64(baseClientH)
-	s := scaleW
-	if scaleH < s {
-		s = scaleH
+	// 按收起态等效窗口宽度与基准的比例缩放：展开右侧面板只增加功能区宽度，
+	// 不应改变缩放系数 s，避免展开/收起时 navBarHeight/sideCollapsedW 跳变导致视频区微动。
+	effW := w
+	if ui.panelExpanded {
+		delta := ui.panelDelta
+		if delta <= 0 {
+			delta = ui.sideExpandedW - ui.sideCollapsedW
+		}
+		if effW > delta+50 {
+			effW -= delta
+		}
+	}
+	// 方向无关缩放（短边对 464、长边对 780）：
+	// 横屏窗口高度小于宽度，若拿高度除以竖屏基准 780 会导致旋转后侧边栏和导航栏突然缩水 30%，
+	// 破坏 ToggleRotate 算好的视频区比例。按短/长边对齐后横竖屏栏位尺寸恒定一致。
+	shortSide, longSide := effW, h
+	if shortSide > longSide {
+		shortSide, longSide = longSide, shortSide
+	}
+	scaleShort := float64(shortSide) / float64(baseClientW)
+	scaleLong := float64(longSide) / float64(baseClientH)
+	s := scaleShort
+	if scaleLong < s {
+		s = scaleLong
 	}
 	if s > 1.0 {
 		s = 1.0
@@ -195,7 +213,7 @@ func (ui *WindowsUI) handleSizing(wParam, lParam uintptr) {
 	frameH := ui.frameChromeH
 
 	effW, effH := srcW, srcH
-	if ui.app.Rotated.Load() {
+	if dispRotated(ui.app.Rotated.Load(), scaler.IsRotPortrait(), srcW, srcH) {
 		effW, effH = srcH, srcW
 	}
 	// minSdl 最小尺寸已统一到 WM_GETMINMAXINFO 的 100×140（不再在 WM_SIZING clamp）
@@ -208,7 +226,7 @@ func (ui *WindowsUI) handleSizing(wParam, lParam uintptr) {
 	propTotalW := r.Right - r.Left
 	propTotalH := r.Bottom - r.Top
 	propW := propTotalW - frameW - sideW
-	propH := propTotalH - frameW - ui.navBarHeight
+	propH := propTotalH - frameH - ui.navBarHeight
 	// min/max 仅手动拖拽生效。NoSidebar 批量投屏（controlled 禁拖）跳过，
 	// 允许缩到排版尺寸，避免与排版冲突。有侧边栏单台仍保留最小尺寸保护。
 	if !ui.app.NoSidebar {

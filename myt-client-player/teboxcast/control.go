@@ -4,7 +4,9 @@
 //   - 每个事件一个 JSON 数据报（行结尾 \n），外层统一包 {"id":"<实例id>","seq":<递增>,...}；
 //   - seq 由本端递增，服务端丢弃 seq 不大于上一个的包（防乱序）；
 //   - 触摸容错：按住期间每 200ms 按当前位置补发 move（服务端 1s 收不到事件自动抬起，
-//     防丢 up），up 连发两次（UDP 可能丢包，重复 up 无副作用）；
+//     防丢 up），up 连发两次且两包都带本次坐标（UDP 可能丢包，重复 up 无副作用）；
+//   - ping 保活：socket 建立后立即发一包 {"type":"ping"}（订阅输入会话/剪贴板，
+//     cast_view.c:1418），此后每 5s 一发（cast_view.c:1577）；
 //     事件出错回 {"ok":false,...}，成功不回包。
 //
 // JSON 事件用强类型 struct 组装（encoding/json 自动平铺匿名字段），与上层仅通过
@@ -24,6 +26,8 @@ import (
 const (
 	// TouchKeepaliveInterval 按住期间 move 补发间隔
 	TouchKeepaliveInterval = 200 * time.Millisecond
+	// PingInterval ping 保活间隔（cast_view.c:1577 每 5s 一发）
+	PingInterval = 5 * time.Second
 	// MaxDatagramSize 单数据报上限（超过丢弃，防 UDP 分片）
 	MaxDatagramSize = 60000
 )
@@ -66,6 +70,11 @@ type clipboardEvent struct {
 	Type  string `json:"type"`
 	Text  string `json:"text"`
 	Paste bool   `json:"paste,omitempty"`
+}
+
+type pingEvent struct {
+	eventCommon
+	Type string `json:"type"`
 }
 
 
@@ -114,8 +123,9 @@ func (c *Control) Start() error {
 	}
 	c.conn = conn
 
-	c.wg.Add(1)
+	c.wg.Add(2)
 	go c.readLoop()
+	go c.pingLoop()
 	return nil
 }
 
@@ -174,7 +184,9 @@ func (c *Control) Touch(action string, x, y float64) {
 		c.touchMu.Unlock()
 	case "up":
 		c.stopKeepalive()
-		// 双发：丢一个 up 会让手指一直按着（服务端 1s 看门狗才兜底释放）
+		// 双发：丢一个 up 会让手指一直按着（服务端 1s 看门狗才兜底释放）。
+		// 两包必须都带本次坐标：此前首包零值坐标（0,0）会先落一个「抬起点
+		// 左上角」的错误触摸，竖屏场景表现为点击被吞/误触 (0,0)（LBUP bug）。
 		c.sendEvent(touchEvent{eventCommon: c.common(), Type: "touch", Action: "up", X: x, Y: y})
 	}
 	c.sendEvent(touchEvent{eventCommon: c.common(), Type: "touch", Action: action, X: x, Y: y})
@@ -203,6 +215,30 @@ func (c *Control) Clipboard(text string, paste bool) {
 // common 组装公共字段（每次调用递增 seq）。
 func (c *Control) common() eventCommon {
 	return eventCommon{ID: c.id, Seq: c.nextSeq()}
+}
+
+// pingLoop ping 保活：socket 建立后立即发一包（cast_view.c:1418 "subscribe to
+// clipboard"——服务端以收包订阅剪贴板回推），此后每 5s 一发（cast_view.c:1577）。
+// ping 只订阅剪贴板，不是输入的前提（touch/key 与是否 ping 过无关）。
+// UDP 无连接：服务端重启期间照发，静默丢弃即可自愈。
+func (c *Control) pingLoop() {
+	defer c.wg.Done()
+	c.sendPing()
+	c.logf("control channel ready: udp %s:%d id=%s", c.host, c.port, c.id)
+	ticker := time.NewTicker(PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+			c.sendPing()
+		}
+	}
+}
+
+func (c *Control) sendPing() {
+	c.sendEvent(pingEvent{eventCommon: c.common(), Type: "ping"})
 }
 
 // startKeepalive 按住期间每 200ms 按最近坐标补发 move。

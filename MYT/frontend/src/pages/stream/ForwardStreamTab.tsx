@@ -1,7 +1,9 @@
-import { useState } from 'react'
+// 流媒体页转发 Tab。
+
 import { useTranslation } from 'react-i18next'
-import { showToast } from '../../components/Toast'
-import ConfirmDialog from '../../components/ConfirmDialog'
+import { showToast } from '../../components/ui/Toast'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
+import { useConfirm } from '../../hooks/ui/useConfirm'
 import type { useStreamManager } from './useStreamManager'
 import type { StreamInfo } from './streamTypes'
 
@@ -12,9 +14,11 @@ interface Props {
   onDistribute: (streamName: string) => void
 }
 
+/** 流媒体页转发 Tab：转发流列表与启停。 */
 export default function ForwardStreamTab({ mgr, onDistribute }: Props) {
   const { t } = useTranslation()
-  const [confirm, setConfirm] = useState<{ type: 'stop' | 'delete'; stream: StreamInfo } | null>(null)
+  // 二次确认（useConfirm 收编；原 type 二次分发语义 → 两个独立 ask 分支）
+  const { confirmAction, setConfirmAction, ask } = useConfirm()
 
   const copyText = (text: string) => {
     navigator.clipboard.writeText(text).then(() => {
@@ -26,24 +30,22 @@ export default function ForwardStreamTab({ mgr, onDistribute }: Props) {
   const handleDelete = (s: StreamInfo) => mgr.deleteStream(s.streamName)
   const handleStop = (s: StreamInfo) => mgr.stopPush(s.streamName)
 
-  const handleConfirmed = async () => {
-    if (!confirm) return
-    const { type, stream } = confirm
-    setConfirm(null)
-    if (type === 'stop') {
-      const res = await handleStop(stream) as any
-      if (res?.success) {
-        showToast(t('stream:forward.disconnected'), 'success')
-        mgr.refreshStreams()
-      } else {
-        showToast(res?.message || t('stream:dist.stopFailed'), 'error')
-      }
-    } else {
-      await handleDelete(stream)
-      showToast(t('stream:forward.deleted'), 'success')
+  const doStopConfirmed = async (stream: StreamInfo) => {
+    const res = await handleStop(stream) as any
+    if (res?.success) {
+      showToast(t('stream:forward.disconnected'), 'success')
       mgr.refreshStreams()
+    } else {
+      showToast(res?.message || t('stream:dist.stopFailed'), 'error')
     }
   }
+  const doDeleteConfirmed = async (stream: StreamInfo) => {
+    await handleDelete(stream)
+    showToast(t('stream:forward.deleted'), 'success')
+    mgr.refreshStreams()
+  }
+  const askStop = (s: StreamInfo) => ask(t('stream:forward.stopPushTitle'), t('stream:forward.stopPushConfirm'), () => doStopConfirmed(s))
+  const askDelete = (s: StreamInfo) => ask(t('stream:forward.deleteStreamTitle'), t('stream:forward.deleteStreamConfirm', { name: s.streamName }), () => doDeleteConfirmed(s))
 
   return (
     <div className="flex h-full flex-col gap-3">
@@ -87,9 +89,9 @@ export default function ForwardStreamTab({ mgr, onDistribute }: Props) {
                   <div className="flex gap-1.5">
                     <button disabled={!s.publisherIP} onClick={() => onDistribute(s.streamName)}
                       className="px-2 py-1 text-[10px] bg-blue-500 text-white rounded hover:bg-blue-600 disabled:opacity-40">{t('stream:forward.distribute')}</button>
-                    <button disabled={!s.publisherIP} onClick={() => setConfirm({ type: 'stop', stream: s })}
+                    <button disabled={!s.publisherIP} onClick={() => askStop(s)}
                       className="px-2 py-1 text-[10px] bg-amber-500 text-white rounded hover:bg-amber-600 disabled:opacity-40">{t('stream:forward.disconnect')}</button>
-                    <button onClick={() => setConfirm({ type: 'delete', stream: s })}
+                    <button onClick={() => askDelete(s)}
                       className="px-2 py-1 text-[10px] bg-red-500 text-white rounded hover:bg-red-600">{t('button.delete')}</button>
                   </div>
                 </td>
@@ -98,14 +100,10 @@ export default function ForwardStreamTab({ mgr, onDistribute }: Props) {
           </tbody>
         </table>
       </div>
-      {confirm && (
-        <ConfirmDialog
-          title={confirm.type === 'stop' ? t('stream:forward.stopPushTitle') : t('stream:forward.deleteStreamTitle')}
-          message={confirm.type === 'stop'
-            ? t('stream:forward.stopPushConfirm')
-            : t('stream:forward.deleteStreamConfirm', { name: confirm.stream.streamName })}
-          onConfirm={handleConfirmed}
-          onCancel={() => setConfirm(null)} />
+      {confirmAction && (
+        <ConfirmDialog title={confirmAction.title} message={confirmAction.message}
+          onConfirm={() => { confirmAction.onConfirm(); setConfirmAction(null) }}
+          onCancel={() => setConfirmAction(null)} />
       )}
     </div>
   )

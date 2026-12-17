@@ -1,3 +1,5 @@
+// 流媒体域类型定义（流信息/协议枚举）。
+
 export interface StreamInfo {
   streamName: string
   appName: string

@@ -8,12 +8,14 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/moyunteng/myt/internal/consts"
 )
 
 // devicePost 向设备 SDK API 发送 POST 请求
 func devicePost(deviceIP, path string, payload any) ([]byte, error) {
 	ip := extractPureIP(deviceIP)
-	url := fmt.Sprintf("http://%s:8000%s", ip, path)
+	url := fmt.Sprintf("http://%s:%d%s", ip, consts.DevicePort, path)
 
 	var body io.Reader
 	if payload != nil {

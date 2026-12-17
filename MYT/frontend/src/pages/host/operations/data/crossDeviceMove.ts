@@ -1,6 +1,9 @@
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
+
+// crossDeviceMove（data）：模块文件。
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
 import i18n from '../../../../i18n'
 
+/** 字节数转 B/KB/MB/GB 可读文本（传输进度用）。 */
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
@@ -8,6 +11,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)}GB`
 }
 
+/** 秒数转「x分x秒」可读文本（传输耗时显示）。 */
 export function formatElapsed(ms: number): string {
   const s = Math.floor(ms / 1000)
   if (s < 60) return i18n.t('host:timeFormat.seconds', { s })

@@ -1,9 +1,11 @@
+// 机型管理页。
+
 import { useState, useEffect, memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as ModelApi from '../../api/phoneModelApi'
-import { showToast } from '../../components/Toast'
-import { useConfirm } from '../../hooks/useConfirm'
-import ConfirmDialog from '../../components/ConfirmDialog'
+import { showToast } from '../../components/ui/Toast'
+import { useConfirm } from '../../hooks/ui/useConfirm'
+import ConfirmDialog from '../../components/ui/ConfirmDialog'
 import ModelEditModal from './ModelEditModal'
 import DeviceModelPanel from './DeviceModelPanel'
 import CollectionToolModal from './CollectionToolModal'
@@ -19,24 +21,28 @@ const ANDROID_VERSIONS = [
   { label: 'Android 16', value: '16' },
 ]
 
+/** 字节数转 GB/MB 可读文本（机型包大小展示）。 */
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes}B`
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)}KB`
   return `${(bytes / 1048576).toFixed(1)}MB`
 }
 
+/** 机型管理页：机型列表 + 手动编辑/AI 编辑/删除入口。 */
 function PhoneModelManagement() {
   const { t } = useTranslation()
   const [tab, setTab] = useState<TabKey>('online')
   const [loading, setLoading] = useState(false)
 
   const [onlineModels, setOnlineModels] = useState<ModelApi.OnlineModel[]>([])
+  const [onlineError, setOnlineError] = useState<string | null>(null) // 在线机型拉取失败信息（非空时列表区显示错误态）
   const [androidVersion, setAndroidVersion] = useState('14')
   const [search, setSearch] = useState('')
   const [localNames, setLocalNames] = useState<Set<string>>(new Set())
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
 
   const [editedModels, setEditedModels] = useState<ModelApi.EditedModel[]>([])
+  const [editedError, setEditedError] = useState<string | null>(null) // 本地机型拉取失败信息
   // 盒子机型 tab 的刷新信号：顶部刷新按钮递增，DeviceModelPanel 监听后重拉
   const [reloadKey, setReloadKey] = useState(0)
 
@@ -60,14 +66,18 @@ function PhoneModelManagement() {
       ])
       setOnlineModels(models || [])
       setLocalNames(new Set(names || []))
-    } catch { setOnlineModels([]) }
+      setOnlineError(null)
+    } catch (e) {
+      setOnlineModels([])
+      setOnlineError(String(e).replace(/^Error:\s*/, ''))
+    }
     finally { setLoading(false) }
   }
 
   const loadEditedModels = async () => {
     setLoading(true)
-    try { setEditedModels(await ModelApi.ListEditedModels() || []) }
-    catch { setEditedModels([]) }
+    try { setEditedModels(await ModelApi.ListEditedModels() || []); setEditedError(null) }
+    catch (e) { setEditedModels([]); setEditedError(String(e).replace(/^Error:\s*/, '')) }
     finally { setLoading(false) }
   }
 
@@ -146,7 +156,12 @@ function PhoneModelManagement() {
                 {t('button.openDirectory')}
               </button>
             </div>
-            {filteredOnline.length === 0 ? (
+            {onlineError ? (
+              <div className="flex flex-col items-center justify-center py-6 gap-2">
+                <span className="text-xs text-red-500">{t('common:status.failed')} · {onlineError}</span>
+                <button onClick={loadOnlineModels} className="text-xs text-blue-600 hover:text-blue-700 border border-blue-100 rounded px-2 py-1 hover:bg-blue-50">{t('button.refresh')}</button>
+              </div>
+            ) : filteredOnline.length === 0 ? (
               <div className="text-xs text-gray-300 text-center py-6">{t('model:noOnlineModels')}</div>
             ) : (
               <div className="border border-gray-100 rounded-lg overflow-hidden">
@@ -187,7 +202,12 @@ function PhoneModelManagement() {
                 {t('button.openDirectory')}
               </button>
             </div>
-            {filteredEdited.length === 0 ? (
+            {editedError ? (
+              <div className="flex flex-col items-center justify-center py-6 gap-2">
+                <span className="text-xs text-red-500">{t('common:status.failed')} · {editedError}</span>
+                <button onClick={loadEditedModels} className="text-xs text-blue-600 hover:text-blue-700 border border-blue-100 rounded px-2 py-1 hover:bg-blue-50">{t('button.refresh')}</button>
+              </div>
+            ) : filteredEdited.length === 0 ? (
               <div className="text-xs text-gray-300 text-center py-6">{t('model:noLocalModels')}</div>
             ) : (
               <div className="border border-gray-100 rounded-lg overflow-hidden">

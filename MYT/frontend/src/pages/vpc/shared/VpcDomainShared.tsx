@@ -1,3 +1,5 @@
+// VPC 域名/路由共享组件（收编版）。
+
 import { useTranslation } from 'react-i18next'
 import { Plus, X } from 'lucide-react'
 import { VpcNodeRule, VpcGroup } from '../../../types/index'
@@ -87,6 +89,7 @@ function RulePrefixCell({ rule, rules, index, onChange }: { rule: DomainRule; ru
   )
 }
 
+/** 域名/路由规则编辑器（共享版：左右栏容器选择 + 规则字段）。 */
 export function RuleEditor({ rules, onChange }: { rules: DomainRule[]; onChange: (r: DomainRule[]) => void }) {
   const { t } = useTranslation()
   return (
@@ -137,6 +140,7 @@ export function ContainerBadge({ name, ip }: { name: string; ip?: string }) {
   )
 }
 
+/** VPC 节点选择列表（分组树展开 + 单选）。 */
 export function VpcNodeSelect({ value, onChange, groups }: { value: string; onChange: (v: string) => void; groups: VpcGroup[] }) {
   const { t } = useTranslation()
   return (

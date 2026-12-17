@@ -165,6 +165,7 @@ type progressCountingWriter struct {
 	progressFn func(sentBytes, totalBytes int64)
 }
 
+// Write 实现 io.Writer：写入时累计上传进度。
 func (p *progressCountingWriter) Write(b []byte) (int, error) {
 	n, err := p.w.Write(b)
 	if n > 0 {

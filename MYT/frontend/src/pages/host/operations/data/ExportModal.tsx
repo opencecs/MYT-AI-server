@@ -1,12 +1,14 @@
+// 容器导出弹窗（打包下载到本机）。
+
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Events } from '@wailsio/runtime'
-import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/sdkapiservicewrapper'
-import { showToast } from '../../../../components/Toast'
+import * as SdkApiService from '../../../../../bindings/github.com/moyunteng/myt/services/sdkapi/sdkapiservicewrapper'
+import { showToast } from '../../../../components/ui/Toast'
 import { formatElapsed } from './crossDeviceMove'
 import { useTaskQueue } from '../../../../hooks/taskQueue/useTaskQueue'
 import { eventData } from '../../../../hooks/taskQueue/taskQueueHelpers'
-import { useModalEnter } from '../../../../hooks/useModalAnimation'
+import Modal from '../../../../components/ui/Modal'
 import { HardDrive, Cloud } from 'lucide-react'
 
 interface Props {
@@ -17,6 +19,7 @@ interface Props {
 
 type ExportStage = 'idle' | 'exporting' | 'downloading' | 'done' | 'error'
 
+/** 计时 hook：每秒重渲染一次（导出/下载进行中显示已耗时）。 */
 function useLiveTimer(active: boolean): string {
   const [text, setText] = useState('')
   const startRef = useRef(0)
@@ -29,12 +32,11 @@ function useLiveTimer(active: boolean): string {
   return text
 }
 
+/** 容器导出弹窗：打包容器镜像下载到本机（进度 + 任务队列）。 */
 function ExportModal({ deviceIP, androidName, onClose }: Props) {
   const { t } = useTranslation()
   const [stage, setStage] = useState<ExportStage>('idle')
   const [error, setError] = useState('')
-  const rootRef = useRef<HTMLDivElement>(null)
-  useModalEnter(rootRef)
   const [progress, setProgress] = useState(0)
   const [progressText, setProgressText] = useState('')
   const [exportTime, setExportTime] = useState('')
@@ -128,13 +130,27 @@ function ExportModal({ deviceIP, androidName, onClose }: Props) {
   }
 
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 modal-overlay" ref={rootRef}>
-      <div className="bg-white rounded-lg shadow-xl w-[400px] flex flex-col modal-content" onClick={e => e.stopPropagation()}>
-        <div className="px-6 py-3 border-b border-gray-100 flex items-center justify-between">
-          <h3 className="text-sm font-medium text-gray-700">{t('host:export.title', { name: androidName })}</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
-        </div>
-        <div className="p-6 space-y-4">
+    <Modal
+      onClose={onClose}
+      closable={canClose}
+      contentClass="bg-white rounded-lg shadow-xl w-[400px]"
+      bodyClass="p-6 space-y-4"
+      titleClass="text-sm font-medium text-gray-700"
+      title={t('host:export.title', { name: androidName })}
+      footer={
+        <>
+          {stage === 'done' && savedPath && (
+            <button onClick={handleOpenDir} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.openDirectory')}</button>
+          )}
+          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200" disabled={!canClose}>
+            {stage === 'done' ? t('button.close') : t('button.cancel')}
+          </button>
+          {stage === 'idle' && (
+            <button onClick={startExport} className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">{t('host:actionBar.export')}</button>
+          )}
+        </>
+      }
+    >
           {stage === 'idle' && (
             <div className="space-y-3">
               <p className="text-sm text-gray-600">{t('host:export.confirmMessage')}</p>
@@ -195,20 +211,7 @@ function ExportModal({ deviceIP, androidName, onClose }: Props) {
           {stage === 'error' && (
             <div className="text-sm text-red-500 bg-red-50 p-2 rounded-lg">{error}</div>
           )}
-        </div>
-        <div className="flex justify-end gap-2 px-6 py-3 border-t border-gray-100">
-          {stage === 'done' && savedPath && (
-            <button onClick={handleOpenDir} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">{t('button.openDirectory')}</button>
-          )}
-          <button onClick={onClose} className="px-4 py-1.5 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200" disabled={!canClose}>
-            {stage === 'done' ? t('button.close') : t('button.cancel')}
-          </button>
-          {stage === 'idle' && (
-            <button onClick={startExport} className="px-4 py-1.5 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">{t('host:actionBar.export')}</button>
-          )}
-        </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
 

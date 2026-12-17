@@ -110,7 +110,7 @@ func TestRemoveDeviceSlotTags(t *testing.T) {
 func TestRemoveDeviceClearsSlotTags(t *testing.T) {
 	m := tempManager(t)
 
-	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "10.10.0.1", State: 0}})
+	m.SetDeviceList([]DeviceCache{{DeviceID: "dev1", IP: "192.0.2.1", State: 0}})
 	m.SetSlotTags("dev1", 1, []string{"抖音"})
 
 	m.RemoveDevice("dev1")

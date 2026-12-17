@@ -1,21 +1,27 @@
+
+// targetPanelUtils（diskless）：模块文件。
 import { useRef, useCallback } from 'react'
 
+/** MB 容量转可读文本（≥1GB 显 GB，一位小数）。 */
 export function formatMB(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
   return `${mb} MB`
 }
 
+/** 字节数转 B/KB/MB/GB 可读文本（1024 进制）。 */
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(1)} TB`
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
   return `${(bytes / (1024 * 1024)).toFixed(0)} MB`
 }
 
+/** 生成下一个可用磁盘名（disk1/disk2… 跳过已占用序号）。 */
 export function nextDiskName(disks: { name: string }[]): string {
   const nums = disks.map(d => { const m = d.name.match(/^disk(\d+)$/); return m ? parseInt(m[1]) : 0 })
   return `disk${nums.length > 0 ? Math.max(...nums) + 1 : 1}`
 }
 
+/** 存储模式转可读标签（配置表驱动，未知值原样返回）。 */
 export function storageLabel(path: string): string {
   if (!path) return ''
   const match = path.match(/^([A-Z]:)\\/i)

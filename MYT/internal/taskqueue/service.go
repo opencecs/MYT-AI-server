@@ -22,6 +22,11 @@ func (s *Service) SetSdk(sdk SdkApiProvider) {
 	s.queue.executor.SetSdkApi(sdk)
 }
 
+// SetRomZipPull 注入 ROM 整包直拉提供者（setup.go 用适配器包装 V4ServiceWrapper）
+func (s *Service) SetRomZipPull(p RomZipPullProvider) {
+	s.queue.executor.SetRomZipPull(p)
+}
+
 // SetApp 注入 Wails app（用于事件推送）
 func (s *Service) SetApp(app *application.App) {
 	s.queue.SetApp(app)
@@ -79,6 +84,11 @@ func (s *Service) Cancel(taskID string) {
 	s.queue.Cancel(taskID)
 }
 
+// HasActiveTaskForDevices 强类型检查指定类型任务中是否有活跃（running/queued/pending）任务包含任一目标 IP。
+func (s *Service) HasActiveTaskForDevices(taskType string, ips []string) string {
+	return s.queue.HasActiveTaskForDevices(taskType, ips)
+}
+
 // SubmitSdkInstallTask 提交 SDK 指定版本安装批量任务（batch 类型 sdkInstall，
 // 单任务内 5 路并发）。version 随每个 target 携带（统一 string 存储——v2_box_sdk
 // 版本号可能非纯数字，V3 路径 handler 侧 Atoi），由 handler 闭包捕获。
@@ -100,12 +110,70 @@ func (s *Service) CreateTeboxInstallTask(deviceIP string) string {
 	return s.queue.Submit("teboxInstall", []string{deviceIP}, targets, 1, nil, nil, true)
 }
 
+// CreateTeboxUninstallTask 创建 tebox SDK 卸载单任务（类型 teboxUninstall，
+// single handler 阻塞执行：crontab 清理 → 杀进程 → 删安装目录三步）。
+// 返回任务 ID。
+func (s *Service) CreateTeboxUninstallTask(deviceIP string) string {
+	targets := []map[string]any{{"deviceIp": deviceIP}}
+	return s.queue.Submit("teboxUninstall", []string{deviceIP}, targets, 1, nil, nil, true)
+}
+
+// CreateTeboxCleanTask 创建 tebox 全量根除单任务（类型 teboxClean，single
+// handler 阻塞执行：删容器/镜像/数据目录 + 杀 QEMU + prune，见
+// handlers_teboxclean.go）。机器级根除，删除决策在客户端确认弹窗。
+// 返回任务 ID。
+func (s *Service) CreateTeboxCleanTask(deviceIP string) string {
+	targets := []map[string]any{{"deviceIp": deviceIP}}
+	return s.queue.Submit("teboxClean", []string{deviceIP}, targets, 1, nil, nil, true)
+}
+
 // CreateSuperSdkInstallTask 创建超级 SDK 安装单任务（类型 superSdkInstall，
 // single handler 阻塞执行：镜像检查/拉取 → myt_sdk 容器创建/启动 → 81 回验，
 // 见 handlers_supersdk.go）。返回任务 ID。
 func (s *Service) CreateSuperSdkInstallTask(deviceIP string) string {
 	targets := []map[string]any{{"deviceIp": deviceIP}}
 	return s.queue.Submit("superSdkInstall", []string{deviceIP}, targets, 1, nil, nil, true)
+}
+
+// CreateFirmwareFlashTask 创建固件刷写任务（类型 firmwareFlash，single handler
+// 单任务内多台 worker 池 5 并发，见 handlers_firmware.go）：
+// fwID/fwName/version 携带固件信息（Details 记 fwId/fwName/version/mode/
+// localPath，前端按 Details.fwId+targets.deviceIp 认领本页进度），
+// devices 为刷写目标列表（ip/name/deviceGen）。
+// handler 存在校验（hasHandler）——类型未注册视为内部错误，拒绝提交。
+func (s *Service) CreateFirmwareFlashTask(fwID int64, fwName, version, mode, localPath string, devices []FirmwareFlashDevice) string {
+	if !hasHandler("firmwareFlash") {
+		return ""
+	}
+	targets := make([]map[string]any, 0, len(devices))
+	ips := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if d.DeviceIP == "" {
+			continue
+		}
+		targets = append(targets, map[string]any{
+			"deviceIp":  d.DeviceIP,
+			"name":      d.Name,
+			"deviceGen": d.DeviceGen,
+		})
+		ips = append(ips, d.DeviceIP)
+	}
+	details := map[string]any{
+		"fwId":      fwID,
+		"fwName":    fwName,
+		"version":   version,
+		"mode":      mode,
+		"localPath": localPath,
+	}
+	return s.queue.Submit("firmwareFlash", ips, targets, len(targets), details, nil, true)
+}
+
+// FirmwareFlashDevice 固件刷写单台目标（CreateFirmwareFlashTask 的 devices 项；
+// 独立 DTO 避免对 services/mirrorimg 的反向依赖——internal 包不 import services）。
+type FirmwareFlashDevice struct {
+	DeviceIP  string
+	Name      string
+	DeviceGen string
 }
 
 // Remove 移除任务（仅终态）
@@ -134,7 +202,7 @@ func (s *Service) Get(taskID string) map[string]any {
 	if t == nil {
 		return nil
 	}
-	return flattenTask(*t)
+	return flattenTask(t)
 }
 
 // Update 前端推进度（长任务用）：patchJSON 为 JSON 编码的部分字段

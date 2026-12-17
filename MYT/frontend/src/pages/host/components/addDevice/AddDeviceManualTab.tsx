@@ -1,8 +1,10 @@
+// 添加设备-手动输入 Tab（IP/凭据表单）。
+
 import { useMemo, useState, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as DiscoverService from '../../../../../bindings/github.com/moyunteng/myt/discoverservicewrapper'
-import { showToast } from '../../../../components/Toast'
-import { useDeployMode } from '../../../../hooks/useDeployMode'
+import * as DiscoverService from '../../../../../bindings/github.com/moyunteng/myt/services/discover/discoverservicewrapper'
+import { showToast } from '../../../../components/ui/Toast'
+import { useDeployMode } from '../../../../hooks/ui/useDeployMode'
 
 interface Chip {
   text: string
@@ -20,6 +22,20 @@ const isValidIP = (p: string) => {
   const m = p.match(IP_RE)
   return !!m && m.slice(1).every(n => +n <= 255)
 }
+
+// 后端探测链路本身有界（local UDP ≤2s / v4 HTTP 1.5s×16并发），但 Wails v3 的
+// call promise 在 Go 方法不返回时永不 settle——曾出现「手动添加无限转圈且 myt.log
+// 无 [discover:manual] 行」（绑定层断链时）。前端兜底：15s 超时强制收 loading 并提示失败。
+const ADD_CALL_TIMEOUT_MS = 15_000
+
+const withTimeout = <T,>(p: PromiseLike<T>, ms: number): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout')), ms)
+    Promise.resolve(p).then(
+      v => { clearTimeout(timer); resolve(v) },
+      e => { clearTimeout(timer); reject(e) },
+    )
+  })
 
 /**
  * 手动添加 Tab：IP 芯片输入。
@@ -91,7 +107,12 @@ function AddDeviceManualTab({ onClose }: { onClose: () => void }) {
     setLoading(true)
     setResult(null)
     try {
-      const [devices, failedIPs] = await DiscoverService.DiscoverDevicesManually(ips.join(', '))
+      const result = await withTimeout(
+        DiscoverService.DiscoverDevicesManually(ips.join(', ')) as Promise<[DiscoverService.Device[], string[]]>,
+        ADD_CALL_TIMEOUT_MS,
+      )
+      const devices = result[0]
+      const failedIPs = result[1]
       const failed = failedIPs || []
       if (devices && devices.length > 0) {
         setResult({ ok: failed.length > 0 ? 'partial' : 'success', addedCount: devices.length, failedIPs: failed })
@@ -102,8 +123,14 @@ function AddDeviceManualTab({ onClose }: { onClose: () => void }) {
       } else {
         setResult({ ok: 'failed', addedCount: 0, failedIPs: failed })
       }
-    } catch {
-      setResult({ ok: 'failed', addedCount: 0, failedIPs: [] })
+    } catch (e) {
+      // 超时（绑定层断链/Go 方法未返回）：明确提示，不用「无响应 IP」误导用户
+      if (e instanceof Error && e.message === 'timeout') {
+        showToast(t('host:addDevice.requestTimeout'), 'error')
+        setResult({ ok: 'failed', addedCount: 0, failedIPs: [] })
+      } else {
+        setResult({ ok: 'failed', addedCount: 0, failedIPs: [] })
+      }
     } finally {
       setLoading(false)
     }

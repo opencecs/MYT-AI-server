@@ -28,9 +28,13 @@ type Session struct {
 	onExit   func(code int)
 
 	writeMu   sync.Mutex
+	connMu    sync.Mutex // conn 级互斥：writePacket 调用点全走它，保证单帧原子性
 	closeOnce sync.Once
 	exitOnce  sync.Once
 	closed    chan struct{}
+
+	// maxPeerPayload 设备端 CNXN 宣告的最大包载荷；未收到/异常时保守取 4096
+	maxPeerPayload uint32
 }
 
 // DialShell 连接 adb 端口并打开交互式 shell。
@@ -50,6 +54,10 @@ func DialShell(addr string, cols, rows int, onData func(stream byte, data []byte
 		conn.Close()
 		return nil, err
 	}
+	// OPEN 成功后立即发初始窗口大小：设备端 pty 默认 80 列做行编辑，
+	// 不同步会让 xterm 按浮窗宽度解析 → 折行/重绘错位。
+	// Resize 自带 v2 判断，OPEN 回退到 raw/shell 模式时自动跳过。
+	_ = s.Resize(cols, rows)
 	go s.readLoop()
 	return s, nil
 }
@@ -71,6 +79,10 @@ func (s *Session) handshake() error {
 			return errors.New("设备要求 ADB 认证（该容器未开放免认证 adb）")
 		}
 		if p.cmd == cmdCNXN {
+			// 记录设备端宣告的最大包载荷（异常值回退保守默认）
+			if p.arg1 > 0 && p.arg1 <= maxPayload {
+				s.maxPeerPayload = p.arg1
+			}
 			break
 		}
 	}
@@ -113,6 +125,21 @@ func (s *Session) handshake() error {
 	return lastErr
 }
 
+// writePacketLocked 在 connMu 保护下发送一帧（conn 写原子性保障）。
+// writeMu 只管业务写顺序（分片/Resize 不可交错），connMu 只管 conn 写原子；
+// 两者分开，ACK 等小帧不会被大 payload 写阻塞排队。
+func (s *Session) writePacketLocked(cmd, arg0, arg1 uint32, data []byte) error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return writePacket(s.conn, cmd, arg0, arg1, data)
+}
+
+// sendAck 回流控 ACK：只抢 connMu，不碰 writeMu——readLoop 永不因 Write
+// 持锁而阻塞在锁上，消除「Write 等写锁 / ACK 抢写锁」的死锁环
+func (s *Session) sendAck(ackID, peerID uint32) {
+	_ = s.writePacketLocked(cmdOKAY, ackID, peerID, nil)
+}
+
 // readLoop 持续读包：输出回调 / 退出回调 / 流控 ACK
 func (s *Session) readLoop() {
 	defer s.finish(0)
@@ -123,11 +150,9 @@ func (s *Session) readLoop() {
 		}
 		switch p.cmd {
 		case cmdWRTE:
-			// 流控：arg1 非 0 表示对端期待 ACK
+			// 流控：arg1 非 0 表示对端期待 ACK（不抢 writeMu，见 sendAck）
 			if p.arg1 != 0 {
-				s.writeMu.Lock()
-				_ = writePacket(s.conn, cmdOKAY, p.arg1, p.arg0, nil)
-				s.writeMu.Unlock()
+				s.sendAck(p.arg1, p.arg0)
 			}
 			if !s.v2 {
 				if len(p.data) > 0 {
@@ -168,7 +193,24 @@ func (s *Session) handleShellPayload(data []byte) {
 	}
 }
 
-// Write 发送标准输入（xterm 的按键数据）
+// writeMaxPayload 单次 WRTE 允许的载荷上限：本地与设备端宣告值取小，
+// 再扣除 shell_v2 消息头（5 字节）；原始 shell 模式无消息头，全额可用。
+// 设备端未协商（0）时保守取 4096。
+func (s *Session) writeMaxPayload() int {
+	limit := s.maxPeerPayload
+	if limit <= shellHeaderLen || limit > maxPayload {
+		limit = defaultMaxPeerPayload
+	}
+	if s.v2 {
+		return int(limit) - shellHeaderLen
+	}
+	return int(limit)
+}
+
+// Write 发送标准输入（xterm 的按键数据）。
+// 超过单包上限时分片循环发送：每片独立 shellMessage+WRTE，全程持 writeMu
+// 保证分片顺序（不等待对端 OKAY，与原有单帧写入语义一致——原实现 WRTE 后
+// 即返回，流控 ACK 由 readLoop 异步回）。
 func (s *Session) Write(data []byte) error {
 	if len(data) == 0 {
 		return nil
@@ -180,10 +222,22 @@ func (s *Session) Write(data []byte) error {
 		return errors.New("会话已关闭")
 	default:
 	}
-	if s.v2 {
-		return writePacket(s.conn, cmdWRTE, s.localID, s.remoteID, shellMessage(shStdin, data))
+	chunkSize := s.writeMaxPayload()
+	for len(data) > 0 {
+		chunk := data
+		if len(chunk) > chunkSize {
+			chunk = chunk[:chunkSize]
+		}
+		payload := chunk
+		if s.v2 {
+			payload = shellMessage(shStdin, chunk)
+		}
+		if err := s.writePacketLocked(cmdWRTE, s.localID, s.remoteID, payload); err != nil {
+			return err
+		}
+		data = data[len(chunk):]
 	}
-	return writePacket(s.conn, cmdWRTE, s.localID, s.remoteID, data)
+	return nil
 }
 
 // Resize 同步 PTY 窗口大小（仅 v2 协议支持，raw 模式忽略）
@@ -198,7 +252,7 @@ func (s *Session) Resize(cols, rows int) error {
 		return nil
 	default:
 	}
-	return writePacket(s.conn, cmdWRTE, s.localID, s.remoteID,
+	return s.writePacketLocked(cmdWRTE, s.localID, s.remoteID,
 		shellMessage(shWindowSize, windowSize(rows, cols)))
 }
 
@@ -207,9 +261,9 @@ func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.writeMu.Lock()
 		if s.v2 {
-			_ = writePacket(s.conn, cmdWRTE, s.localID, s.remoteID, shellMessage(shCloseStdin, nil))
+			_ = s.writePacketLocked(cmdWRTE, s.localID, s.remoteID, shellMessage(shCloseStdin, nil))
 		}
-		_ = writePacket(s.conn, cmdCLSE, s.localID, s.remoteID, nil)
+		_ = s.writePacketLocked(cmdCLSE, s.localID, s.remoteID, nil)
 		s.writeMu.Unlock()
 		close(s.closed)
 		_ = s.conn.Close()
